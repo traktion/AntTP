@@ -2,8 +2,8 @@
 use crate::service::command_service::CommandService;
 use crate::service::chunk_service::ChunkService;
 use crate::service::public_data_service::PublicDataService;
-/*use crate::service::pnr_service::PnrService;
 use crate::service::pointer_service::PointerService;
+/*use crate::service::pnr_service::PnrService;
 use crate::service::register_service::RegisterService;
 use crate::service::graph_service::GraphService;
 use crate::service::public_archive_service::PublicArchiveService;
@@ -41,8 +41,8 @@ pub struct McpTool {
     chunk_service: Data<ChunkService>,
     /*pnr_service: Data<PnrService>,*/
     public_data_service: Data<PublicDataService>,
-    /*pointer_service: Data<PointerService>,
-    register_service: Data<RegisterService>,
+    pointer_service: Data<PointerService>,
+    /*register_service: Data<RegisterService>,
     graph_service: Data<GraphService>,
     public_archive_service: Data<PublicArchiveService>,*/
     archive_service: Data<ArchiveService>,
@@ -60,8 +60,8 @@ impl McpTool {
         chunk_service: Data<ChunkService>,
         /*pnr_service: Data<PnrService>,*/
         public_data_service: Data<PublicDataService>,
-        /*pointer_service: Data<PointerService>,
-        register_service: Data<RegisterService>,
+        pointer_service: Data<PointerService>,
+        /*register_service: Data<RegisterService>,
         graph_service: Data<GraphService>,
         public_archive_service: Data<PublicArchiveService>,*/
         archive_service: Data<ArchiveService>,
@@ -76,8 +76,8 @@ impl McpTool {
             chunk_service,
             /*pnr_service,*/
             public_data_service,
-            /*pointer_service,
-            register_service,
+            pointer_service,
+            /*register_service,
             graph_service,
             public_archive_service,*/
             archive_service,
@@ -90,8 +90,8 @@ impl McpTool {
                 /*+ Self::pnr_tool_router()*/
                 + Self::command_tool_router()
                 + Self::public_data_tool_router()
-                /*+ Self::pointer_tool_router()
-                + Self::register_tool_router()
+                + Self::pointer_tool_router()
+                /*+ Self::register_tool_router()
                 + Self::graph_tool_router()
                 + Self::public_archive_tool_router()*/
                 + Self::archive_tool_router()

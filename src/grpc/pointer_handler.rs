@@ -1,6 +1,5 @@
-/*use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status};
 use actix_web::web::Data;
-use ant_core::data::Wallet;
 use crate::service::pointer_service::{Pointer as ServicePointer, PointerService};
 use crate::controller::{StoreType, DataKey};
 
@@ -15,12 +14,11 @@ use crate::error::pointer_error::PointerError;
 
 pub struct PointerHandler {
     pointer_service: Data<PointerService>,
-    evm_wallet: Data<Wallet>,
 }
 
 impl PointerHandler {
-    pub fn new(pointer_service: Data<PointerService>, evm_wallet: Data<Wallet>) -> Self {
-        Self { pointer_service, evm_wallet }
+    pub fn new(pointer_service: Data<PointerService>) -> Self {
+        Self { pointer_service }
     }
 }
 
@@ -32,6 +30,7 @@ impl From<Pointer> for ServicePointer {
             address: p.address,
             counter: p.counter,
             cost: p.cost,
+            target_kind: p.target_kind,
         }
     }
 }
@@ -44,13 +43,21 @@ impl From<ServicePointer> for Pointer {
             address: p.address,
             counter: p.counter,
             cost: p.cost,
+            target_kind: p.target_kind,
         }
     }
 }
 
 impl From<PointerError> for Status {
     fn from(pointer_error: PointerError) -> Self {
-        Status::internal(pointer_error.to_string())
+        use actix_web::ResponseError;
+        match pointer_error.status_code().as_u16() {
+            400 => Status::invalid_argument(pointer_error.to_string()),
+            404 => Status::not_found(pointer_error.to_string()),
+            412 => Status::failed_precondition(pointer_error.to_string()),
+            502 => Status::unavailable(pointer_error.to_string()),
+            _ => Status::internal(pointer_error.to_string()),
+        }
     }
 }
 
@@ -65,7 +72,6 @@ impl PointerServiceTrait for PointerHandler {
 
         let result = self.pointer_service.create_pointer(
             ServicePointer::from(pointer),
-            self.evm_wallet.get_ref().clone(),
             StoreType::from(req.store_type.unwrap_or_default()),
             DataKey::from(req.data_key.unwrap_or_default()),
         ).await?;
@@ -106,4 +112,4 @@ impl PointerServiceTrait for PointerHandler {
         }))
     }
 }
-*/
+

@@ -1,4 +1,4 @@
-/*#![allow(dead_code)]
+#![allow(dead_code)]
 
 use rmcp::{handler::server::{
     wrapper::Parameters,
@@ -16,8 +16,10 @@ use crate::tool::McpTool;
 struct CreatePointerRequest {
     #[schemars(description = "Name of the pointer")]
     name: String,
-    #[schemars(description = "Content target of the pointer")]
+    #[schemars(description = "Content target of the pointer (hex address)")]
     content: String,
+    #[schemars(description = "Target type of the content: chunk (default) or pointer")]
+    target_kind: Option<String>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
     #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
@@ -30,8 +32,10 @@ struct UpdatePointerRequest {
     address: String,
     #[schemars(description = "Name of the pointer")]
     name: String,
-    #[schemars(description = "Content target of the pointer")]
+    #[schemars(description = "Content target of the pointer (hex address)")]
     content: String,
+    #[schemars(description = "Target type of the content: chunk (default) or pointer")]
+    target_kind: Option<String>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
     #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
@@ -40,7 +44,7 @@ struct UpdatePointerRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetPointerRequest {
-    #[schemars(description = "Address of the pointer")]
+    #[schemars(description = "Address or name of the pointer")]
     address: String,
     #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
     data_key: String,
@@ -64,12 +68,11 @@ impl McpTool {
     #[tool(description = "Create a new pointer")]
     async fn create_pointer(
         &self,
-        Parameters(CreatePointerRequest { name, content, store_type, data_key }): Parameters<CreatePointerRequest>,
+        Parameters(CreatePointerRequest { name, content, target_kind, store_type, data_key }): Parameters<CreatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let pointer = Pointer::new(Some(name), content, None, None, None);
+        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind);
         Ok(self.pointer_service.create_pointer(
             pointer,
-            self.evm_wallet.get_ref().clone(),
             StoreType::from(store_type),
             DataKey::from(data_key)
         ).await?.into())
@@ -78,9 +81,9 @@ impl McpTool {
     #[tool(description = "Update an existing pointer")]
     async fn update_pointer(
         &self,
-        Parameters(UpdatePointerRequest { address, name, content, store_type, data_key }): Parameters<UpdatePointerRequest>,
+        Parameters(UpdatePointerRequest { address, name, content, target_kind, store_type, data_key }): Parameters<UpdatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let pointer = Pointer::new(Some(name), content, None, None, None);
+        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind);
         Ok(self.pointer_service.update_pointer(
             address,
             pointer,
@@ -89,7 +92,7 @@ impl McpTool {
         ).await?.into())
     }
 
-    #[tool(description = "Get a pointer by its address")]
+    #[tool(description = "Get a pointer by its address or name")]
     async fn get_pointer(
         &self,
         Parameters(GetPointerRequest { address, data_key }): Parameters<GetPointerRequest>,
@@ -97,4 +100,4 @@ impl McpTool {
         Ok(self.pointer_service.get_pointer(address, DataKey::from(data_key)).await?.into())
     }
 }
-*/
+

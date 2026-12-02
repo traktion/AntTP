@@ -43,9 +43,9 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::client::CachingClient;
 #[double]
 use crate::client::ChunkCachingClient;
-/*#[double]
-use crate::client::PointerCachingClient;
 #[double]
+use crate::client::PointerCachingClient;
+/*#[double]
 use crate::client::PublicArchiveCachingClient;*/
 #[double]
 use crate::client::PublicDataCachingClient;
@@ -79,8 +79,8 @@ use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::CommandService;
 #[double]
 use crate::service::file_service::FileService;
+use crate::service::pointer_service::{Pointer, PointerService};
 /*use crate::service::graph_service::GraphService;
-use crate::service::pointer_service::PointerService;
 use crate::service::public_archive_service::{PublicArchiveForm, PublicArchiveService, Upload, ArchiveResponse};*/
 use crate::service::archive_service::{ArchiveService, ArchiveForm, PublicArchiveForm, Upload, ArchiveResponse};
 use crate::model::archive::ArchiveType;
@@ -139,8 +139,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             chunk_controller::get_chunk_binary,
             chunk_controller::post_chunk,
             chunk_controller::post_chunk_binary,
-            /*pointer_controller::get_pointer,
-            pointer_controller::post_pointer,
+            pointer_controller::get_pointer,
+            /*pointer_controller::post_pointer,
             pointer_controller::put_pointer,*/
             archive_controller::get_archive,
             archive_controller::get_archive_root,
@@ -193,7 +193,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             crypto_controller::post_decrypt*/
         ),
         components(
-            schemas(PublicArchiveForm, ArchiveForm, Upload, ArchiveResponse, Chunk, ArchiveType, Resolve, Crypto, CryptoContent)
+            schemas(PublicArchiveForm, ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, ArchiveType, Resolve, Crypto, CryptoContent)
         )
     )]
     struct ApiDoc;
@@ -235,7 +235,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let streaming_client_data = Data::new(streaming_client.clone());
     let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     //let graph_entry_caching_client = GraphEntryCachingClient::new(caching_client.clone());
-    //let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
+    let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
     //let public_archive_caching_client = PublicArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let tarchive_caching_client = TArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let public_data_caching_client = PublicDataCachingClient::new(caching_client.clone(), streaming_client.clone());
@@ -274,7 +274,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     //let graph_service_data = Data::new(GraphService::new(graph_entry_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
-    //let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
+    let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     //let register_service_data = Data::new(RegisterService::new(register_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     //let scratchpad_service_data = Data::new(ScratchpadService::new(scratchpad_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
@@ -398,10 +398,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 format!("{}binary/chunk/{{address}}", API_BASE).as_str(),
                 web::get().to(chunk_controller::get_chunk_binary),
             )
-            /*.route(
+            .route(
                 format!("{}pointer/{{address}}", API_BASE).as_str(),
                 web::get().to(pointer_controller::get_pointer),
-            )*/
+            )
             /*.route(
                 format!("{}public_scratchpad/{{address}}", API_BASE).as_str(),
                 web::get().to(public_scratchpad_controller::get_public_scratchpad),
@@ -506,7 +506,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(command_service_data.clone())
             .app_data(chunk_service_data.clone())
             //.app_data(graph_service_data.clone())
-            //.app_data(pointer_service_data.clone())
+            .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
             //.app_data(public_archive_service_data.clone())
             .app_data(tarchive_service_data.clone())

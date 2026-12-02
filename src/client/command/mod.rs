@@ -20,7 +20,7 @@ pub trait Command: Send {
     }
 }
 
-//pub mod pointer;
+pub mod pointer;
 //pub mod register;
 pub mod executor;
 pub mod chunk;

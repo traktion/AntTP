@@ -50,19 +50,22 @@ impl ClientHarness {
             Err(e) => return Err(Error::Network(format!("failed to load bootstrap peers: {}", e))),
         };
 
-        let wallet = match Wallet::new_from_private_key(self.network.clone(), self.ant_tp_config.wallet_private_key.as_str()) {
-            Ok(wallet) => wallet,
-            Err(e) => return Err(Error::Network(format!("failed to load wallet: {}", e))),
-        };
+        //todo: disable chunk cache, as foyer provides this (and with more control)
+        let client = Client::connect(
+            bootstrap_peers.as_slice(),
+            ClientConfig::default(),
+        ).await?
+            .with_evm_network(self.network.clone());
 
-        Ok(
-            Client::connect(
-                bootstrap_peers.as_slice(),
-                ClientConfig::default(),
-            ).await?
-                .with_evm_network(self.network.clone())
-                .with_wallet(wallet)
-                //todo: disable chunk cache, as foyer provides this (and with more control)
-        )
+        // wallet is only needed for paid (write) operations; allow read-only use without a key
+        let wallet_private_key = self.ant_tp_config.wallet_private_key.as_str();
+        if wallet_private_key.is_empty() {
+            info!("No wallet private key provided. Client is read-only.");
+            return Ok(client);
+        }
+        match Wallet::new_from_private_key(self.network.clone(), wallet_private_key) {
+            Ok(wallet) => Ok(client.with_wallet(wallet)),
+            Err(e) => Err(Error::Network(format!("failed to load wallet: {}", e))),
+        }
     }
 }

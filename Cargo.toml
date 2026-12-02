@@ -63,6 +63,7 @@ mockall = "0.14"
 mockall_double = "0.3"
 anyhow = "1.0.99"
 ant-core = "0.15.0"
+blake3 = "1"
 evmlib = "0.10.0"
 saorsa-pqc = "0.5.2"
 

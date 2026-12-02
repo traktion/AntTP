@@ -94,9 +94,9 @@ use crate::service::resolver_service::ResolverService;
 use crate::tool::McpTool;
 #[cfg(not(grpc_disabled))]
 use crate::grpc::archive_handler::{ArchiveHandler, ArchiveServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::pointer_handler::{PointerHandler, PointerServiceServer};
 #[cfg(not(grpc_disabled))]
+use crate::grpc::pointer_handler::{PointerHandler, PointerServiceServer};
+/*#[cfg(not(grpc_disabled))]
 use crate::grpc::register_handler::{RegisterHandler, RegisterServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::chunk_handler::{ChunkHandler, ChunkServiceServer};
@@ -140,8 +140,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             chunk_controller::post_chunk,
             chunk_controller::post_chunk_binary,
             pointer_controller::get_pointer,
-            /*pointer_controller::post_pointer,
-            pointer_controller::put_pointer,*/
+            pointer_controller::post_pointer,
+            pointer_controller::put_pointer,
             archive_controller::get_archive,
             archive_controller::get_archive_root,
             archive_controller::put_archive,
@@ -274,7 +274,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     //let graph_service_data = Data::new(GraphService::new(graph_entry_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
-    let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), resolver_service_data.get_ref().clone()));
+    let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     //let register_service_data = Data::new(RegisterService::new(register_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     //let scratchpad_service_data = Data::new(ScratchpadService::new(scratchpad_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
@@ -295,7 +295,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         chunk_service_data.clone(),
         /*pnr_service_data.clone(),*/
         public_data_service_data.clone(),
-        /*pointer_service_data.clone(),*/
+        pointer_service_data.clone(),
         /*register_service_data.clone(),*/
         /*graph_service_data.clone(),*/
         /*public_archive_service_data.clone(),*/
@@ -316,7 +316,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     // GRPC
     #[cfg(not(grpc_disabled))]
     if !ant_tp_config.grpc_disabled && !ant_tp_config.uploads_disabled {
-        //let pointer_handler = PointerHandler::new(pointer_service_data.clone(), evm_wallet_data.clone());
+        let pointer_handler = PointerHandler::new(pointer_service_data.clone());
         //let register_handler = RegisterHandler::new(register_service_data.clone(), evm_wallet_data.clone());
         let chunk_handler = ChunkHandler::new(chunk_service_data.clone());
         //let graph_handler = GraphHandler::new(graph_service_data.clone(), evm_wallet_data.clone());
@@ -341,7 +341,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         info!("Starting Tonic (gRPC) listener on port {}", grpc_listen_address);
         tokio::task::spawn(async move {
             let result = Server::builder()
-                //.add_service(PointerServiceServer::new(pointer_handler))
+                .add_service(PointerServiceServer::new(pointer_handler))
                 //.add_service(RegisterServiceServer::new(register_handler))
                 .add_service(ChunkServiceServer::new(chunk_handler))
                 //.add_service(GraphServiceServer::new(graph_handler))
@@ -544,14 +544,14 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     format!("{}binary/chunk", API_BASE).as_str(),
                     web::post().to(chunk_controller::post_chunk_binary),
                 )
-                /*.route(
+                .route(
                     format!("{}pointer", API_BASE).as_str(),
                     web::post().to(pointer_controller::post_pointer),
-                )*/
-                /*.route(
+                )
+                .route(
                     format!("{}pointer/{{address}}", API_BASE).as_str(),
                     web::put().to(pointer_controller::put_pointer),
-                )*/
+                )
                 .route(
                     format!("{}multipart/archive/{{address}}", API_BASE).as_str(),
                     web::put().to(archive_controller::put_archive_root),

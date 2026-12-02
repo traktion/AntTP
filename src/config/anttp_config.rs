@@ -116,7 +116,7 @@ impl AntTpConfig {
 
     pub fn get_app_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
         match MlDsaSecretKey::from_bytes(
-            MlDsaVariant::MlDsa87,
+            MlDsaVariant::MlDsa65,
             hex::decode(self.app_private_key.clone().as_str()).unwrap_or(vec![]).as_slice())
         {
             Ok(app_secret_key) => Ok(app_secret_key),
@@ -126,7 +126,7 @@ impl AntTpConfig {
 
     pub fn get_resolver_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
         match MlDsaSecretKey::from_bytes(
-            MlDsaVariant::MlDsa87,
+            MlDsaVariant::MlDsa65,
             hex::decode(self.resolver_private_key.clone().as_str()).unwrap_or(vec![]).as_slice())
         {
             Ok(resolver_secret_key) => Ok(resolver_secret_key),

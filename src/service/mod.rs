@@ -27,20 +27,33 @@ use crate::error::CreateError;
 use ant_core::data::XorName;
 use hex::FromHex;
 use crate::error::chunk_error::ChunkError;
-use saorsa_pqc::api::sig::{MlDsaSecretKey, MlDsaVariant};
+use saorsa_pqc::api::sig::{ml_dsa_65, MlDsaPublicKey, MlDsaSecretKey, MlDsaVariant};
 
 pub fn get_secret_key(ant_tp_config: &AntTpConfig, data_key: DataKey) -> Result<MlDsaSecretKey, CreateError> {
     match data_key {
         DataKey::Resolver => ant_tp_config.get_resolver_private_key(),
         DataKey::Personal => ant_tp_config.get_app_private_key(),
         DataKey::Custom(key) => match MlDsaSecretKey::from_bytes(
-            MlDsaVariant::MlDsa87,
+            MlDsaVariant::MlDsa65,
             hex::decode(key).unwrap_or(vec![]).as_slice())
         {
             Ok(secret_key) => Ok(secret_key),
             Err(e) => Err(CreateError::DataKeyMissing(e.to_string()))
         }
     }
+}
+
+/// BLAKE3 derive-key context for named pointer keys. Changing this orphans every named pointer.
+const POINTER_KEY_CONTEXT: &'static str = "anttp.pointer.v1";
+
+/// Deterministically derive the ML-DSA-65 key pair (as required by pointers) for a named
+/// pointer owned by `secret_key`. The seed is BLAKE3 derive-key over the owner key bytes
+/// followed by the name; the owner key length is fixed per variant, so the input is unambiguous.
+pub fn pointer_key_from_name(secret_key: &MlDsaSecretKey, name: &str) -> (MlDsaPublicKey, MlDsaSecretKey) {
+    let mut hasher = blake3::Hasher::new_derive_key(POINTER_KEY_CONTEXT);
+    hasher.update(&secret_key.to_bytes());
+    hasher.update(name.as_bytes());
+    ml_dsa_65().generate_keypair_from_seed(hasher.finalize().as_bytes())
 }
 
 pub fn validate_immutable_address(address: &str) -> Result<(), ChunkError> {

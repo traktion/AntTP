@@ -1197,6 +1197,7 @@ dependencies = [
  "async-trait",
  "async_job",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "chrono",
  "chunk-streamer",

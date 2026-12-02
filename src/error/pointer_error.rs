@@ -1,11 +1,10 @@
-/*use crate::error::{CheckError, CreateError, GetError, UpdateError};
+use crate::error::{CheckError, CreateError, GetError, UpdateError};
 use actix_http::StatusCode;
 use actix_web::http::header::ContentType;
 use actix_web::HttpResponse;
-use autonomi::client::ConnectError;
-use autonomi::AddressParseError;
 use serde::Serialize;
 use thiserror::Error;
+use tonic::ConnectError;
 
 #[derive(Error, Debug, Serialize)]
 pub enum PointerError {
@@ -51,7 +50,7 @@ impl From<foyer::Error> for PointerError {
 
 impl From<ConnectError> for PointerError {
     fn from(value: ConnectError) -> Self {
-        Self::GetError(value.into())
+        Self::GetError(GetError::NetworkOffline(value.to_string()))
     }
 }
 
@@ -61,9 +60,22 @@ impl From<rmp_serde::decode::Error> for PointerError {
     }
 }
 
-impl From<AddressParseError> for PointerError {
-    fn from(value: AddressParseError) -> Self {
+impl From<hex::FromHexError> for PointerError {
+    fn from(value: hex::FromHexError) -> Self {
         Self::GetError(value.into())
+    }
+}
+
+impl From<ant_core::data::Error> for PointerError {
+    fn from(value: ant_core::data::Error) -> Self {
+        use ant_core::data::Error;
+        match value {
+            Error::NotFound(_) => Self::GetError(GetError::RecordNotFound(value.to_string())),
+            Error::InvalidData(_)
+            | Error::SignatureVerification(_)
+            | Error::PointerForked(_) => Self::GetError(GetError::Decode(value.to_string())),
+            _ => Self::GetError(GetError::NetworkOffline(value.to_string())),
+        }
     }
 }
 
@@ -82,4 +94,4 @@ impl actix_web::ResponseError for PointerError {
             .insert_header(ContentType::json())
             .json(self)
     }
-}*/
+}

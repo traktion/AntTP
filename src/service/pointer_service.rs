@@ -1,19 +1,17 @@
-/*#[double]
-use crate::client::pointer_caching_client::PointerCachingClient;
-use crate::config::anttp_config::AntTpConfig;
-use crate::controller::{DataKey, StoreType};
+#[double]
+use crate::client::PointerCachingClient;
 use crate::error::pointer_error::PointerError;
-use crate::error::{CreateError, UpdateError};
-use crate::service::get_secret_key;
+use crate::error::GetError;
 #[double]
 use crate::service::resolver_service::ResolverService;
-use autonomi::client::payment::PaymentOption;
-use autonomi::pointer::PointerTarget;
-use autonomi::{ChunkAddress, Client, PointerAddress, Wallet};
-use log::{info, warn};
+use ant_core::data::{PointerTargetKind, XorName};
+use hex::FromHex;
+use log::info;
 use mockall_double::double;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+// todo: #232 step B - re-add create/update (ML-DSA-65 keys derived from name) against the ant-core pointer API
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct Pointer {
@@ -24,98 +22,58 @@ pub struct Pointer {
     pub counter: Option<u64>,
     #[schema(read_only)]
     pub cost: Option<String>,
+    /// Target type of the pointer content (chunk|pointer)
+    #[schema(read_only)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
 }
 
 impl Pointer {
-    pub fn new(name: Option<String>, content: String, address: Option<String>, counter: Option<u64>, cost: Option<String>) -> Self {
-        Pointer { name, content, address, counter, cost } 
+    pub fn new(name: Option<String>, content: String, address: Option<String>, counter: Option<u64>, cost: Option<String>, target_kind: Option<String>) -> Self {
+        Pointer { name, content, address, counter, cost, target_kind }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PointerService {
     pointer_caching_client: PointerCachingClient,
-    ant_tp_config: AntTpConfig,
     resolver_service: ResolverService,
 }
 
 impl PointerService {
 
-    pub fn new(pointer_caching_client: PointerCachingClient, ant_tp_config: AntTpConfig, resolver_service: ResolverService) -> Self {
-        PointerService { pointer_caching_client, ant_tp_config, resolver_service }
+    pub fn new(pointer_caching_client: PointerCachingClient, resolver_service: ResolverService) -> Self {
+        PointerService { pointer_caching_client, resolver_service }
     }
 
-    pub async fn create_pointer(&self, pointer: Pointer, evm_wallet: Wallet, store_type: StoreType, data_key: DataKey) -> Result<Pointer, PointerError> {
-        match pointer.name {
-            Some(name) => {
-                let secret_key = get_secret_key(&self.ant_tp_config, data_key)?;
-                let pointer_key = Client::register_key_from_name(&secret_key, name.as_str());
-
-                let pointer_target = self.get_pointer_target(&pointer.content)?;
-                info!("Create pointer from name [{}] for chunk [{}]", name, &pointer.content);
-                let pointer_address = self.pointer_caching_client
-                    .pointer_create(&pointer_key, pointer_target, pointer.counter, PaymentOption::from(&evm_wallet), store_type)
-                    .await?;
-                info!("Queued command to create pointer at [{}]", pointer_address.to_hex());
-                Ok(Pointer::new(Some(name), pointer.content, Some(pointer_address.to_hex()), None, None))
-            },
-            None => Err(PointerError::CreateError(CreateError::InvalidData("Name must be provided".to_string())))
-        }
-    }
-
-    pub async fn update_pointer(&self, address: String, pointer: Pointer, store_type: StoreType, data_key: DataKey) -> Result<Pointer, PointerError> {
-        match pointer.name {
-            Some(name) => {
-                let resolved_address = self.resolve_address(address, data_key.clone()).await?;
-
-                let secret_key = get_secret_key(&self.ant_tp_config, data_key)?;
-                let pointer_key = Client::register_key_from_name(&secret_key, name.as_str());
-                if resolved_address.clone() != pointer_key.public_key().to_hex() {
-                    warn!("Address [{}] is not derived from name [{}].", resolved_address.clone(), name);
-                    return Err(UpdateError::NotDerivedAddress(
-                        format!("Address [{}] is not derived from name [{}].", resolved_address.clone(), name)).into());
-                }
-
-                let pointer_target = self.get_pointer_target(&pointer.content)?;
-                info!("Update pointer with name [{}] for chunk [{}]", name, &pointer.content);
-                self.pointer_caching_client.pointer_update(&pointer_key, pointer_target, pointer.counter, store_type).await?;
-                info!("Updated pointer with name [{}]", name);
-                Ok(Pointer::new(Some(name), pointer.content, Some(resolved_address), None, None))
-            },
-            None => Err(PointerError::CreateError(CreateError::InvalidData("Name must be provided".to_string())))
-        }
-    }
-
-    async fn resolve_address(&self, address: String, data_key: DataKey) -> Result<String, PointerError> {
-        Ok(if self.resolver_service.is_mutable_address(&address) {
-            self.resolver_service.resolve_name(&address).await.unwrap_or(address)
+    async fn resolve_address(&self, address: String) -> Result<XorName, PointerError> {
+        let resolved_address = if self.resolver_service.is_immutable_address(&address) {
+            address
         } else {
-            let secret_key = get_secret_key(&self.ant_tp_config, data_key)?;
-            Client::register_key_from_name(&secret_key, address.as_str()).public_key().to_hex()
-        })
+            match self.resolver_service.resolve_name(&address).await {
+                Some(resolved_address) => resolved_address,
+                None => return Err(PointerError::GetError(GetError::BadAddress(
+                    format!("Address [{}] is not a valid pointer address or resolvable name", address))))
+            }
+        };
+        Ok(XorName::from_hex(resolved_address.as_str())?)
     }
 
-    pub fn get_resolver_address(&self, name: &String) -> Result<String, CreateError> {
-        let secret_key = get_secret_key(&self.ant_tp_config, DataKey::Resolver)?;
-        Ok(Client::register_key_from_name(&secret_key, name.as_str()).public_key().to_hex())
-    }
+    pub async fn get_pointer(&self, address: String) -> Result<Pointer, PointerError> {
+        let pointer_address = self.resolve_address(address).await?;
+        let pointer_address_hex = hex::encode(pointer_address);
 
-    fn get_pointer_target(&self, content: &String) -> Result<PointerTarget, PointerError> {
-        Ok(if self.resolver_service.is_immutable_address(&content) {
-            PointerTarget::ChunkAddress(ChunkAddress::from_hex(content.clone().as_str())?)
-        } else {
-            PointerTarget::PointerAddress(PointerAddress::from_hex(content.clone().as_str())?)
-        })
-    }
-
-    pub async fn get_pointer(&self, address: String, data_key: DataKey) -> Result<Pointer, PointerError> {
-        let resolved_address = self.resolve_address(address, data_key).await?;
-
-        info!("Get pointer with resolved_address [{}]", resolved_address);
-        let pointer_address = PointerAddress::from_hex(resolved_address.as_str())?;
+        info!("Get pointer with resolved_address [{}]", pointer_address_hex);
         let pointer = self.pointer_caching_client.pointer_get(&pointer_address).await?;
-        info!("Retrieved pointer at address [{}] value [{}]", resolved_address, pointer.target().to_hex());
-        Ok(Pointer::new(None, pointer.target().to_hex(), Some(resolved_address), Some(pointer.counter()), None))
+        let target = pointer.target();
+        let target_hex = hex::encode(target.address);
+        let target_kind = match target.kind() {
+            Some(PointerTargetKind::Chunk) => "chunk".to_string(),
+            Some(PointerTargetKind::Pointer) => "pointer".to_string(),
+            None => format!("unknown({})", target.kind_tag()),
+        };
+        info!("Retrieved pointer at address [{}] value [{}] kind [{}]", pointer_address_hex, target_hex, target_kind);
+        Ok(Pointer::new(None, target_hex, Some(pointer_address_hex), Some(pointer.counter()), None, Some(target_kind)))
     }
 }
 
@@ -124,433 +82,131 @@ mod tests {
     use super::*;
     use crate::client::pointer_caching_client::MockPointerCachingClient;
     use crate::service::resolver_service::MockResolverService;
-    use clap::Parser;
+    use ant_core::data::{ml_dsa_65, pointer_address, PointerTarget};
     use mockall::predicate::*;
-    use autonomi::SecretKey;
 
-    fn create_test_service(
-        mock_pointer_caching_client: MockPointerCachingClient,
-        mock_resolver_service: MockResolverService,
-    ) -> PointerService {
-        let config = AntTpConfig::try_parse_from(&[
-            "anttp",
-            "--resolver-private-key",
-            "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce",
-            "--app-private-key",
-            "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce",
-        ]).unwrap();
-        PointerService::new(mock_pointer_caching_client, config, mock_resolver_service)
-    }
+    const TARGET_HEX: &str = "b40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
 
-    #[tokio::test]
-    async fn test_create_pointer_success() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let evm_wallet = Wallet::new_with_random_wallet(autonomi::Network::ArbitrumOne);
-        let name = "test_pointer".to_string();
-        
-        let config = AntTpConfig::try_parse_from(&[
-            "anttp",
-            "--app-private-key",
-            "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce",
-        ]).unwrap();
-        let secret_key = config.get_app_private_key().unwrap();
-        let pointer_key = autonomi::Client::register_key_from_name(&secret_key, name.as_str());
-        let pointer_address = PointerAddress::from_hex(pointer_key.public_key().to_hex().as_str()).unwrap();
-        let content = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-
-        let pointer = super::Pointer {
-            name: Some(name.clone()),
-            content: content.clone(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        mock_resolver_service
-            .expect_resolve_name()
-            .returning(|_| None);
-
-        mock_resolver_service
-            .expect_is_immutable_address()
-            .returning(|_| true);
-
-        let pointer_address_clone = pointer_address.clone();
-        mock_pointer_caching_client
-            .expect_pointer_create()
-            .times(1)
-            .returning(move |_, _, _, _, _| Ok(pointer_address_clone.clone()));
-
-        let service = PointerService::new(mock_pointer_caching_client, config, mock_resolver_service);
-        let result = service.create_pointer(pointer, evm_wallet, StoreType::Network, DataKey::Personal).await;
-
-        match result {
-            Ok(created_pointer) => {
-                assert_eq!(created_pointer.name, Some(name));
-                assert_eq!(created_pointer.content, content);
-                assert_eq!(created_pointer.address, Some(pointer_address.to_hex()));
-            },
-            Err(e) => panic!("Error: {:?}", e),
+    fn create_test_pointer(kind: PointerTargetKind, counter_updates: u64) -> ant_core::data::Pointer {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[7u8; 32]);
+        let target = PointerTarget::new(kind, XorName::from_hex(TARGET_HEX).unwrap());
+        let mut pointer = ant_core::data::Pointer::create(&secret_key, &owner, target).unwrap();
+        for _ in 0..counter_updates {
+            pointer = pointer.update(&secret_key, target).unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn test_create_pointer_no_name_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let evm_wallet = Wallet::new_with_random_wallet(autonomi::Network::ArbitrumOne);
-        let pointer = super::Pointer {
-            name: None,
-            content: "some_content".to_string(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.create_pointer(pointer, evm_wallet, StoreType::Network, DataKey::Personal).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_update_pointer_success() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let name = "test_pointer".to_string();
-        let content = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        
-        let config = AntTpConfig::try_parse_from(&[
-            "anttp",
-            "--resolver-private-key",
-            "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce",
-        ]).unwrap();
-        let secret_key = config.get_resolver_private_key().unwrap();
-        let pointer_key = autonomi::Client::register_key_from_name(&secret_key, name.as_str());
-        let address = pointer_key.public_key().to_hex();
-
-        let pointer = super::Pointer {
-            name: Some(name.clone()),
-            content: content.clone(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .returning(|_| true);
-
-        let address_val = address.clone();
-        mock_resolver_service
-            .expect_resolve_name()
-            .with(eq(address.clone()))
-            .times(1)
-            .returning(move |_| Some(address_val.clone()));
-        
-        mock_resolver_service
-            .expect_is_immutable_address()
-            .returning(|_| true);
-
-        mock_pointer_caching_client
-            .expect_pointer_update()
-            .times(1)
-            .returning(|_, _, _, _| Ok(()));
-
-        let service = PointerService::new(mock_pointer_caching_client, config, mock_resolver_service);
-        let result = service.update_pointer(address.clone(), pointer, StoreType::Network, DataKey::Resolver).await;
-
-        match result {
-            Ok(updated_pointer) => {
-                assert_eq!(updated_pointer.name, Some(name));
-                assert_eq!(updated_pointer.address, Some(address));
-            },
-            Err(e) => panic!("Update Error: {:?}", e),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_update_pointer_address_mismatch_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let name = "test_pointer".to_string();
-        let address = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        let pointer = super::Pointer {
-            name: Some(name.clone()),
-            content: "content".to_string(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .returning(|_| true);
-
-        mock_resolver_service
-            .expect_resolve_name()
-            .returning(|_| None);
-
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.update_pointer(address, pointer, StoreType::Network, DataKey::Personal).await;
-
-        assert!(result.is_err());
+        assert_eq!(pointer.address(), pointer_address(&owner));
+        pointer
     }
 
     #[tokio::test]
     async fn test_get_pointer_success() {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
-        
-        let owner_sk_hex = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce";
-        let owner_sk = SecretKey::from_hex(owner_sk_hex).unwrap();
-        let address = PointerAddress::from_hex(owner_sk.public_key().to_hex().as_str()).unwrap();
-        let address_hex = address.to_hex();
-        
-        let target_hex = "b40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
-        let target = PointerTarget::ChunkAddress(ChunkAddress::from_hex(target_hex).unwrap());
-
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .returning(|_| true);
-
-        let address_val = address_hex.clone();
-        mock_resolver_service
-            .expect_resolve_name()
-            .with(eq(address_hex.clone()))
-            .times(1)
-            .returning(move |_| Some(address_val.clone()));
-
-        let autonomi_pointer = autonomi::Pointer::new(&owner_sk, 1, target);
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .times(1)
-            .returning(move |_| Ok(autonomi_pointer.clone()));
-
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.get_pointer(address_hex.clone(), DataKey::Personal).await;
-
-        match result {
-            Ok(retrieved_pointer) => {
-                assert_eq!(retrieved_pointer.content, target_hex);
-                assert_eq!(retrieved_pointer.address, Some(address_hex));
-                assert_eq!(retrieved_pointer.counter, Some(1));
-            },
-            Err(e) => panic!("Get Error: {:?}", e),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_get_resolver_address_success() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let name = "resolver_name".to_string();
-        
-        let config = AntTpConfig::try_parse_from(&[
-            "anttp",
-            "--resolver-private-key",
-            "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce",
-        ]).unwrap();
-        let secret_key = config.get_resolver_private_key().unwrap();
-        let expected_address = autonomi::Client::register_key_from_name(&secret_key, name.as_str()).public_key().to_hex();
-        
-        let service = PointerService::new(mock_pointer_caching_client, config, mock_resolver_service);
-        let result = service.get_resolver_address(&name);
-        
-        assert_eq!(result.unwrap(), expected_address);
-    }
-
-    #[tokio::test]
-    async fn test_get_secret_key_custom_success() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let custom_key_hex = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce";
-        
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = get_secret_key(&service.ant_tp_config, DataKey::Custom(custom_key_hex.to_string()));
-        
-        assert_eq!(result.unwrap().to_hex(), custom_key_hex);
-    }
-
-    #[tokio::test]
-    async fn test_get_secret_key_custom_invalid_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let invalid_key_hex = "invalid_hex";
-        
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = get_secret_key(&service.ant_tp_config, DataKey::Custom(invalid_key_hex.to_string()));
-        
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_update_pointer_no_name_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let address = "some_address".to_string();
-        let pointer = super::Pointer {
-            name: None,
-            content: "content".to_string(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.update_pointer(address, pointer, StoreType::Network, DataKey::Personal).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_get_pointer_invalid_address_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let invalid_address = "invalid_address".to_string();
-        
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .returning(|_| true);
-
-        mock_resolver_service
-            .expect_resolve_name()
-            .returning(|address| Some(address.to_string()));
-            
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.get_pointer(invalid_address, DataKey::Personal).await;
-        
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_get_pointer_target_immutable() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let content = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        
-        mock_resolver_service
-            .expect_is_immutable_address()
-            .with(eq(content.clone()))
-            .times(1)
-            .returning(|_| true);
-            
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let target = service.get_pointer_target(&content).unwrap();
-        
-        match target {
-            PointerTarget::ChunkAddress(_) => (),
-            _ => panic!("Expected ChunkAddress"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_create_pointer_data_key_error() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_resolver_service = MockResolverService::default();
-        let evm_wallet = Wallet::new_with_random_wallet(autonomi::Network::ArbitrumOne);
-        let pointer = super::Pointer {
-            name: Some("test".to_string()),
-            content: "content".to_string(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        // Empty app private key to trigger error in get_data_key
-        let config = AntTpConfig::try_parse_from(&[
-            "anttp",
-            "--app-private-key",
-            "",
-        ]).unwrap();
-
-        let service = PointerService::new(mock_pointer_caching_client, config, mock_resolver_service);
-        let result = service.create_pointer(pointer, evm_wallet, StoreType::Network, DataKey::Personal).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_get_pointer_by_name_success() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        
-        let pointer_name = "my_pointer_name".to_string();
-        let owner_sk_hex = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce";
-        let owner_sk = SecretKey::from_hex(owner_sk_hex).unwrap();
-        let derived_address = Client::register_key_from_name(&owner_sk, &pointer_name).public_key().to_hex();
-        
-        let target_hex = "b40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
-        let target = PointerTarget::ChunkAddress(ChunkAddress::from_hex(target_hex).unwrap());
-
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .with(eq(pointer_name.clone()))
-            .returning(|_| false);
-
-        let autonomi_pointer = autonomi::Pointer::new(&owner_sk, 1, target);
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .times(1)
-            .returning(move |_| Ok(autonomi_pointer.clone()));
-
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.get_pointer(pointer_name.clone(), DataKey::Personal).await;
-
-        match result {
-            Ok(retrieved_pointer) => {
-                assert_eq!(retrieved_pointer.content, target_hex);
-                assert_eq!(retrieved_pointer.address, Some(derived_address));
-                assert_eq!(retrieved_pointer.counter, Some(1));
-            },
-            Err(e) => panic!("Get Error: {:?}", e),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_update_pointer_by_name_success() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        
-        let pointer_name = "my_pointer_name".to_string();
-        let owner_sk_hex = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce";
-        let owner_sk = SecretKey::from_hex(owner_sk_hex).unwrap();
-        let derived_address = Client::register_key_from_name(&owner_sk, &pointer_name).public_key().to_hex();
-        
-        let content = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        let pointer = super::Pointer {
-            name: Some(pointer_name.clone()),
-            content: content.clone(),
-            address: None,
-            counter: None,
-            cost: None,
-        };
-
-        mock_resolver_service
-            .expect_is_mutable_address()
-            .with(eq(pointer_name.clone()))
-            .returning(|_| false);
+        let pointer = create_test_pointer(PointerTargetKind::Chunk, 1);
+        let address = pointer.address();
+        let address_hex = hex::encode(address);
 
         mock_resolver_service
             .expect_is_immutable_address()
             .returning(|_| true);
-
         mock_pointer_caching_client
-            .expect_pointer_update()
+            .expect_pointer_get()
+            .with(eq(address))
             .times(1)
-            .returning(|_, _, _, _| Ok(()));
+            .returning(move |_| Ok(pointer.clone()));
 
-        let service = create_test_service(mock_pointer_caching_client, mock_resolver_service);
-        let result = service.update_pointer(pointer_name.clone(), pointer, StoreType::Network, DataKey::Personal).await;
+        let service = PointerService::new(mock_pointer_caching_client, mock_resolver_service);
+        let retrieved_pointer = service.get_pointer(address_hex.clone()).await.unwrap();
 
-        match result {
-            Ok(updated_pointer) => {
-                assert_eq!(updated_pointer.name, Some(pointer_name));
-                assert_eq!(updated_pointer.address, Some(derived_address));
-            },
-            Err(e) => panic!("Update Error: {:?}", e),
-        }
+        assert_eq!(retrieved_pointer.content, TARGET_HEX);
+        assert_eq!(retrieved_pointer.address, Some(address_hex));
+        assert_eq!(retrieved_pointer.counter, Some(1));
+        assert_eq!(retrieved_pointer.target_kind, Some("chunk".to_string()));
     }
-}*/
+
+    #[tokio::test]
+    async fn test_get_pointer_pointer_target_kind() {
+        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+        let mut mock_resolver_service = MockResolverService::default();
+        let pointer = create_test_pointer(PointerTargetKind::Pointer, 0);
+        let address_hex = hex::encode(pointer.address());
+
+        mock_resolver_service
+            .expect_is_immutable_address()
+            .returning(|_| true);
+        mock_pointer_caching_client
+            .expect_pointer_get()
+            .returning(move |_| Ok(pointer.clone()));
+
+        let service = PointerService::new(mock_pointer_caching_client, mock_resolver_service);
+        let retrieved_pointer = service.get_pointer(address_hex).await.unwrap();
+
+        assert_eq!(retrieved_pointer.counter, Some(0));
+        assert_eq!(retrieved_pointer.target_kind, Some("pointer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_get_pointer_resolves_name() {
+        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+        let mut mock_resolver_service = MockResolverService::default();
+        let pointer = create_test_pointer(PointerTargetKind::Chunk, 0);
+        let address = pointer.address();
+        let address_hex = hex::encode(address);
+
+        mock_resolver_service
+            .expect_is_immutable_address()
+            .returning(|_| false);
+        let resolved = address_hex.clone();
+        mock_resolver_service
+            .expect_resolve_name()
+            .with(eq("my-bookmark".to_string()))
+            .times(1)
+            .returning(move |_| Some(resolved.clone()));
+        mock_pointer_caching_client
+            .expect_pointer_get()
+            .with(eq(address))
+            .times(1)
+            .returning(move |_| Ok(pointer.clone()));
+
+        let service = PointerService::new(mock_pointer_caching_client, mock_resolver_service);
+        let retrieved_pointer = service.get_pointer("my-bookmark".to_string()).await.unwrap();
+
+        assert_eq!(retrieved_pointer.address, Some(address_hex));
+    }
+
+    #[tokio::test]
+    async fn test_get_pointer_unresolvable_address_error() {
+        let mock_pointer_caching_client = MockPointerCachingClient::default();
+        let mut mock_resolver_service = MockResolverService::default();
+
+        mock_resolver_service
+            .expect_is_immutable_address()
+            .returning(|_| false);
+        mock_resolver_service
+            .expect_resolve_name()
+            .returning(|_| None);
+
+        let service = PointerService::new(mock_pointer_caching_client, mock_resolver_service);
+        let result = service.get_pointer("not-a-pointer".to_string()).await;
+
+        assert!(matches!(result, Err(PointerError::GetError(GetError::BadAddress(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_get_pointer_not_found_error() {
+        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+        let mut mock_resolver_service = MockResolverService::default();
+
+        mock_resolver_service
+            .expect_is_immutable_address()
+            .returning(|_| true);
+        mock_pointer_caching_client
+            .expect_pointer_get()
+            .returning(|_| Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string()))));
+
+        let service = PointerService::new(mock_pointer_caching_client, mock_resolver_service);
+        let result = service.get_pointer(TARGET_HEX.to_string()).await;
+
+        assert!(matches!(result, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
+    }
+}

@@ -1,6 +1,6 @@
-/*use actix_web::web::Data;
+use actix_web::web::Data;
+use ant_core::data::XorName;
 use async_trait::async_trait;
-use autonomi::PointerAddress;
 use foyer::HybridCache;
 use indexmap::IndexMap;
 use log::{debug, info};
@@ -12,16 +12,18 @@ use crate::client::command::error::CommandError;
 use crate::client::command::Command;
 use crate::client::POINTER_CACHE_KEY;
 
+/// Refreshes the cached pointer record from the network. The record is cached in its
+/// signed wire form (`Pointer::to_bytes`), as `Pointer` does not implement serde.
 pub struct GetPointerCommand {
     id: u128,
     client_harness: Data<Mutex<ClientHarness>>,
     hybrid_cache: Data<HybridCache<String, Vec<u8>>>,
-    pointer_address: PointerAddress,
+    pointer_address: XorName,
     ttl: u64,
 }
 
 impl GetPointerCommand {
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, hybrid_cache: Data<HybridCache<String, Vec<u8>>>, pointer_address: PointerAddress, ttl: u64) -> Self {
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, hybrid_cache: Data<HybridCache<String, Vec<u8>>>, pointer_address: XorName, ttl: u64) -> Self {
         let id = rand::random::<u128>();
         Self { id, client_harness, hybrid_cache, pointer_address, ttl }
     }
@@ -33,22 +35,26 @@ const STRUCT_NAME: &'static str = "GetPointerCommand";
 impl Command for GetPointerCommand {
     async fn execute(&self) -> Result<(), CommandError> {
         let client = self.client_harness.get_ref().lock().await.get_client().await?;
-        let pointer_address_hex = self.pointer_address.to_hex();
+        let pointer_address_hex = hex::encode(self.pointer_address);
         debug!("refreshing hybrid cache with pointer for [{}] from network", pointer_address_hex);
-        let pointer = client.pointer_get(&self.pointer_address).await?;
-        let new_cache_item = CacheItem::new(Some(pointer.clone()), self.ttl);
-        self.hybrid_cache.insert(
-            format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex),
-            rmp_serde::to_vec(&new_cache_item)?
-        );
-        info!("refreshed hybrid cache with pointer for [{}] from network", pointer_address_hex);
-        Ok(())
+        match client.pointer_get(&self.pointer_address).await? {
+            Some(pointer) => {
+                let new_cache_item = CacheItem::new(Some(pointer.to_bytes()), self.ttl);
+                self.hybrid_cache.insert(
+                    format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex),
+                    rmp_serde::to_vec(&new_cache_item)?
+                );
+                info!("refreshed hybrid cache with pointer for [{}] from network", pointer_address_hex);
+                Ok(())
+            }
+            None => Err(CommandError::Recoverable(format!("pointer [{}] not found on network", pointer_address_hex)))
+        }
     }
 
     fn action_hash(&self) -> Vec<u8> {
         let mut hasher = sha2::Sha256::new();
         hasher.update(STRUCT_NAME.to_string());
-        hasher.update(self.pointer_address.to_hex());
+        hasher.update(hex::encode(self.pointer_address));
         hasher.finalize().to_ascii_lowercase()
     }
 
@@ -62,7 +68,7 @@ impl Command for GetPointerCommand {
 
     fn properties(&self) -> IndexMap<String, String> {
         let mut properties = IndexMap::new();
-        properties.insert("pointer_address".to_string(), self.pointer_address.to_hex());
+        properties.insert("pointer_address".to_string(), hex::encode(self.pointer_address));
         properties
     }
-}*/
+}

@@ -9,7 +9,7 @@ repository = "https://github.com/traktion/AntTP"
 license = "GPL-3.0"
 keywords = ["anttp", "autonomi", "http", "proxy", "gateway"]
 categories = ["web-programming", "web-programming::http-server", "network-programming"]
-exclude = [".github", ".gitignore", "cache/", "target/", "test/"]
+exclude = [".github", ".gitignore", ".junie/", "cache/", "target/", "test/"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

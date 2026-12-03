@@ -1,4 +1,4 @@
-/*#![allow(dead_code)]
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use rmcp::{handler::server::{
@@ -94,7 +94,7 @@ impl McpTool {
             None
         );
         Ok(self.pnr_service.create_mutable_pnr(
-            pnr_zone, self.evm_wallet.get_ref().clone(), StoreType::from(store_type)
+            pnr_zone, StoreType::from(store_type)
         ).await?.into())
     }
 
@@ -111,7 +111,7 @@ impl McpTool {
             None
         );
         Ok(self.pnr_service.update_pnr(
-            name, pnr_zone, self.evm_wallet.get_ref().clone(), StoreType::from(store_type)
+            name, pnr_zone, StoreType::from(store_type)
         ).await?.into())
     }
 
@@ -127,7 +127,7 @@ impl McpTool {
         };
         let pnr_record = PnrRecord::new(address, record_type, ttl_or_default);
         Ok(self.pnr_service.update_pnr_record(
-            name, record, pnr_record, self.evm_wallet.get_ref().clone(), StoreType::from(store_type)
+            name, record, pnr_record, StoreType::from(store_type)
         ).await?.into())
     }
 
@@ -202,4 +202,4 @@ mod tests {
         assert_eq!(request.store_type, "memory");
     }
 }
-*/
+

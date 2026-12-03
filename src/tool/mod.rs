@@ -3,8 +3,8 @@ use crate::service::command_service::CommandService;
 use crate::service::chunk_service::ChunkService;
 use crate::service::public_data_service::PublicDataService;
 use crate::service::pointer_service::PointerService;
-/*use crate::service::pnr_service::PnrService;
-use crate::service::register_service::RegisterService;
+use crate::service::pnr_service::PnrService;
+/*use crate::service::register_service::RegisterService;
 use crate::service::graph_service::GraphService;
 use crate::service::public_archive_service::PublicArchiveService;
 use crate::service::scratchpad_service::ScratchpadService;*/
@@ -39,7 +39,7 @@ pub mod crypto_tool;
 pub struct McpTool {
     command_service: Data<CommandService>,
     chunk_service: Data<ChunkService>,
-    /*pnr_service: Data<PnrService>,*/
+    pnr_service: Data<PnrService>,
     public_data_service: Data<PublicDataService>,
     pointer_service: Data<PointerService>,
     /*register_service: Data<RegisterService>,
@@ -58,7 +58,7 @@ impl McpTool {
     pub fn new(
         command_service: Data<CommandService>,
         chunk_service: Data<ChunkService>,
-        /*pnr_service: Data<PnrService>,*/
+        pnr_service: Data<PnrService>,
         public_data_service: Data<PublicDataService>,
         pointer_service: Data<PointerService>,
         /*register_service: Data<RegisterService>,
@@ -74,7 +74,7 @@ impl McpTool {
         Self {
             command_service,
             chunk_service,
-            /*pnr_service,*/
+            pnr_service,
             public_data_service,
             pointer_service,
             /*register_service,
@@ -87,7 +87,7 @@ impl McpTool {
             /*key_value_service,*/
             crypto_service,
             tool_router: Self::chunk_tool_router()
-                /*+ Self::pnr_tool_router()*/
+                + Self::pnr_tool_router()
                 + Self::command_tool_router()
                 + Self::public_data_tool_router()
                 + Self::pointer_tool_router()

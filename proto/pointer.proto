@@ -15,6 +15,7 @@ message Pointer {
   optional uint64 counter = 4;
   optional string cost = 5;
   optional string target_kind = 6;
+  optional bool is_final = 7;
 }
 
 message CreatePointerRequest {

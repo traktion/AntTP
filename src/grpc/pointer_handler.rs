@@ -31,6 +31,7 @@ impl From<Pointer> for ServicePointer {
             counter: p.counter,
             cost: p.cost,
             target_kind: p.target_kind,
+            is_final: p.is_final,
         }
     }
 }
@@ -44,6 +45,7 @@ impl From<ServicePointer> for Pointer {
             counter: p.counter,
             cost: p.cost,
             target_kind: p.target_kind,
+            is_final: p.is_final,
         }
     }
 }

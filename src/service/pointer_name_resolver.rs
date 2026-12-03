@@ -1,5 +1,4 @@
-/*use ant_protocol::storage::{ChunkAddress, Pointer, PointerAddress, PointerTarget};
-use autonomi::{Client, SecretKey};
+use ant_core::data::{MlDsaSecretKey, PointerTargetKind, XorName};
 use log::{debug, error, warn};
 use std::collections::HashSet;
 use once_cell::sync::Lazy;
@@ -7,12 +6,13 @@ use once_cell::sync::Lazy;
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
-use crate::error::GetError;
-use crate::error::pointer_error::PointerError;
 use crate::model::pnr::PnrZone;
-use crate::service::validate_immutable_address;
+use crate::service::{pointer_key_from_name, validate_immutable_address};
 use mockall::mock;
 use mockall_double::double;
+
+/// Maximum pointer hops followed when resolving a name (guards against cycles).
+const MAX_POINTER_HOPS: usize = 10;
 
 static PUBLIC_SUFFIX_LIST: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     let mut s = HashSet::new();
@@ -96,18 +96,17 @@ impl ResolvedRecord {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PointerNameResolver {
     pointer_caching_client: PointerCachingClient,
     chunk_caching_client: ChunkCachingClient,
-    pointer_name_resolver_secret_key: SecretKey,
+    resolver_secret_key: MlDsaSecretKey,
     ttl_default: u64,
 }
 
 mock! {
-    #[derive(Debug)]
     pub PointerNameResolver {
-        pub fn new(pointer_caching_client: PointerCachingClient, chunk_caching_client: ChunkCachingClient, pointer_name_resolver_secret_key: SecretKey, ttl_default: u64) -> Self;
+        pub fn new(pointer_caching_client: PointerCachingClient, chunk_caching_client: ChunkCachingClient, resolver_secret_key: MlDsaSecretKey, ttl_default: u64) -> Self;
         pub async fn is_resolved(&self, name: &String) -> bool;
         pub async fn resolve(&self, name: &String) -> Option<ResolvedRecord>;
     }
@@ -116,16 +115,23 @@ mock! {
     }
 }
 
+/// The end of a resolved pointer chain: the zone chunk and the pointers that led to it.
+struct ResolvedChain {
+    zone_address: XorName,
+    pointer_addresses: Vec<XorName>,
+    is_immutable: bool,
+}
+
 impl PointerNameResolver {
-    pub fn new(pointer_caching_client: PointerCachingClient, chunk_caching_client: ChunkCachingClient, pointer_name_resolver_secret_key: SecretKey, ttl_default: u64) -> PointerNameResolver {
-        PointerNameResolver { pointer_caching_client, chunk_caching_client, pointer_name_resolver_secret_key, ttl_default }
+    pub fn new(pointer_caching_client: PointerCachingClient, chunk_caching_client: ChunkCachingClient, resolver_secret_key: MlDsaSecretKey, ttl_default: u64) -> PointerNameResolver {
+        PointerNameResolver { pointer_caching_client, chunk_caching_client, resolver_secret_key, ttl_default }
     }
 
     pub async fn is_resolved(&self, name: &String) -> bool {
         self.resolve(name).await.is_some()
     }
 
-    fn validate_pnr_name(name: &str) -> bool {
+    pub fn validate_pnr_name(name: &str) -> bool {
         if name.is_empty() || name.len() > 63 {
             return false;
         }
@@ -178,119 +184,90 @@ impl PointerNameResolver {
         }
 
         let (zone_name, sub_name) = Self::split_name(name);
-        debug!("resolve: name={}, zone_name={}, sub_name={}", name, zone_name, sub_name);
+        let (resolver_owner, _) = pointer_key_from_name(&self.resolver_secret_key, zone_name.as_str());
+        let resolver_address = ant_core::data::pointer_address(&resolver_owner);
+        debug!("resolve: name={}, zone_name={}, sub_name={}, resolver_address={}", name, zone_name, sub_name, hex::encode(resolver_address));
 
-        let pointer_key = Client::register_key_from_name(&self.pointer_name_resolver_secret_key, zone_name.as_str());
-        debug!("found: zone_name={}, pointer_key={}, public_key={}", zone_name, pointer_key.to_hex(), &pointer_key.public_key().to_hex());
+        let chain = self.resolve_chain(resolver_address).await?;
+        let resolved_record = match self.resolve_map(&chain.zone_address, &sub_name).await {
+            Some(resolved_record) => {
+                // use resolved record TTL to update TTLs for cache
+                for pointer_address in &chain.pointer_addresses {
+                    let _ = self.pointer_caching_client.pointer_update_ttl(pointer_address, resolved_record.ttl).await;
+                }
+                resolved_record
+            }
+            // no zone record: a bare name resolves to the pointer target itself
+            None if sub_name.is_empty() => ResolvedRecord::new(hex::encode(chain.zone_address), self.ttl_default),
+            None => return None,
+        };
+        if chain.is_immutable && let Err(e) = validate_immutable_address(&resolved_record.address) {
+            warn!("Ignoring invalid immutable address for record in immutable PNR zone '{}': {}", name, e);
+            return None;
+        }
+        Some(resolved_record)
+    }
 
-        match self.resolve_pointer(&pointer_key.public_key().to_hex(), 0).await.ok() {
-            Some((pointer, is_immutable)) => match self.resolve_map(&pointer.target().to_hex(), &sub_name).await {
-                Some(resolved_record) => {
-                    if is_immutable {
-                        if let Err(e) = validate_immutable_address(&resolved_record.address) {
-                            warn!("Removing invalid immutable address for record in immutable PNR zone '{}': {}", name, e);
-                            return None;
-                        }
-                    }
-                    // use resolved record TTL to update TTLs for cache
-                    self.update_pointer_ttls(&pointer_key.public_key().to_hex(), resolved_record.ttl, 0).await.ok()?;
-                    Some(resolved_record) // return map target
-                },
+    /// Follows the pointer chain from the public resolver pointer to the zone chunk.
+    /// A resolver pointer targeting a chunk directly is an immutable zone.
+    async fn resolve_chain(&self, resolver_address: XorName) -> Option<ResolvedChain> {
+        let mut seen = HashSet::new();
+        let mut pointer_addresses = Vec::new();
+        let mut at = resolver_address;
+        for hop in 0..MAX_POINTER_HOPS {
+            if !seen.insert(at) {
+                error!("cyclic pointer chain at [{}] - resolve aborting", hex::encode(at));
+                return None;
+            }
+            let pointer = match self.pointer_caching_client.pointer_get(&at).await {
+                Ok(pointer) => pointer,
+                Err(_) => {
+                    debug!("no pointer found at [{}]", hex::encode(at));
+                    return None;
+                }
+            };
+            pointer_addresses.push(at);
+            let target = pointer.target();
+            match target.kind() {
+                Some(PointerTargetKind::Chunk) => return Some(ResolvedChain {
+                    zone_address: target.address,
+                    pointer_addresses,
+                    is_immutable: hop == 0,
+                }),
+                Some(PointerTargetKind::Pointer) => at = target.address,
                 None => {
-                    if sub_name.is_empty() {
-                        let address = pointer.target().to_hex();
-                        if is_immutable {
-                            if let Err(e) = validate_immutable_address(&address) {
-                                warn!("Removing invalid immutable address for immutable PNR zone '{}': {}", name, e);
-                                return None;
-                            }
-                        }
-                        Some(ResolvedRecord::new(address, self.ttl_default)) // return pointer target if no sub-name
-                    } else {
-                        None
-                    }
+                    warn!("unknown pointer target kind [{}] at [{}]", target.kind_tag(), hex::encode(at));
+                    return None;
                 }
             }
-            None => None,
         }
+        error!("pointer chain from [{}] exceeds {} hops - resolve aborting", hex::encode(resolver_address), MAX_POINTER_HOPS);
+        None
     }
 
-    async fn resolve_pointer(&self, address: &String, iteration: usize) -> Result<(Pointer, bool), PointerError> {
-        debug!("resolve_pointer: address={}, iteration={}", address, iteration);
-        if iteration > 10 {
-            error!("cyclic reference loop - resolve aborting");
-            Err(PointerError::GetError(GetError::RecordNotFound(format!("Too many iterations which resolving: {}", address))))
-        } else {
-            match PointerAddress::from_hex(address) {
-                Ok(pointer_address) => match self.pointer_caching_client.pointer_get(&pointer_address).await {
-                    Ok(pointer) => {
-                        let is_immutable = iteration == 0 && matches!(pointer.target(), PointerTarget::ChunkAddress(_));
-                        match pointer.target() {
-                            PointerTarget::ChunkAddress(_) => Ok((pointer, is_immutable)),
-                            _ => {
-                                let (p, _) = Box::pin(self.resolve_pointer(&pointer.target().to_hex(), iteration + 1)).await?;
-                                Ok((p, is_immutable))
-                            }
+    async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<ResolvedRecord> {
+        match self.chunk_caching_client.chunk_get_internal(zone_address).await {
+            Ok(chunk) => match serde_json::from_slice::<PnrZone>(&chunk.content) {
+                Ok(pnr_zone) => {
+                    debug!("deserialized {} PNR records", pnr_zone.records.len());
+                    match pnr_zone.records.get(sub_name) {
+                        Some(pnr_record) => {
+                            debug!("found PNR record for sub_name: '{}'", sub_name);
+                            Some(ResolvedRecord::new(pnr_record.address.to_string(), pnr_record.ttl))
                         }
-                    }
-                    Err(_) => Err(PointerError::GetError(GetError::RecordNotFound(format!("Not found: {}", address))))
-                }
-                Err(_) => Err(PointerError::GetError(GetError::RecordNotFound(format!("Not found: {}", address))))
-            }
-        }
-    }
-
-    async fn update_pointer_ttls(&self, address: &String, ttl_override: u64, iteration: usize) -> Result<Pointer, PointerError> {
-        debug!("update_pointer_ttls: address={}, iteration={}, ttl_override={}", address, iteration, ttl_override);
-        if iteration > 10 {
-            error!("cyclic reference loop - resolve aborting");
-            Err(PointerError::GetError(GetError::RecordNotFound(format!("Too many iterations which resolving: {}", address))))
-        } else {
-            match PointerAddress::from_hex(address) {
-                Ok(pointer_address) => {
-                    match self.pointer_caching_client.pointer_get(&pointer_address).await {
-                        Ok(pointer) => {
-                            self.pointer_caching_client.pointer_update_ttl(&pointer.address(), ttl_override).await?;
-                            match pointer.target() {
-                                PointerTarget::ChunkAddress(_) => Ok(pointer),
-                                _ => Box::pin(self.update_pointer_ttls(&pointer.target().to_hex(), ttl_override, iteration + 1)).await,
-                            }
-                        }
-                        Err(_) => Err(PointerError::GetError(GetError::RecordNotFound(format!("Not found: {}", address))))
-                    }
-                }
-                Err(_) => Err(PointerError::GetError(GetError::RecordNotFound(format!("Not found: {}", address))))
-            }
-        }
-    }
-
-    pub async fn resolve_map(&self, name: &String, sub_name: &String) -> Option<ResolvedRecord> {
-        match ChunkAddress::from_hex(&name) {
-            Ok(chunk_address) => match self.chunk_caching_client.chunk_get_internal(&chunk_address).await {
-                Ok(chunk) => {
-                    match serde_json::from_slice::<PnrZone>(&chunk.value) {
-                        Ok(pnr_zone) => {
-                            debug!("deserialized {} PNR records", pnr_zone.records.len());
-                            if let Some(pnr_record) = pnr_zone.records.get(sub_name) {
-                                debug!("found PNR record for sub_name: '{}'", sub_name);
-                                return Some(ResolvedRecord::new(pnr_record.address.to_string(), pnr_record.ttl));
-                            }
+                        None => {
                             debug!("no PNR record found for sub_name: '{}'", sub_name);
                             None
                         }
-                        Err(e) => {
-                            warn!("failed to deserialize chunk as PNR records: {}", e);
-                            None
-                        }
                     }
-                },
+                }
                 Err(e) => {
-                    warn!("failed to get chunk content: {:?}", e);
+                    warn!("failed to deserialize chunk as PNR records: {}", e);
                     None
                 }
             },
             Err(e) => {
-                warn!("failed to get chunk_address from name: {:?}", e);
+                warn!("failed to get chunk content: {:?}", e);
                 None
             }
         }
@@ -300,79 +277,76 @@ impl PointerNameResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use crate::client::MockChunkCachingClient;
-    use crate::client::MockPointerCachingClient;
-    use crate::model::pnr::{PnrRecord, PnrRecordType};
+    use crate::client::{MockChunkCachingClient, MockPointerCachingClient};
     use crate::error::chunk_error::ChunkError;
-    use autonomi::{Chunk, ChunkAddress};
+    use crate::error::pointer_error::PointerError;
+    use crate::error::GetError;
+    use crate::model::pnr::{PnrRecord, PnrRecordType};
+    use ant_core::data::{ml_dsa_65, pointer_address, DataChunk, MlDsaPublicKey, Pointer, PointerTarget, FINAL_COUNTER};
     use bytes::Bytes;
+    use std::collections::HashMap;
 
-    fn create_test_resolver(
-        mock_pointer_caching_client: MockPointerCachingClient,
-        mock_chunk_caching_client: MockChunkCachingClient,
-    ) -> PointerNameResolver {
-        let secret_key = SecretKey::random();
-        PointerNameResolver::new(mock_pointer_caching_client, mock_chunk_caching_client, secret_key, 3600)
+    const RECORD_ADDRESS: &str = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
+
+    fn resolver_key() -> MlDsaSecretKey {
+        ml_dsa_65().generate_keypair_from_seed(&[3u8; 32]).1
     }
 
-    #[tokio::test]
-    async fn test_resolve_empty_name() {
-        let mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_chunk_caching_client = MockChunkCachingClient::default();
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-
-        assert!(resolver.resolve(&"".to_string()).await.is_none());
+    fn resolver_owner(zone_name: &str) -> (MlDsaPublicKey, MlDsaSecretKey) {
+        pointer_key_from_name(&resolver_key(), zone_name)
     }
 
-    #[tokio::test]
-    async fn test_resolve_pointer_not_found() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(|_| Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string()))));
-
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-        let result = resolver.resolve(&"testname".to_string()).await;
-
-        assert!(result.is_none());
+    fn zone_chunk(records: HashMap<String, PnrRecord>) -> DataChunk {
+        let zone = PnrZone::new("zone".to_string(), records, None, None);
+        DataChunk::from_content(Bytes::from(serde_json::to_vec(&zone).unwrap()))
     }
 
-    #[tokio::test]
-    async fn test_resolve_pointer_to_chunk_directly() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        let target_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        let pointer = Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(target_chunk_address));
-        
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |_| Ok(pointer.clone()));
-
-        // resolve_map fails (no chunk found)
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(|_| Err(ChunkError::GetError(GetError::RecordNotFound("Not found".to_string()))));
-
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-        let result = resolver.resolve(&"testname".to_string()).await;
-
-        assert!(result.is_some());
-        let record = result.unwrap();
-        assert_eq!(record.address, target_chunk_address.to_hex());
-        assert_eq!(record.ttl, 3600);
+    /// Mock pointer client serving the given records by address (anything else is not found).
+    fn pointers(records: Vec<Pointer>) -> MockPointerCachingClient {
+        let by_address: HashMap<XorName, Pointer> = records.into_iter().map(|p| (p.address(), p)).collect();
+        let mut mock = MockPointerCachingClient::default();
+        let lookup = by_address.clone();
+        mock.expect_pointer_get().returning(move |address| lookup.get(address).cloned()
+            .ok_or_else(|| PointerError::GetError(GetError::RecordNotFound("not found".to_string()))));
+        mock.expect_pointer_update_ttl().returning(move |address, _| by_address.get(address).cloned()
+            .ok_or_else(|| PointerError::GetError(GetError::RecordNotFound("not found".to_string()))));
+        mock
     }
 
-    #[tokio::test]
-    async fn test_validate_pnr_name() {
+    fn chunks(chunk: DataChunk) -> MockChunkCachingClient {
+        let mut mock = MockChunkCachingClient::default();
+        mock.expect_chunk_get_internal().returning(move |address| {
+            if *address == chunk.address { Ok(chunk.clone()) } else { Err(ChunkError::GetError(GetError::RecordNotFound("not found".to_string()))) }
+        });
+        mock
+    }
+
+    fn resolver(pointer_client: MockPointerCachingClient, chunk_client: MockChunkCachingClient) -> PointerNameResolver {
+        PointerNameResolver::new(pointer_client, chunk_client, resolver_key(), 3600)
+    }
+
+    /// Mutable zone: resolver pointer (final transfer) -> personal pointer -> zone chunk.
+    fn mutable_zone(zone_name: &str, chunk: &DataChunk) -> Vec<Pointer> {
+        let (personal_owner, personal_sk) = ml_dsa_65().generate_keypair_from_seed(&[4u8; 32]);
+        let personal = Pointer::create(&personal_sk, &personal_owner, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap();
+        let (owner, sk) = resolver_owner(zone_name);
+        let public = Pointer::sign(&sk, &owner, FINAL_COUNTER, PointerTarget::new(PointerTargetKind::Pointer, personal.address())).unwrap();
+        vec![public, personal]
+    }
+
+    /// Immutable zone: resolver pointer (final freeze) -> zone chunk.
+    fn immutable_zone(zone_name: &str, chunk: &DataChunk) -> Vec<Pointer> {
+        let (owner, sk) = resolver_owner(zone_name);
+        vec![Pointer::sign(&sk, &owner, FINAL_COUNTER, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap()]
+    }
+
+    #[test]
+    fn test_validate_pnr_name() {
         assert!(PointerNameResolver::validate_pnr_name("test"));
         assert!(PointerNameResolver::validate_pnr_name("test-name"));
         assert!(PointerNameResolver::validate_pnr_name("sub.test-name"));
         assert!(PointerNameResolver::validate_pnr_name("a".repeat(63).as_str()));
-        
+
         assert!(!PointerNameResolver::validate_pnr_name(""));
         assert!(!PointerNameResolver::validate_pnr_name("-test"));
         assert!(!PointerNameResolver::validate_pnr_name("test-"));
@@ -382,290 +356,71 @@ mod tests {
 
     #[test]
     fn test_split_name() {
-        let (zone, sub) = PointerNameResolver::split_name("sub.zone");
-        assert_eq!(zone, "zone");
-        assert_eq!(sub, "sub");
-
-        let (zone, sub) = PointerNameResolver::split_name("sub1.sub2.zone");
-        assert_eq!(zone, "zone");
-        assert_eq!(sub, "sub1.sub2");
-
-        let (zone, sub) = PointerNameResolver::split_name("zone.com");
-        assert_eq!(zone, "zone.com");
-        assert_eq!(sub, "");
-
-        let (zone, sub) = PointerNameResolver::split_name("sub.zone.com");
-        assert_eq!(zone, "zone.com");
-        assert_eq!(sub, "sub");
-
-        let (zone, sub) = PointerNameResolver::split_name("sub1.sub2.zone.com");
-        assert_eq!(zone, "zone.com");
-        assert_eq!(sub, "sub1.sub2");
-
-        let (zone, sub) = PointerNameResolver::split_name("zone.co.uk");
-        assert_eq!(zone, "zone.co.uk");
-        assert_eq!(sub, "");
-
-        let (zone, sub) = PointerNameResolver::split_name("sub.zone.co.uk");
-        assert_eq!(zone, "zone.co.uk");
-        assert_eq!(sub, "sub");
+        assert_eq!(PointerNameResolver::split_name("zone"), ("zone".to_string(), "".to_string()));
+        assert_eq!(PointerNameResolver::split_name("sub.zone"), ("zone".to_string(), "sub".to_string()));
+        assert_eq!(PointerNameResolver::split_name("sub1.sub2.zone"), ("zone".to_string(), "sub1.sub2".to_string()));
+        assert_eq!(PointerNameResolver::split_name("zone.com"), ("zone.com".to_string(), "".to_string()));
+        assert_eq!(PointerNameResolver::split_name("sub.zone.com"), ("zone.com".to_string(), "sub".to_string()));
+        assert_eq!(PointerNameResolver::split_name("zone.co.uk"), ("zone.co.uk".to_string(), "".to_string()));
+        assert_eq!(PointerNameResolver::split_name("sub.zone.co.uk"), ("zone.co.uk".to_string(), "sub".to_string()));
     }
 
     #[tokio::test]
-    async fn test_resolve_with_subname() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        let map_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        let pointer = Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(map_chunk_address));
-        
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |_| Ok(pointer.clone()));
-
-        mock_pointer_caching_client
-            .expect_pointer_update_ttl()
-            .returning(|_, _| Ok(Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap()))));
-
-        let mut records = HashMap::new();
-        let valid_address = "b40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        records.insert("sub".to_string(), PnrRecord::new(valid_address.clone(), PnrRecordType::A, 100));
-        let pnr_zone = PnrZone::new("testname".to_string(), records, None, None);
-        let pnr_zone_bytes = serde_json::to_vec(&pnr_zone).unwrap();
-
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(move |_| Ok(Chunk::new(Bytes::from(pnr_zone_bytes.clone()))));
-
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-        let result = resolver.resolve(&"sub.testname".to_string()).await;
-
-        assert!(result.is_some());
-        let record = result.unwrap();
-        assert_eq!(record.address, valid_address);
-        assert_eq!(record.ttl, 100);
+    async fn test_resolve_invalid_or_unknown_name() {
+        let resolver = resolver(pointers(vec![]), MockChunkCachingClient::default());
+        assert!(resolver.resolve(&"".to_string()).await.is_none());
+        assert!(resolver.resolve(&"unknown".to_string()).await.is_none());
+        assert!(!resolver.is_resolved(&"unknown".to_string()).await);
     }
 
     #[tokio::test]
-    async fn test_resolve_pointer_to_pnr_map() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        let map_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        let pointer = Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(map_chunk_address));
-        
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |_| Ok(pointer.clone()));
+    async fn test_resolve_mutable_zone_default_and_sub_name() {
+        let chunk = zone_chunk(HashMap::from([
+            ("".to_string(), PnrRecord::new(RECORD_ADDRESS.to_string(), PnrRecordType::X, 120)),
+            ("www".to_string(), PnrRecord::new("not-immutable-is-ok-when-mutable".to_string(), PnrRecordType::A, 30)),
+        ]));
+        let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
 
-        mock_pointer_caching_client
-            .expect_pointer_update_ttl()
-            .returning(|_, _| Ok(Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap()))));
-
-        let resolved_address = "b40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        let pnr_zone = PnrZone::new(
-            "test.name".to_string(),
-            HashMap::from([("".to_string(), PnrRecord::new(resolved_address.clone(), PnrRecordType::A, 60))]),
-            None,
-            None
-        );
-        let chunk_value = serde_json::to_vec(&pnr_zone).unwrap();
-        let chunk = Chunk::new(Bytes::from(chunk_value));
-
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(move |_| Ok(chunk.clone()));
-
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-        let result = resolver.resolve(&"testname".to_string()).await;
-
-        assert!(result.is_some());
-        let record = result.unwrap();
-        assert_eq!(record.address, resolved_address);
-        assert_eq!(record.ttl, 60);
+        let default = resolver.resolve(&"zone".to_string()).await.unwrap();
+        assert_eq!(default.address, RECORD_ADDRESS);
+        assert_eq!(default.ttl, 120);
+        let sub = resolver.resolve(&"www.zone".to_string()).await.unwrap();
+        assert_eq!(sub.address, "not-immutable-is-ok-when-mutable");
+        assert_eq!(sub.ttl, 30);
+        assert!(resolver.resolve(&"missing.zone".to_string()).await.is_none());
     }
 
     #[tokio::test]
-    async fn test_resolve_pointer_chain() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+    async fn test_resolve_immutable_zone() {
+        let chunk = zone_chunk(HashMap::from([
+            ("".to_string(), PnrRecord::new(RECORD_ADDRESS.to_string(), PnrRecordType::X, 60)),
+            ("bad".to_string(), PnrRecord::new("short".to_string(), PnrRecordType::X, 60)),
+        ]));
+        let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk));
 
-        let sk1 = SecretKey::random();
-        let sk2 = SecretKey::random();
-        let addr2 = PointerAddress::from_hex(&sk2.public_key().to_hex()).unwrap();
-        let target_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        
-        let p1 = Pointer::new(&sk1, 0, PointerTarget::PointerAddress(addr2));
-        let p2 = Pointer::new(&sk2, 0, PointerTarget::ChunkAddress(target_chunk_address));
-
-        let p1_clone = p1.clone();
-        let p2_clone = p2.clone();
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |addr: &PointerAddress| {
-                if addr.to_hex() == p1_clone.address().to_hex() {
-                    Ok(p1_clone.clone())
-                } else if addr.to_hex() == p2_clone.address().to_hex() {
-                    Ok(p2_clone.clone())
-                } else {
-                    Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string())))
-                }
-            });
-
-        // We need to know the name that hashes to sk1.
-        // But Client::register_key_from_name is deterministic.
-        // Let's use a fixed secret key for the resolver so we can predict the pointer key.
-        
-        let resolver_sk = SecretKey::from_hex("55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce").unwrap();
-        let name = "testname";
-        let expected_pointer_key = Client::register_key_from_name(&resolver_sk, name);
-        let expected_addr = PointerAddress::from_hex(&expected_pointer_key.public_key().to_hex()).unwrap();
-
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-
-        let p1 = Pointer::new(&expected_pointer_key, 0, PointerTarget::PointerAddress(addr2));
-        let p1_clone = p1.clone();
-        let p2_clone = p2.clone();
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |addr: &PointerAddress| {
-                if addr.to_hex() == expected_addr.to_hex() {
-                    Ok(p1_clone.clone())
-                } else if addr.to_hex() == addr2.to_hex() {
-                    Ok(p2_clone.clone())
-                } else {
-                    Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string())))
-                }
-            });
-
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(|_| Err(ChunkError::GetError(GetError::RecordNotFound("Not found".to_string()))));
-
-        let _resolver = PointerNameResolver::new(mock_pointer_caching_client, mock_chunk_caching_client, resolver_sk, 3600);
-        let result = _resolver.resolve(&name.to_string()).await;
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().address, target_chunk_address.to_hex());
+        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().address, RECORD_ADDRESS);
+        // immutable zones may only point at immutable addresses
+        assert!(resolver.resolve(&"bad.zone".to_string()).await.is_none());
     }
 
     #[tokio::test]
-    async fn test_resolve_pointer_cycle() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        let sk1 = SecretKey::random();
-        let addr1 = PointerAddress::from_hex(&sk1.public_key().to_hex()).unwrap();
-        let sk2 = SecretKey::random();
-        let addr2 = PointerAddress::from_hex(&sk2.public_key().to_hex()).unwrap();
-        
-        let p1 = Pointer::new(&sk1, 0, PointerTarget::PointerAddress(addr2));
-        let p2 = Pointer::new(&sk2, 0, PointerTarget::PointerAddress(addr1));
+    async fn test_resolve_pointer_target_without_zone_records() {
+        // a resolver pointer to a non-zone chunk resolves the bare name to the chunk itself
+        let chunk = DataChunk::from_content(Bytes::from_static(b"not a pnr zone"));
+        let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk.clone()));
 
-        let p1_clone = p1.clone();
-        let p2_clone = p2.clone();
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |addr: &PointerAddress| {
-                if addr.to_hex() == addr1.to_hex() {
-                    Ok(p1_clone.clone())
-                } else {
-                    Ok(p2_clone.clone())
-                }
-            });
-
-        let resolver = PointerNameResolver::new(mock_pointer_caching_client, mock_chunk_caching_client, sk1, 3600);
-        
-        // This should hit the 10 iteration limit
-        let result = resolver.resolve_pointer(&addr1.to_hex(), 0).await;
-        assert!(result.is_err());
+        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().address, hex::encode(chunk.address));
+        assert!(resolver.resolve(&"www.zone".to_string()).await.is_none());
     }
 
     #[tokio::test]
-    async fn test_resolve_immutable_validation_fail() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        // Invalid 64-char hex address (contains 'g')
-        let invalid_addr = "g".repeat(64);
-        let target_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        
-        let pointer = Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(target_chunk_address));
-        
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |_| Ok(pointer.clone()));
+    async fn test_resolve_pointer_cycle_aborts() {
+        let (owner, sk) = resolver_owner("zone");
+        let (other_owner, other_sk) = ml_dsa_65().generate_keypair_from_seed(&[5u8; 32]);
+        let public = Pointer::create(&sk, &owner, PointerTarget::new(PointerTargetKind::Pointer, pointer_address(&other_owner))).unwrap();
+        let back = Pointer::create(&other_sk, &other_owner, PointerTarget::new(PointerTargetKind::Pointer, pointer_address(&owner))).unwrap();
+        let resolver = resolver(pointers(vec![public, back]), MockChunkCachingClient::default());
 
-        // resolve_map returns a record with an invalid address
-        let mut records = HashMap::new();
-        records.insert("".to_string(), PnrRecord::new(invalid_addr, PnrRecordType::A, 60));
-        let pnr_zone = PnrZone::new("testname".to_string(), records, None, None);
-        let chunk = Chunk::new(Bytes::from(serde_json::to_vec(&pnr_zone).unwrap()));
-
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(move |_| Ok(chunk.clone()));
-
-        let resolver = create_test_resolver(mock_pointer_caching_client, mock_chunk_caching_client);
-        let result = resolver.resolve(&"testname".to_string()).await;
-
-        assert!(result.is_none());
+        assert!(resolver.resolve(&"zone".to_string()).await.is_none());
     }
-
-    #[tokio::test]
-    async fn test_resolve_immutable_direct_validation_fail() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_chunk_caching_client = MockChunkCachingClient::default();
-        
-        let target_chunk_address = ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap();
-        let sk2 = SecretKey::random();
-        
-        // Use fixed resolver SK to match name
-        let resolver_sk = SecretKey::from_hex("55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce").unwrap();
-        let name = "testname";
-        let expected_pointer_key = Client::register_key_from_name(&resolver_sk, name);
-        let expected_addr = PointerAddress::from_hex(&expected_pointer_key.public_key().to_hex()).unwrap();
-
-        let addr2 = PointerAddress::from_hex(&sk2.public_key().to_hex()).unwrap();
-        
-        let p1 = Pointer::new(&expected_pointer_key, 0, PointerTarget::PointerAddress(addr2));
-        let p2 = Pointer::new(&sk2, 0, PointerTarget::ChunkAddress(target_chunk_address));
-
-        let p1_clone = p1.clone();
-        let p2_clone = p2.clone();
-
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(move |addr: &PointerAddress| {
-                if addr.to_hex() == expected_addr.to_hex() {
-                    Ok(p1_clone.clone())
-                } else {
-                    Ok(p2_clone.clone())
-                }
-            });
-
-        mock_pointer_caching_client
-            .expect_pointer_update_ttl()
-            .returning(|_, _| Ok(Pointer::new(&SecretKey::random(), 0, PointerTarget::ChunkAddress(ChunkAddress::from_hex("a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527").unwrap()))));
-
-        // Mock resolve_map to return a record with "invalid" address
-        let mut records = HashMap::new();
-        records.insert("sub".to_string(), PnrRecord::new("invalid".to_string(), PnrRecordType::A, 60));
-        let pnr_zone = PnrZone::new("testname".to_string(), records, None, None);
-        let chunk = Chunk::new(Bytes::from(serde_json::to_vec(&pnr_zone).unwrap()));
-
-        mock_chunk_caching_client
-            .expect_chunk_get_internal()
-            .returning(move |_| Ok(chunk.clone()));
-
-        // If it's NOT immutable (chain of pointers), it should NOT fail validation (because it doesn't run it)
-        let resolver = PointerNameResolver::new(mock_pointer_caching_client, mock_chunk_caching_client, resolver_sk, 3600);
-        let result = resolver.resolve(&"sub.testname".to_string()).await;
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().address, "invalid");
-    }
-}*/
+}

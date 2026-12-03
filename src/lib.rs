@@ -69,10 +69,11 @@ use crate::client::command::command_details::CommandDetails;
 /*#[double]
 use crate::service::access_checker::AccessChecker;
 #[double]
-use crate::service::bookmark_resolver::BookmarkResolver;
+use crate::service::bookmark_resolver::BookmarkResolver;*/
 #[double]
 use crate::service::pointer_name_resolver::PointerNameResolver;
-use crate::service::pnr_service::PnrService;*/
+use crate::service::pnr_service::PnrService;
+use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent};
 /*use crate::service::key_value_service::KeyValueService;*/
 use crate::service::chunk_service::{Chunk, ChunkService};
@@ -104,8 +105,8 @@ use crate::grpc::chunk_handler::{ChunkHandler, ChunkServiceServer};
 use crate::grpc::graph_handler::{GraphHandler, GraphServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::command_handler::{CommandHandler, CommandServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::pnr_handler::{PnrHandler, PnrServiceServer};*/
+#[cfg(not(grpc_disabled))]
+use crate::grpc::pnr_handler::{PnrHandler, PnrServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
 /*#[cfg(not(grpc_disabled))]
@@ -176,12 +177,12 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             public_data_controller::post_public_data,
             public_data_controller::push_public_data,
             command_controller::get_commands,
-            /*pnr_controller::get_pnr,
+            pnr_controller::get_pnr,
             pnr_controller::post_mutable_pnr,
             pnr_controller::post_immutable_pnr,
             pnr_controller::put_pnr,
             pnr_controller::put_pnr_record,
-            pnr_controller::patch_pnr,*/
+            pnr_controller::patch_pnr,
             /*key_value_controller::post_key_value,
             key_value_controller::post_key_value_binary,
             key_value_controller::get_key_value,
@@ -193,7 +194,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             crypto_controller::post_decrypt*/
         ),
         components(
-            schemas(PublicArchiveForm, ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, ArchiveType, Resolve, Crypto, CryptoContent)
+            schemas(PublicArchiveForm, ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, ArchiveType, Resolve, Crypto, CryptoContent)
         )
     )]
     struct ApiDoc;
@@ -242,7 +243,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     //let register_caching_client = RegisterCachingClient::new(caching_client.clone());
     //let scratchpad_caching_client = ScratchpadCachingClient::new(caching_client.clone());
 
-    //let pointer_name_resolver_data = Data::new(PointerNameResolver::new(pointer_caching_client.clone(), chunk_caching_client.clone(), ant_tp_config.get_resolver_private_key().unwrap(), ant_tp_config.cached_mutable_ttl));
+    let pointer_name_resolver_data = Data::new(PointerNameResolver::new(pointer_caching_client.clone(), chunk_caching_client.clone(), ant_tp_config.get_resolver_private_key().expect("invalid resolver seed"), ant_tp_config.cached_mutable_ttl));
 
     /*let bookmark_resolver_data = hydrate_bookmark_resolver(
         &ant_tp_config, &command_executor, &caching_client, &streaming_client, pointer_name_resolver_data.clone()).await;
@@ -250,7 +251,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         &ant_tp_config, &command_executor, &caching_client, &streaming_client, &bookmark_resolver_data, &pointer_name_resolver_data).await;*/
 
     let resolver_service_data = Data::new(
-        ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), register_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(), pointer_name_resolver_data.clone(),*/ ant_tp_config.cached_mutable_ttl)
+        ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), register_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
     );
 
     // schedule idle disconnects for client_harness
@@ -285,7 +286,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         archive_caching_client.clone(),
         file_service.clone()
     ));
-    //let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
+    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     //let key_value_service_data = Data::new(KeyValueService::new(public_data_service_data.clone(), pnr_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
 
@@ -293,7 +294,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let mcp_tool = McpTool::new(
         command_service_data.clone(),
         chunk_service_data.clone(),
-        /*pnr_service_data.clone(),*/
+        pnr_service_data.clone(),
         public_data_service_data.clone(),
         pointer_service_data.clone(),
         /*register_service_data.clone(),*/
@@ -321,7 +322,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         let chunk_handler = ChunkHandler::new(chunk_service_data.clone());
         //let graph_handler = GraphHandler::new(graph_service_data.clone(), evm_wallet_data.clone());
         let command_handler = CommandHandler::new(command_service_data.clone());
-        //let pnr_handler = PnrHandler::new(pnr_service_data.clone(), evm_wallet_data.clone());
+        let pnr_handler = PnrHandler::new(pnr_service_data.clone());
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
         //let public_archive_handler = PublicArchiveHandler::new(public_archive_service_data.clone(), evm_wallet_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
@@ -346,7 +347,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(ChunkServiceServer::new(chunk_handler))
                 //.add_service(GraphServiceServer::new(graph_handler))
                 .add_service(CommandServiceServer::new(command_handler))
-                //.add_service(PnrServiceServer::new(pnr_handler))
+                .add_service(PnrServiceServer::new(pnr_handler))
                 .add_service(PublicServiceServer::new(public_data_handler))
                 //.add_service(PublicArchiveServiceServer::new(public_archive_handler))
                 .add_service(ArchiveServiceServer::new(archive_handler))
@@ -422,10 +423,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 format!("{}graph_entry/{{address}}", API_BASE).as_str(),
                 web::get().to(graph_controller::get_graph_entry)
             )*/
-            /*.route(
+            .route(
                 format!("{}pnr/{{name}}", API_BASE).as_str(),
                 web::get().to(pnr_controller::get_pnr)
-            )*/
+            )
             .route(
                 format!("{}binary/public_data/{{address}}", API_BASE).as_str(),
                 web::get().to(public_data_controller::get_public_data)
@@ -502,7 +503,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(command_status_data.clone())
             //.app_data(access_checker_data.clone())
             //.app_data(bookmark_resolver_data.clone())
-            //.app_data(pointer_name_resolver_data.clone())
+            .app_data(pointer_name_resolver_data.clone())
             .app_data(command_service_data.clone())
             .app_data(chunk_service_data.clone())
             //.app_data(graph_service_data.clone())
@@ -515,7 +516,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             //.app_data(register_service_data.clone())
             .app_data(resolver_service_data.clone())
             //.app_data(scratchpad_service_data.clone())
-            //.app_data(pnr_service_data.clone())
+            .app_data(pnr_service_data.clone())
             //.app_data(key_value_service_data.clone())
             .app_data(web::PayloadConfig::new(1024 * 1024 * 10));
 
@@ -652,26 +653,26 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     format!("{}binary/public_data", API_BASE).as_str(),
                     web::post().to(public_data_controller::post_public_data)
                 )
-                /*.route(
+                .route(
                     format!("{}pnr/mutable", API_BASE).as_str(),
                     web::post().to(pnr_controller::post_mutable_pnr)
-                )*/
-                /*.route(
+                )
+                .route(
                     format!("{}pnr/immutable", API_BASE).as_str(),
                     web::post().to(pnr_controller::post_immutable_pnr)
-                )*/
-                /*.route(
+                )
+                .route(
                     format!("{}pnr/{{name}}", API_BASE).as_str(),
                     web::put().to(pnr_controller::put_pnr)
-                )*/
-                /*.route(
+                )
+                .route(
                     format!("{}pnr/{{name}}", API_BASE).as_str(),
                     web::patch().to(pnr_controller::patch_pnr)
-                )*/
-                /*.route(
+                )
+                .route(
                     format!("{}pnr/{{name}}/{{record}}", API_BASE).as_str(),
                     web::put().to(pnr_controller::put_pnr_record)
-                )*/
+                )
         };
 
         if actix_config.static_file_directory != "" {

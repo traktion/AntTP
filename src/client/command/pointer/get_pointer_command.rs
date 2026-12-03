@@ -37,18 +37,22 @@ impl Command for GetPointerCommand {
         let client = self.client_harness.get_ref().lock().await.get_client().await?;
         let pointer_address_hex = hex::encode(self.pointer_address);
         debug!("refreshing hybrid cache with pointer for [{}] from network", pointer_address_hex);
-        match client.pointer_get(&self.pointer_address).await? {
+        let new_cache_item = match client.pointer_get(&self.pointer_address).await? {
             Some(pointer) => {
-                let new_cache_item = CacheItem::new(Some(pointer.to_bytes()), self.ttl);
-                self.hybrid_cache.insert(
-                    format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex),
-                    rmp_serde::to_vec(&new_cache_item)?
-                );
                 info!("refreshed hybrid cache with pointer for [{}] from network", pointer_address_hex);
-                Ok(())
+                CacheItem::new(Some(pointer.to_bytes()), self.ttl)
             }
-            None => Err(CommandError::Recoverable(format!("pointer [{}] not found on network", pointer_address_hex)))
-        }
+            None => {
+                // store negative cache to avoid repeated lookups
+                info!("refreshed hybrid cache with negative pointer for [{}] from network", pointer_address_hex);
+                CacheItem::new(None, self.ttl * 10)
+            }
+        };
+        self.hybrid_cache.insert(
+            format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex),
+            rmp_serde::to_vec(&new_cache_item)?
+        );
+        Ok(())
     }
 
     fn action_hash(&self) -> Vec<u8> {

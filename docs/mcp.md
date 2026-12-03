@@ -36,7 +36,6 @@ In your `mcp_servers.json` (or equivalent configuration):
 The MCP server provides tools for interacting with various Autonomi data types:
 *   **Chunks:** Create and retrieve immutable data chunks.
 *   **Files:** Upload and download files.
-*   **Registers:** Manage mutable registers.
 *   **Pointers:** Create and resolve pointers.
 *   **Archives:** Work with public archives and tarchives.
 *   **PNR:** Resolve human-readable names via the Pointer Name Resolver.

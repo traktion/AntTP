@@ -34,7 +34,7 @@ AntTP is actively developed, with many features planned to enhance its capabilit
 ## API Integration
 
 ### REST API
-- [x] Pointer, Register, Chunk, Public Archive
+- [x] Pointer, Chunk, Public Archive
 - [x] Async command/upload queue
 - [x] Tarchive & PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
@@ -42,14 +42,14 @@ AntTP is actively developed, with many features planned to enhance its capabilit
 - [ ] Data upload cost analysis
 
 ### gRPC API
-- [x] Pointer, Register, Chunk, Public Archive
+- [x] Pointer, Chunk, Public Archive
 - [x] Tarchive & PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
 - [ ] Vault & Wallet management
 - [ ] Data upload cost analysis
 
 ### MCP API
-- [x] Pointer, Register, Chunk, Public Archive
+- [x] Pointer, Chunk, Public Archive
 - [x] Tarchive & PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
 - [ ] Vault & Wallet management

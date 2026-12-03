@@ -26,7 +26,6 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 *   **[Data Types](docs/data_types/)** - Detailed technical documentation for network data types.
     *   [Chunks](docs/data_types/chunks.md)
     *   [Files](docs/data_types/files.md)
-    *   [Registers](docs/data_types/registers.md)
     *   [Pointers](docs/data_types/pointers.md)
     *   [Archives](docs/data_types/archives.md)
     *   [PNR](docs/data_types/pnr.md)

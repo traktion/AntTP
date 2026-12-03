@@ -11,13 +11,10 @@ use thiserror::Error;
 use tokio::sync::mpsc::error::SendError;
 
 pub mod chunk_error;
-//pub mod graph_error;
 pub mod pointer_error;
 //pub mod public_archive_error;
 pub mod tarchive_error;
 pub mod public_data_error;
-//pub mod register_error;
-//pub mod scratchpad_error;
 pub mod archive_error;
 // todo: split into a crate + separate files
 
@@ -182,16 +179,6 @@ impl From<FromHexError> for GetError {
         Self::BadAddress(value.to_string())
     }
 }
-
-/*impl From<RegisterError> for GetError {
-    fn from(value: RegisterError) -> Self {
-        match value {
-            // todo: add other error mappings
-            RegisterError::Corrupt(_) => Self::Decryption(value.to_string()),
-            _ => Self::BadAddress(value.to_string()),
-        }
-    }
-}*/
 
 #[derive(Error, Debug, Serialize)]
 pub enum GetStreamError {

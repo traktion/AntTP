@@ -7,11 +7,7 @@ This directory contains the Postman collection for testing the AntTP API.
 The collection `anttp_postman_collection.json` provides a comprehensive set of REST API requests for the following services:
 
 - **Chunk**: Create and retrieve data chunks (JSON and Binary).
-- **Register**: Create, update, and retrieve registers and their history.
 - **Pointer**: Create, update, and retrieve pointers to chunks or other pointers.
-- **Private Scratchpad**: Create, update, and retrieve private (encrypted) scratchpads.
-- **Public Scratchpad**: Create, update, and retrieve public scratchpads.
-- **Graph**: Create graph entries.
 - **Public Archive**: Create and update public archives using multipart/form-data.
 - **Public Data**: Create and retrieve public data (binary).
 - **Tarchive**: Create and update tarchives (TAR-based archives).
@@ -52,10 +48,7 @@ When running with Newman, these are handled automatically in the temporary envir
 Key variables used:
 - `base_url`: The root URL of the AntTP service.
 - `chunk_address`
-- `register_address`
 - `pointer_address`
-- `private_scratchpad_address`
-- `public_scratchpad_address`
 - `public_data_address`
 
 ## Store Type

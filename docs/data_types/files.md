@@ -74,4 +74,4 @@ sequenceDiagram
 *   **Content-Type Detection:** Automatically detects and sets the `Content-Type` header based on the file extension or content.
 
 ---
-[<< Previous](chunks.md) | [Up](../../README.md) | [Next >>](registers.md)
+[<< Previous](chunks.md) | [Up](../../README.md) | [Next >>](pointers.md)

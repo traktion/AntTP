@@ -55,12 +55,6 @@ use crate::client::TArchiveCachingClient;
 use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
-/*#[double]
-use crate::client::GraphEntryCachingClient;*/
-/*#[double]
-use crate::client::RegisterCachingClient;*/
-/*#[double]
-use crate::client::ScratchpadCachingClient;*/
 use crate::client::client_harness::ClientHarness;
 use client::command::executor::Executor;
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
@@ -81,28 +75,21 @@ use crate::service::command_service::CommandService;
 #[double]
 use crate::service::file_service::FileService;
 use crate::service::pointer_service::{Pointer, PointerService};
-/*use crate::service::graph_service::GraphService;
-use crate::service::public_archive_service::{PublicArchiveForm, PublicArchiveService, Upload, ArchiveResponse};*/
+/*use crate::service::public_archive_service::{PublicArchiveForm, PublicArchiveService, Upload, ArchiveResponse};*/
 use crate::service::archive_service::{ArchiveService, ArchiveForm, PublicArchiveForm, Upload, ArchiveResponse};
 use crate::model::archive::ArchiveType;
 use crate::model::resolve::Resolve;
 use crate::service::tarchive_service::TarchiveService;
 use crate::service::public_data_service::PublicDataService;
-/*use crate::service::register_service::RegisterService;*/
 #[double]
 use crate::service::resolver_service::ResolverService;
-/*use crate::service::scratchpad_service::ScratchpadService;*/
 use crate::tool::McpTool;
 #[cfg(not(grpc_disabled))]
 use crate::grpc::archive_handler::{ArchiveHandler, ArchiveServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::pointer_handler::{PointerHandler, PointerServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::register_handler::{RegisterHandler, RegisterServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::chunk_handler::{ChunkHandler, ChunkServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::graph_handler::{GraphHandler, GraphServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::command_handler::{CommandHandler, CommandServiceServer};
 #[cfg(not(grpc_disabled))]
@@ -113,10 +100,6 @@ use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
 use crate::grpc::public_archive_handler::{PublicArchiveHandler, PublicArchiveServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::tarchive_handler::{TarchiveHandler, TarchiveServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::private_scratchpad_handler::{PrivateScratchpadHandler, PrivateScratchpadServiceServer};
-#[cfg(not(grpc_disabled))]
-use crate::grpc::public_scratchpad_handler::{PublicScratchpadHandler, PublicScratchpadServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::resolver_handler::{ResolverHandler, ResolverServiceServer};
 /*#[cfg(not(grpc_disabled))]
@@ -161,18 +144,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             tarchive_controller::put_tarchive,
             tarchive_controller::delete_tarchive,
             tarchive_controller::push_tarchive,
-            /*public_scratchpad_controller::get_public_scratchpad,
-            public_scratchpad_controller::post_public_scratchpad,
-            public_scratchpad_controller::put_public_scratchpad,*/
-            /*register_controller::get_register,
-            register_controller::get_register_history,
-            register_controller::post_register,
-            register_controller::put_register,*/
-            /*private_scratchpad_controller::get_private_scratchpad,
-            private_scratchpad_controller::post_private_scratchpad,
-            private_scratchpad_controller::put_private_scratchpad,*/
-            /*graph_controller::get_graph_entry,
-            graph_controller::post_graph_entry,*/
             public_data_controller::get_public_data,
             public_data_controller::post_public_data,
             public_data_controller::push_public_data,
@@ -235,13 +206,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let streaming_client = StreamingClient::new(chunk_caching_client.clone(), ant_tp_config.clone());
     let streaming_client_data = Data::new(streaming_client.clone());
     let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
-    //let graph_entry_caching_client = GraphEntryCachingClient::new(caching_client.clone());
     let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
     //let public_archive_caching_client = PublicArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let tarchive_caching_client = TArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let public_data_caching_client = PublicDataCachingClient::new(caching_client.clone(), streaming_client.clone());
-    //let register_caching_client = RegisterCachingClient::new(caching_client.clone());
-    //let scratchpad_caching_client = ScratchpadCachingClient::new(caching_client.clone());
 
     let pointer_name_resolver_data = Data::new(PointerNameResolver::new(pointer_caching_client.clone(), chunk_caching_client.clone(), ant_tp_config.get_resolver_private_key().expect("invalid resolver seed"), ant_tp_config.cached_mutable_ttl));
 
@@ -251,7 +219,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         &ant_tp_config, &command_executor, &caching_client, &streaming_client, &bookmark_resolver_data, &pointer_name_resolver_data).await;*/
 
     let resolver_service_data = Data::new(
-        ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), register_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
+        ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
     );
 
     // schedule idle disconnects for client_harness
@@ -274,11 +242,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     ));
     let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
-    //let graph_service_data = Data::new(GraphService::new(graph_entry_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
-    //let register_service_data = Data::new(RegisterService::new(register_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
-    //let scratchpad_service_data = Data::new(ScratchpadService::new(scratchpad_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let archive_service_data = Data::new(ArchiveService::new(
         /*public_archive_service_data.get_ref().clone(),*/
         tarchive_service_data.get_ref().clone(),
@@ -297,11 +262,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         pnr_service_data.clone(),
         public_data_service_data.clone(),
         pointer_service_data.clone(),
-        /*register_service_data.clone(),*/
-        /*graph_service_data.clone(),*/
         /*public_archive_service_data.clone(),*/
         archive_service_data.clone(),
-        /*scratchpad_service_data.clone(),*/
         tarchive_service_data.clone(),
         resolver_service_data.clone(),
         /*key_value_service_data.clone(),*/
@@ -318,17 +280,13 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     #[cfg(not(grpc_disabled))]
     if !ant_tp_config.grpc_disabled && !ant_tp_config.uploads_disabled {
         let pointer_handler = PointerHandler::new(pointer_service_data.clone());
-        //let register_handler = RegisterHandler::new(register_service_data.clone(), evm_wallet_data.clone());
         let chunk_handler = ChunkHandler::new(chunk_service_data.clone());
-        //let graph_handler = GraphHandler::new(graph_service_data.clone(), evm_wallet_data.clone());
         let command_handler = CommandHandler::new(command_service_data.clone());
         let pnr_handler = PnrHandler::new(pnr_service_data.clone());
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
         //let public_archive_handler = PublicArchiveHandler::new(public_archive_service_data.clone(), evm_wallet_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
         let tarchive_handler = TarchiveHandler::new(tarchive_service_data.clone(), public_data_service_data.clone());
-        //let private_scratchpad_handler = PrivateScratchpadHandler::new(scratchpad_service_data.clone(), evm_wallet_data.clone());
-        //let public_scratchpad_handler = PublicScratchpadHandler::new(scratchpad_service_data.clone(), evm_wallet_data.clone());
         let resolver_handler = ResolverHandler::new(resolver_service_data.clone());
         //let key_value_handler = KeyValueHandler::new(key_value_service_data.clone(), evm_wallet_data.clone());
         let crypto_handler = CryptoHandler::new(crypto_service_data.clone());
@@ -343,17 +301,13 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         tokio::task::spawn(async move {
             let result = Server::builder()
                 .add_service(PointerServiceServer::new(pointer_handler))
-                //.add_service(RegisterServiceServer::new(register_handler))
                 .add_service(ChunkServiceServer::new(chunk_handler))
-                //.add_service(GraphServiceServer::new(graph_handler))
                 .add_service(CommandServiceServer::new(command_handler))
                 .add_service(PnrServiceServer::new(pnr_handler))
                 .add_service(PublicServiceServer::new(public_data_handler))
                 //.add_service(PublicArchiveServiceServer::new(public_archive_handler))
                 .add_service(ArchiveServiceServer::new(archive_handler))
                 .add_service(TarchiveServiceServer::new(tarchive_handler))
-                //.add_service(PrivateScratchpadServiceServer::new(private_scratchpad_handler))
-                //.add_service(PublicScratchpadServiceServer::new(public_scratchpad_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))
                 //.add_service(KeyValueServiceServer::new(key_value_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
@@ -403,26 +357,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 format!("{}pointer/{{address}}", API_BASE).as_str(),
                 web::get().to(pointer_controller::get_pointer),
             )
-            /*.route(
-                format!("{}public_scratchpad/{{address}}", API_BASE).as_str(),
-                web::get().to(public_scratchpad_controller::get_public_scratchpad),
-            )*/
-            /*.route(
-                format!("{}register/{{address}}", API_BASE).as_str(),
-                web::get().to(register_controller::get_register),
-            )*/
-            /*.route(
-                format!("{}register_history/{{address}}", API_BASE).as_str(),
-                web::get().to(register_controller::get_register_history),
-            )*/
-            /*.route(
-                format!("{}private_scratchpad/{{address}}/{{name}}", API_BASE).as_str(),
-                web::get().to(private_scratchpad_controller::get_private_scratchpad),
-            )*/
-            /*.route(
-                format!("{}graph_entry/{{address}}", API_BASE).as_str(),
-                web::get().to(graph_controller::get_graph_entry)
-            )*/
             .route(
                 format!("{}pnr/{{name}}", API_BASE).as_str(),
                 web::get().to(pnr_controller::get_pnr)
@@ -506,16 +440,13 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(pointer_name_resolver_data.clone())
             .app_data(command_service_data.clone())
             .app_data(chunk_service_data.clone())
-            //.app_data(graph_service_data.clone())
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
             //.app_data(public_archive_service_data.clone())
             .app_data(tarchive_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())
-            //.app_data(register_service_data.clone())
             .app_data(resolver_service_data.clone())
-            //.app_data(scratchpad_service_data.clone())
             .app_data(pnr_service_data.clone())
             //.app_data(key_value_service_data.clone())
             .app_data(web::PayloadConfig::new(1024 * 1024 * 10));
@@ -613,34 +544,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     format!("{}tarchive/{{address}}/{{path:.*}}", API_BASE).as_str(),
                     web::delete().to(tarchive_controller::delete_tarchive),
                 )
-                /*.route(
-                    format!("{}public_scratchpad", API_BASE).as_str(),
-                    web::post().to(public_scratchpad_controller::post_public_scratchpad),
-                )*/
-                /*.route(
-                    format!("{}public_scratchpad/{{address}}/{{name}}", API_BASE).as_str(),
-                    web::put().to(public_scratchpad_controller::put_public_scratchpad),
-                )*/
-                /*.route(
-                    format!("{}register", API_BASE).as_str(),
-                    web::post().to(register_controller::post_register),
-                )*/
-                /*.route(
-                    format!("{}register/{{address}}", API_BASE).as_str(),
-                    web::put().to(register_controller::put_register),
-                )*/
-                /*.route(
-                    format!("{}private_scratchpad", API_BASE).as_str(),
-                    web::post().to(private_scratchpad_controller::post_private_scratchpad),
-                )*/
-                /*.route(
-                    format!("{}private_scratchpad/{{address}}/{{name}}", API_BASE).as_str(),
-                    web::put().to(private_scratchpad_controller::put_private_scratchpad),
-                )*/
-                /*.route(
-                    format!("{}graph_entry", API_BASE).as_str(),
-                    web::post().to(graph_controller::post_graph_entry)
-                )*/
                 .route(
                     format!("{}public_data/{{address}}", API_BASE).as_str(),
                     web::post().to(public_data_controller::push_public_data),

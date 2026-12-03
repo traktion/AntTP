@@ -1,3 +1,4 @@
+use std::ops::Range;
 use ant_core::data::XorName;
 use bytes::{BufMut, Bytes, BytesMut};
 use chunk_streamer::chunk_streamer::{ChunkGetter, ChunkStreamer};
@@ -28,6 +29,7 @@ mock! {
             range_to: i64,
         ) -> Result<Bytes, ChunkError>;
         pub fn get_derived_ranges(&self, range_from: i64, range_to: i64, length: Option<u64>) -> (u64, u64);
+        pub async fn get_chunk_ranges(&self, addr: &XorName) -> Result<Vec<Range<u64>>, ChunkError>;
     }
     impl Clone for StreamingClient {
         fn clone(&self) -> Self;
@@ -91,6 +93,21 @@ impl StreamingClient {
                 }
             }
             Err(e) => Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get_chunk for data address: {}", e))))
+        }
+    }
+
+    /// Returns the byte range of each chunk of the data at `addr`, in order, covering `0..file_size`.
+    /// Any read within a chunk fetches the whole chunk, so reading whole chunks avoids wasted fetches.
+    pub async fn get_chunk_ranges(&self, addr: &XorName) -> Result<Vec<Range<u64>>, ChunkError> {
+        let addr_hex: String = addr.encode_hex();
+        match self.chunk_caching_client.chunk_get(addr).await {
+            Ok(Some(data_map_chunk)) => {
+                let chunk_streamer = ChunkStreamer::new(addr_hex.clone(), data_map_chunk.content, self.chunk_caching_client.clone(), self.ant_tp_config.download_threads);
+                chunk_streamer.get_chunk_ranges().await
+                    .map_err(|e| ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get chunk ranges for data address [{}]: {}", addr_hex, e))))
+            },
+            Ok(None) => Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get data map chunk for data address: {}", addr_hex)))),
+            Err(e) => Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get_chunk for data address: {}", e)))),
         }
     }
 

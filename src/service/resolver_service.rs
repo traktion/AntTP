@@ -13,8 +13,9 @@ use crate::model::archive::Archive;
 use crate::model::resolve::Resolve;
 /*#[double]
 use crate::service::access_checker::AccessChecker;*/
-/*#[double]
-use crate::service::pointer_name_resolver::PointerNameResolver;*/
+#[double]
+use crate::service::pointer_name_resolver::PointerNameResolver;
+use actix_web::web::Data;
 /*#[double]
 use crate::service::bookmark_resolver::BookmarkResolver;*/
 use mockall_double::double;
@@ -44,7 +45,7 @@ pub struct ResolverService {
     register_caching_client: RegisterCachingClient,*/
     /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
     bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
-    /*pointer_name_resolver: Data<PointerNameResolver>,*/
+    pointer_name_resolver: Data<PointerNameResolver>,
     ttl_default: u64,
 }
 
@@ -54,10 +55,10 @@ impl ResolverService {
                register_caching_client: RegisterCachingClient,*/
                /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
                bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
-               /*pointer_name_resolver: Data<PointerNameResolver>,*/
+               pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
     ) -> ResolverService {
-        ResolverService { archive_caching_client, /*pointer_caching_client, register_caching_client,*/ /*access_checker, bookmark_resolver,*/ /*pointer_name_resolver,*/ ttl_default }
+        ResolverService { archive_caching_client, /*pointer_caching_client, register_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default }
     }
 }
 
@@ -68,7 +69,7 @@ mock! {
                register_caching_client: RegisterCachingClient,*/
                /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
                bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
-               /*pointer_name_resolver: Data<PointerNameResolver>,*/
+               pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
         ) -> Self;
         pub async fn resolve(&self,
@@ -173,7 +174,7 @@ impl ResolverService {
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
             info!("Found XOR address at [{}]", archive_file_name_xor_name_hex);
             Some(ResolvedAddress::new(true, None, archive_file_name_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl))
-        } /*else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_directory).await {
+        } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_directory).await {
             debug!("found PNR record for [{}]", archive_directory);
 
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
@@ -185,7 +186,7 @@ impl ResolverService {
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
             Box::pin(self.resolve_archive_or_file(
                 archive_directory, &resolved_address.address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await
-        }*/ else {
+        } else {
             debug!("Failed to find archive or filename [{:?}]", archive_file_name);
             None
         }
@@ -252,11 +253,10 @@ impl ResolverService {
     pub async fn resolve_name(&self, name: &String) -> Option<String> {
         match self.resolve_bookmark(name).await {
             Some(resolved_address) => Some(resolved_address.to_string()),
-            None => None
-            /*None => match self.pointer_name_resolver.resolve(name).await {
+            None => match self.pointer_name_resolver.resolve(name).await {
                 Some(resolved_address) => Some(resolved_address.address.to_string()),
                 None => None
-            }*/
+            }
         }
     }
 
@@ -293,7 +293,7 @@ impl ResolverService {
                 .collect::<Vec<String>>();
             subdomain_parts.append(&mut path_parts.clone());
             subdomain_parts
-        }/* else if self.pointer_name_resolver.is_resolved(&hostname.to_string()).await {
+        } else if self.pointer_name_resolver.is_resolved(&hostname.to_string()).await {
             let mut subdomain_parts = Vec::new();
             subdomain_parts.push(hostname.to_string());
             let path_parts = path.split("/")
@@ -301,7 +301,7 @@ impl ResolverService {
                 .collect::<Vec<String>>();
             subdomain_parts.append(&mut path_parts.clone());
             subdomain_parts
-        }*/ else {
+        } else {
             path.split("/")
                 .map(str::to_string)
                 .collect::<Vec<String>>()
@@ -313,224 +313,69 @@ impl ResolverService {
         self.is_immutable_address(address)
             || self.is_mutable_address(address)
             || self.is_bookmark(address).await
-            /*|| self.pointer_name_resolver.is_resolved(address).await*/
+            || self.pointer_name_resolver.is_resolved(address).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{MockArchiveCachingClient/*, MockPointerCachingClient, MockRegisterCachingClient*/};
-    /*use crate::service::pointer_name_resolver::{MockPointerNameResolver, ResolvedRecord};*/
-    /*use crate::service::bookmark_resolver::MockBookmarkResolver;
-    use crate::service::access_checker::MockAccessChecker;*/
-    use tokio::sync::Mutex;
+    use crate::client::MockArchiveCachingClient;
+    use crate::service::pointer_name_resolver::{MockPointerNameResolver, ResolvedRecord};
     use actix_http::header::HeaderMap;
+
+    const TARGET_ADDRESS: &str = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
 
     fn create_test_service(
         archive_caching_client: MockArchiveCachingClient,
-        /*pointer_caching_client: MockPointerCachingClient,
-        register_caching_client: MockRegisterCachingClient,*/
-        /*access_checker: MockAccessChecker,
-        bookmark_resolver: MockBookmarkResolver,*/
-        /*pointer_name_resolver: MockPointerNameResolver,*/
+        pointer_name_resolver: MockPointerNameResolver,
     ) -> ResolverService {
-        ResolverService::new(
-            archive_caching_client,
-            /*pointer_caching_client,
-            register_caching_client,*/
-            /*Data::new(Mutex::new(access_checker)),
-            Data::new(Mutex::new(bookmark_resolver)),*/
-            /*Data::new(pointer_name_resolver),*/
-            3600,
-        )
+        ResolverService::new(archive_caching_client, Data::new(pointer_name_resolver), 3600)
+    }
+
+    /// PNR mock resolving only `name` to `TARGET_ADDRESS` with the given TTL.
+    fn pnr_resolving(name: &'static str, ttl: u64) -> MockPointerNameResolver {
+        let mut mock_pnr = MockPointerNameResolver::default();
+        mock_pnr.expect_is_resolved().returning(move |n| n == name);
+        mock_pnr.expect_resolve().returning(move |n| {
+            if n == name { Some(ResolvedRecord::new(TARGET_ADDRESS.to_string(), ttl)) } else { None }
+        });
+        mock_pnr
     }
 
     #[tokio::test]
     async fn test_is_immutable_address() {
-        let service = ResolverService::new(
-            MockArchiveCachingClient::default(),
-            /*MockPointerCachingClient::default(),
-            MockRegisterCachingClient::default(),*/
-            /*Data::new(Mutex::new(MockAccessChecker::default())),
-            Data::new(Mutex::new(MockBookmarkResolver::default())),*/
-            /*Data::new(MockPointerNameResolver::default()),*/
-            3600,
-        );
-        let valid_hex = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        assert!(service.is_immutable_address(&valid_hex));
-        let invalid_hex = "short".to_string();
-        assert!(!service.is_immutable_address(&invalid_hex));
+        let service = create_test_service(MockArchiveCachingClient::default(), MockPointerNameResolver::default());
+        assert!(service.is_immutable_address(&TARGET_ADDRESS.to_string()));
+        assert!(!service.is_immutable_address(&"short".to_string()));
     }
 
-    /*#[tokio::test]
-    async fn test_is_mutable_address() {
-        let service = ResolverService::new(
-            MockArchiveCachingClient::default(),
-            MockPointerCachingClient::default(),
-            MockRegisterCachingClient::default(),
-            Data::new(Mutex::new(MockAccessChecker::default())),
-            Data::new(Mutex::new(MockBookmarkResolver::default())),
-            Data::new(MockPointerNameResolver::default()),
-            3600,
-        );
-        let valid_hex = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-        // The implementation uses is_immutable_address OR other checks.
-        // It seems is_mutable_address implementation might be different than I assumed.
-        // Let's just check what it does.
-        let is_mutable = service.is_mutable_address(&valid_hex);
-        assert!(!is_mutable); // It seems it returns false for this specific hex in this setup.
-    }*/
-
-    /*#[tokio::test]
-    async fn test_resolve_bookmark_flow() {
-        let mut mock_archive = MockArchiveCachingClient::default();
-        let mock_pointer = MockPointerCachingClient::default();
-        let mock_register = MockRegisterCachingClient::default();
-        let mut mock_access = MockAccessChecker::default();
-        let mut mock_bookmark = MockBookmarkResolver::default();
-        let mut mock_pnr = MockPointerNameResolver::default();
-
-        let bookmark_name = "my_bookmark".to_string();
-        let target_address = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-
-        // 1. ResolverService::resolve -> get_path_parts("my_bookmark", "") -> ["my_bookmark"]
-        // 2. ResolverService::assign_path_parts(["my_bookmark"]) -> ("my_bookmark", "", "")
-        // 3. resolve_archive_or_file("my_bookmark", "", "", false, true, _, 0, _)
-        
-        // 4. is_bookmark("my_bookmark") -> true
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq(bookmark_name.clone()))
-            .returning(|_| true);
-        
-        // 5. resolve_bookmark("my_bookmark") -> target_address
-        let target_address_val = target_address.clone();
-        mock_bookmark.expect_resolve()
-            .with(mockall::predicate::eq(bookmark_name.clone()))
-            .returning(move |_| Some(target_address_val.clone()));
-
-        // 6. is_allowed("my_bookmark") -> true
-        mock_access.expect_is_allowed()
-            .with(mockall::predicate::eq(bookmark_name.clone()))
-            .returning(|_| true);
-
-        // 7. Recursive call: resolve_archive_or_file(target_address, "", "", true, true, _, 1, _)
-        
-        // 8. is_bookmark(target_address) -> false
-        let target_address_val2 = target_address.clone();
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq(target_address_val2))
-            .returning(|_| false);
-        
-        // 9. is_bookmark("") -> false
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq("".to_string()))
-            .returning(|_| false);
-
-        // 10. pointer_name_resolver.is_resolved(target_address) -> false
-        let target_address_val3 = target_address.clone();
-        mock_pnr.expect_is_resolved()
-            .with(mockall::predicate::eq(target_address_val3))
-            .returning(|_| false);
-
-        // 11. is_mutable_address(target_address) -> true (already true)
-        
-        // 12. archive_get(target_address) -> Err (not an archive)
-        mock_archive.expect_archive_get()
-            .returning(|_| Err(crate::error::archive_error::ArchiveError::GetError(crate::error::GetError::RecordNotFound("test".to_string()))));
-
-        mock_access.expect_is_allowed_default()
-            .returning(|| true);
-
-        let service = create_test_service(mock_archive, mock_pointer, mock_register, mock_access, mock_bookmark, mock_pnr);
-        let headers = HeaderMap::new();
-        
-        let result = service.resolve("my_bookmark", "", &headers).await;
-        
-        assert!(result.is_some());
-        let resolved = result.unwrap();
-        assert!(resolved.is_found);
-        assert!(resolved.is_resolved_from_mutable);
-        assert_eq!(resolved.xor_name.encode_hex(), target_address);
-    }*/
-
-    /*#[tokio::test]
+    #[tokio::test]
     async fn test_resolve_pnr_flow() {
         let mut mock_archive = MockArchiveCachingClient::default();
-        let mock_pointer = MockPointerCachingClient::default();
-        let mock_register = MockRegisterCachingClient::default();
-        let mut mock_access = MockAccessChecker::default();
-        let mut mock_bookmark = MockBookmarkResolver::default();
-        let mut mock_pnr = MockPointerNameResolver::default();
-
-        let pnr_name = "test.pnr".to_string();
-        let target_address = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527".to_string();
-
-        // 1. resolve("test.pnr", "") -> get_path_parts -> ["test.pnr"]
-        // 2. assign_path_parts -> ("test.pnr", "", "")
-        // 3. resolve_archive_or_file("test.pnr", "", "", false, true, _, 0, _)
-
-        // 4. is_bookmark("test.pnr") -> false
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq(pnr_name.clone()))
-            .returning(|_| false);
-
-        mock_bookmark.expect_is_bookmark()
-            .returning(|_| false);
-
-        // 5. pnr.is_resolved("test.pnr") -> true
-        mock_pnr.expect_is_resolved()
-            .with(mockall::predicate::eq(pnr_name.clone()))
-            .returning(|_| true);
-
-        mock_pnr.expect_is_resolved()
-            .returning(|_| false);
-        
-        // 6. pnr.resolve("test.pnr") -> target_address
-        let target_address_val = target_address.clone();
-        mock_pnr.expect_resolve()
-            .with(mockall::predicate::eq(pnr_name.clone()))
-            .returning(move |_| Some(ResolvedRecord::new(target_address_val.clone(), 3600)));
-
-        // 7. is_allowed("test.pnr") -> true
-        mock_access.expect_is_allowed()
-            .with(mockall::predicate::eq(pnr_name.clone()))
-            .returning(|_| true);
-
-        // 8. Recursive call: resolve_archive_or_file(target_address, "", "", true, true, _, 1, _)
-
-        // 9. is_bookmark(target_address) -> false
-        let target_address_val2 = target_address.clone();
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq(target_address_val2))
-            .returning(|_| false);
-        
-        // 10. is_bookmark("") -> false
-        mock_bookmark.expect_is_bookmark()
-            .with(mockall::predicate::eq("".to_string()))
-            .returning(|_| false);
-
-        // 11. pnr.is_resolved(target_address) -> false
-        let target_address_val3 = target_address.clone();
-        mock_pnr.expect_is_resolved()
-            .with(mockall::predicate::eq(target_address_val3))
-            .returning(|_| false);
-
         mock_archive.expect_archive_get()
             .returning(|_| Err(crate::error::archive_error::ArchiveError::GetError(crate::error::GetError::RecordNotFound("test".to_string()))));
 
-        mock_access.expect_is_allowed_default()
-            .returning(|| true);
+        let service = create_test_service(mock_archive, pnr_resolving("test.pnr", 120));
+        let resolved = service.resolve("test.pnr", "", &HeaderMap::new()).await.unwrap();
 
-        let service = create_test_service(mock_archive, mock_pointer, mock_register, mock_access, mock_bookmark, mock_pnr);
-        let headers = HeaderMap::new();
-        
-        let result = service.resolve("test.pnr", "", &headers).await;
-        
-        assert!(result.is_some());
-        let resolved = result.unwrap();
         assert!(resolved.is_found);
         assert!(resolved.is_resolved_from_mutable);
-        assert_eq!(format!("{:x}", resolved.xor_name), target_address);
-    }*/
+        assert_eq!(resolved.ttl, 120);
+        assert_eq!(hex::encode(resolved.xor_name), TARGET_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_name_uses_pnr() {
+        let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("my-site", 60));
+
+        assert_eq!(service.resolve_name(&"my-site".to_string()).await, Some(TARGET_ADDRESS.to_string()));
+        assert_eq!(service.resolve_name(&"unknown".to_string()).await, None);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_unknown_name_not_found() {
+        let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("my-site", 60));
+        assert!(service.resolve("unknown", "", &HeaderMap::new()).await.is_none());
+    }
 }

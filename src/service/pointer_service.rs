@@ -28,11 +28,24 @@ pub struct Pointer {
     /// Target type of the pointer content: chunk (default) or pointer
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_kind: Option<String>,
+    /// Final state: the pointer can never change again. When set on create/update, a pointer
+    /// target hands the address over to that pointer (transfer) and a chunk target freezes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
 }
 
 impl Pointer {
     pub fn new(name: Option<String>, content: String, address: Option<String>, counter: Option<u64>, cost: Option<String>, target_kind: Option<String>) -> Self {
-        Pointer { name, content, address, counter, cost, target_kind }
+        Pointer { name, content, address, counter, cost, target_kind, is_final: None }
+    }
+
+    pub fn with_final(mut self, is_final: bool) -> Self {
+        self.is_final = Some(is_final);
+        self
+    }
+
+    fn is_final_request(&self) -> bool {
+        self.is_final.unwrap_or(false)
     }
 
     fn from_record(name: Option<String>, record: &ant_core::data::Pointer) -> Self {
@@ -44,7 +57,7 @@ impl Pointer {
             Some(record.counter()),
             None,
             Some(target_kind_name(&target)),
-        )
+        ).with_final(record.is_terminal())
     }
 }
 
@@ -70,6 +83,7 @@ impl PointerService {
     }
 
     pub async fn create_pointer(&self, pointer: Pointer, store_type: StoreType, data_key: DataKey) -> Result<Pointer, PointerError> {
+        let is_final = pointer.is_final_request();
         let name = match pointer.name {
             Some(name) => name,
             None => return Err(CreateError::InvalidData("Name must be provided".to_string()).into())
@@ -77,13 +91,18 @@ impl PointerService {
         let (owner, secret_key) = self.pointer_key(&name, data_key)?;
         let target = parse_target(&pointer.content, &pointer.target_kind)?;
 
-        info!("Create pointer from name [{}] for target [{}]", name, &pointer.content);
-        let record = self.pointer_caching_client.pointer_create(&secret_key, &owner, target, store_type).await?;
+        info!("Create pointer from name [{}] for target [{}], final [{}]", name, &pointer.content, is_final);
+        let record = if is_final {
+            self.pointer_caching_client.pointer_finalize(&secret_key, &owner, target, store_type).await?
+        } else {
+            self.pointer_caching_client.pointer_create(&secret_key, &owner, target, store_type).await?
+        };
         info!("Queued command to create pointer at [{}]", hex::encode(record.address()));
         Ok(Pointer::from_record(Some(name), &record))
     }
 
     pub async fn update_pointer(&self, address: String, pointer: Pointer, store_type: StoreType, data_key: DataKey) -> Result<Pointer, PointerError> {
+        let is_final = pointer.is_final_request();
         let name = match pointer.name {
             Some(name) => name,
             None => return Err(UpdateError::InvalidData("Name must be provided".to_string()).into())
@@ -97,8 +116,12 @@ impl PointerService {
         }
         let target = parse_target(&pointer.content, &pointer.target_kind)?;
 
-        info!("Update pointer with name [{}] for target [{}]", name, &pointer.content);
-        let record = self.pointer_caching_client.pointer_update(&secret_key, &owner, target, store_type).await?;
+        info!("Update pointer with name [{}] for target [{}], final [{}]", name, &pointer.content, is_final);
+        let record = if is_final {
+            self.pointer_caching_client.pointer_finalize(&secret_key, &owner, target, store_type).await?
+        } else {
+            self.pointer_caching_client.pointer_update(&secret_key, &owner, target, store_type).await?
+        };
         info!("Queued command to update pointer at [{}]", hex::encode(record.address()));
         Ok(Pointer::from_record(Some(name), &record))
     }
@@ -113,22 +136,23 @@ impl PointerService {
         Ok(pointer)
     }
 
-    /// Hex addresses are used as-is, then names known to the resolver (e.g. bookmarks) are
-    /// tried, otherwise the address is treated as a pointer name owned by the data key.
+    /// Address of the pointer named `name` in the shared (public) resolver namespace.
+    pub fn get_resolver_address(&self, name: &str) -> Result<String, CreateError> {
+        let (owner, _) = self.pointer_key(name, DataKey::Resolver)?;
+        Ok(hex::encode(pointer_address(&owner)))
+    }
+
+    /// Hex addresses are used as-is, otherwise the address is treated as a pointer name
+    /// owned by the data key. Resolver names (bookmarks/PNR) are not used here, as they
+    /// resolve to the final content target, not to a pointer.
     async fn resolve_address(&self, address: String, data_key: DataKey) -> Result<XorName, PointerError> {
-        let resolved_address = if self.resolver_service.is_immutable_address(&address) {
-            address
+        if self.resolver_service.is_immutable_address(&address) {
+            Ok(XorName::from_hex(address.as_str())?)
         } else {
-            match self.resolver_service.resolve_name(&address).await {
-                Some(resolved_address) => resolved_address,
-                None => {
-                    let (owner, _) = self.pointer_key(&address, data_key)
-                        .map_err(|e| GetError::DerivationKeyMissing(e.to_string()))?;
-                    return Ok(pointer_address(&owner));
-                }
-            }
-        };
-        Ok(XorName::from_hex(resolved_address.as_str())?)
+            let (owner, _) = self.pointer_key(&address, data_key)
+                .map_err(|e| GetError::DerivationKeyMissing(e.to_string()))?;
+            Ok(pointer_address(&owner))
+        }
     }
 
     fn pointer_key(&self, name: &str, data_key: DataKey) -> Result<(MlDsaPublicKey, MlDsaSecretKey), CreateError> {
@@ -285,7 +309,6 @@ mod tests {
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Chunk, 1);
 
         mock_resolver_service.expect_is_immutable_address().returning(|_| false);
-        mock_resolver_service.expect_resolve_name().returning(|_| None);
         mock_pointer_caching_client
             .expect_pointer_update()
             .times(1)
@@ -361,33 +384,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_pointer_resolves_bookmark() {
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        let mut mock_resolver_service = MockResolverService::default();
-        let pointer = create_test_pointer(PointerTargetKind::Chunk, 0);
-        let address = pointer.address();
-        let address_hex = hex::encode(address);
-
-        mock_resolver_service.expect_is_immutable_address().returning(|_| false);
-        let resolved = address_hex.clone();
-        mock_resolver_service
-            .expect_resolve_name()
-            .with(eq("my-bookmark".to_string()))
-            .times(1)
-            .returning(move |_| Some(resolved.clone()));
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .with(eq(address))
-            .times(1)
-            .returning(move |_| Ok(pointer.clone()));
-
-        let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let retrieved_pointer = service.get_pointer("my-bookmark".to_string(), DataKey::Personal).await.unwrap();
-
-        assert_eq!(retrieved_pointer.address, Some(address_hex));
-    }
-
-    #[tokio::test]
     async fn test_get_pointer_by_name_derives_address() {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
@@ -397,7 +393,6 @@ mod tests {
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Chunk, 0);
 
         mock_resolver_service.expect_is_immutable_address().returning(|_| false);
-        mock_resolver_service.expect_resolve_name().returning(|_| None);
         mock_pointer_caching_client
             .expect_pointer_get()
             .with(eq(address))
@@ -415,7 +410,6 @@ mod tests {
         let mut mock_resolver_service = MockResolverService::default();
 
         mock_resolver_service.expect_is_immutable_address().returning(|_| false);
-        mock_resolver_service.expect_resolve_name().returning(|_| None);
 
         let service = PointerService::new(MockPointerCachingClient::default(), test_config(), mock_resolver_service);
         let result = service.get_pointer("not-a-pointer".to_string(), DataKey::Personal).await;
@@ -437,5 +431,64 @@ mod tests {
         let result = service.get_pointer(TARGET_HEX.to_string(), DataKey::Personal).await;
 
         assert!(matches!(result, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_update_pointer_final_transfers() {
+        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+        let mut mock_resolver_service = MockResolverService::default();
+        let (data_key, secret_key) = custom_data_key();
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let target = PointerTarget::new(PointerTargetKind::Pointer, XorName::from_hex(TARGET_HEX).unwrap());
+        let record = ant_core::data::Pointer::sign(&pointer_sk, &owner, ant_core::data::FINAL_COUNTER, target).unwrap();
+
+        mock_resolver_service.expect_is_immutable_address().returning(|_| false);
+        mock_pointer_caching_client.expect_pointer_update().never();
+        mock_pointer_caching_client
+            .expect_pointer_finalize()
+            .withf(|_, _, t, _| t.kind() == Some(PointerTargetKind::Pointer))
+            .times(1)
+            .returning(move |_, _, _, _| Ok(record.clone()));
+
+        let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
+        let request = pointer_request(Some("test_pointer"), Some("pointer")).with_final(true);
+        let updated = service.update_pointer("test_pointer".to_string(), request, StoreType::Network, data_key).await.unwrap();
+
+        assert_eq!(updated.is_final, Some(true));
+        assert_eq!(updated.counter, Some(ant_core::data::FINAL_COUNTER));
+        assert_eq!(updated.target_kind, Some("pointer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_create_pointer_final_freezes() {
+        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+        let (data_key, secret_key) = custom_data_key();
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "frozen");
+        let target = PointerTarget::new(PointerTargetKind::Chunk, XorName::from_hex(TARGET_HEX).unwrap());
+        let record = ant_core::data::Pointer::sign(&pointer_sk, &owner, ant_core::data::FINAL_COUNTER, target).unwrap();
+
+        mock_pointer_caching_client.expect_pointer_create().never();
+        mock_pointer_caching_client
+            .expect_pointer_finalize()
+            .times(1)
+            .returning(move |_, _, _, _| Ok(record.clone()));
+
+        let service = PointerService::new(mock_pointer_caching_client, test_config(), MockResolverService::default());
+        let request = pointer_request(Some("frozen"), None).with_final(true);
+        let created = service.create_pointer(request, StoreType::Memory, data_key).await.unwrap();
+
+        assert_eq!(created.is_final, Some(true));
+        assert_eq!(created.target_kind, Some("chunk".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_get_resolver_address_matches_resolver_key_derivation() {
+        let config = test_config();
+        let resolver_key = config.get_resolver_private_key().unwrap();
+        let (owner, _) = pointer_key_from_name(&resolver_key, "example");
+        let service = PointerService::new(MockPointerCachingClient::default(), config, MockResolverService::default());
+
+        assert_eq!(service.get_resolver_address("example").unwrap(), hex::encode(pointer_address(&owner)));
+        assert_ne!(service.get_resolver_address("example").unwrap(), service.get_resolver_address("other").unwrap());
     }
 }

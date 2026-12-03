@@ -1,6 +1,5 @@
-/*use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status};
 use actix_web::web::Data;
-use ant_core::data::Wallet;
 use crate::service::pnr_service::PnrService;
 use crate::controller::StoreType;
 use crate::model::pnr::{PnrZone as ServicePnrZone, PnrRecord as ServicePnrRecord, PnrRecordType as ServicePnrRecordType};
@@ -15,12 +14,11 @@ use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrResponse, CreatePnrRequest
 
 pub struct PnrHandler {
     pnr_service: Data<PnrService>,
-    evm_wallet: Data<Wallet>,
 }
 
 impl PnrHandler {
-    pub fn new(pnr_service: Data<PnrService>, evm_wallet: Data<Wallet>) -> Self {
-        Self { pnr_service, evm_wallet }
+    pub fn new(pnr_service: Data<PnrService>) -> Self {
+        Self { pnr_service }
     }
 }
 
@@ -99,13 +97,11 @@ impl PnrServiceTrait for PnrHandler {
         let result = if req.is_immutable {
             self.pnr_service.create_immutable_pnr(
                 ServicePnrZone::from(pnr_zone),
-                self.evm_wallet.get_ref().clone(),
                 StoreType::from(req.store_type.unwrap_or_default()),
             ).await?
         } else {
             self.pnr_service.create_mutable_pnr(
                 ServicePnrZone::from(pnr_zone),
-                self.evm_wallet.get_ref().clone(),
                 StoreType::from(req.store_type.unwrap_or_default()),
             ).await?
         };
@@ -125,7 +121,6 @@ impl PnrServiceTrait for PnrHandler {
         let result = self.pnr_service.update_pnr(
             req.name,
             ServicePnrZone::from(pnr_zone),
-            self.evm_wallet.get_ref().clone(),
             StoreType::from(req.store_type.unwrap_or_default()),
         ).await?;
 
@@ -157,7 +152,6 @@ impl PnrServiceTrait for PnrHandler {
             req.name,
             req.record,
             ServicePnrRecord::from(pnr_record),
-            self.evm_wallet.get_ref().clone(),
             StoreType::from(req.store_type.unwrap_or_default()),
         ).await?;
 
@@ -259,4 +253,4 @@ mod tests {
         assert_eq!(req.store_type.unwrap(), "memory");
     }
 }
-*/
+

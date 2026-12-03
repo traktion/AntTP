@@ -1,6 +1,34 @@
 # Pointers
 
-Pointers are a mutable data type on the Autonomi Network that allow you to create a persistent address which can point to any other network address (mutable or immutable).
+Pointers are a mutable data type on the Autonomi Network that give you a persistent address which can point to another network address: a chunk (immutable data) or another pointer.
+
+Each pointer is signed by an owner key (ML-DSA-65). Every update is signed one past the counter the network currently holds; AntTP manages the counter for you. Each pointer state that is stored on the network is paid for.
+
+## Named Pointers
+
+AntTP creates pointers from a **name** and a private key (`x-data-key`). The pointer's key pair is derived deterministically, so the same name and key always give the same pointer address:
+
+1.  `seed = BLAKE3::derive_key("anttp.pointer.seed.v1", owner_key_bytes || name)` gives a 32-byte ML-DSA-65 seed.
+2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the pointer's key pair.
+3.  The pointer address is derived from its public key by the network.
+
+Anywhere a pointer address is accepted, you may instead pass the pointer's name, together with the `x-data-key` used to create it.
+
+## Targets
+
+Pointer and chunk addresses are both 64-character hex strings, so the target type is given explicitly with `target_kind`:
+
+*   `chunk` (default): the pointer points at immutable data.
+*   `pointer`: the pointer points at another pointer.
+
+## Final Pointers
+
+Setting `"is_final": true` on create or update makes the pointer **final**: it is signed at the maximum counter and can never change again.
+
+*   With a `pointer` target, the address is **transferred** to that pointer: readers are redirected there, and only that pointer's owner can change what it resolves to. The target pointer must already exist. This is how [PNR](../pnr.md) protects names.
+*   With a `chunk` target, the pointer is **frozen** on that chunk.
+
+A final pointer cannot be undone, so use it with care.
 
 ## Data Flow
 
@@ -14,13 +42,12 @@ sequenceDiagram
     participant Autonomi
 
     Client->>AntTP: POST/PUT /anttp-0/pointer (JSON + x-data-key)
-    AntTP->>Autonomi: Create/Update Pointer
-    Autonomi-->>AntTP: Success
+    AntTP->>AntTP: Derive Pointer Key (Name + Key)
+    AntTP->>Autonomi: Create/Update Pointer (async command)
     AntTP-->>Client: Pointer Address
 ```
 
-### Resolve Pointer Flow
-When AntTP encounters a pointer address in a URL, it resolves it to find the target address it points to.
+### Retrieve Pointer Flow
 
 ```mermaid
 sequenceDiagram
@@ -29,40 +56,53 @@ sequenceDiagram
     participant Cache
     participant Autonomi
 
-    Client->>AntTP: GET /[POINTER_ADDRESS]
+    Client->>AntTP: GET /anttp-0/pointer/{address or name}
     AntTP->>Cache: Check Pointer Cache
     alt Cache Hit
-        Cache-->>AntTP: Target Address
+        Cache-->>AntTP: Pointer
     else Cache Miss
         AntTP->>Autonomi: Retrieve Pointer
-        Autonomi-->>AntTP: Target Address
+        Autonomi-->>AntTP: Pointer
         AntTP->>Cache: Cache Pointer
     end
-    AntTP->>AntTP: Resolve Target Address (File/Archive)
-    AntTP-->>Client: Return Target Data
+    AntTP-->>Client: Pointer (target, counter, target_kind, is_final)
+```
+
+To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer address in a URL is not currently supported.
+
+## Example
+
+```json
+{
+  "name": "my-pointer",
+  "content": "<64-character hex address>",
+  "target_kind": "chunk",
+  "is_final": false
+}
 ```
 
 ## API Endpoints
 
 ### REST API
 *   `POST /anttp-0/pointer`: Create a new pointer.
-*   `PUT /anttp-0/pointer/{address}`: Update an existing pointer.
-*   `GET /anttp-0/pointer/{address}`: Retrieve the target address of a pointer.
+*   `PUT /anttp-0/pointer/{address or name}`: Update an existing pointer.
+*   `GET /anttp-0/pointer/{address or name}`: Retrieve a pointer.
 
 ### MCP Tools
 *   `create_pointer`: Creates a new pointer.
 *   `update_pointer`: Updates an existing pointer.
-*   `get_pointer`: Retrieves a pointer by its address.
+*   `get_pointer`: Retrieves a pointer by its address or name.
 
 ### gRPC API
-*   `PutPointer`: Create or update a pointer.
+*   `CreatePointer`: Create a pointer.
+*   `UpdatePointer`: Update a pointer.
 *   `GetPointer`: Retrieve a pointer.
 
 ## Private Keys (`x-data-key`)
 When working with pointers, you must specify which private key to use:
 *   `personal`: Uses the app private key provided at startup.
-*   `resolver`: Uses the PNR shared resolver key.
-*   `[Hex String]`: Uses a custom hex-encoded private key.
+*   `resolver`: Uses the public PNR resolver key, derived from the resolver seed.
+*   `[Hex String]`: Uses a custom hex-encoded ML-DSA-65 private key.
 
 ---
 [<< Previous](registers.md) | [Up](../../README.md) | [Next >>](archives.md)

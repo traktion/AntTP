@@ -1,11 +1,11 @@
 # Pointer Name Resolver (PNR)
 
-The Pointer Name Resolver (PNR) provides human-readable name resolution on the Autonomi Network by utilizing pointer chains.
+The Pointer Name Resolver (PNR) provides human-readable name resolution on the Autonomi Network by utilizing pointer chains. See [PNR](../pnr.md) for an overview.
 
 ## Data Flow
 
-### Register/Update Name Flow
-Registering a name involves creating or updating a PNR zone (a specialized pointer) using the shared resolver key.
+### Register Name Flow (Mutable Zone)
+Registering a name stores the zone as a chunk, creates a personal pointer to it, then transfers the public resolver pointer for the name to the personal pointer. The public pointer is final, so it can never change again.
 
 ```mermaid
 sequenceDiagram
@@ -13,15 +13,34 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST/PUT /anttp-0/pnr/{name}
-    AntTP->>AntTP: Use Resolver Key
-    AntTP->>Autonomi: Create/Update Pointer (Name)
-    Autonomi-->>AntTP: Success
+    Client->>AntTP: POST /anttp-0/pnr/mutable
+    AntTP->>AntTP: Check name is not registered
+    AntTP->>Autonomi: Create Chunk (PNR Zone)
+    AntTP->>Autonomi: Create Personal Pointer (Personal Key) ⇒ Zone
+    AntTP->>Autonomi: Transfer Public Pointer (Resolver Seed, final) ⇒ Personal Pointer
+    AntTP-->>Client: PNR Zone Info
+```
+
+An immutable zone (`POST /anttp-0/pnr/immutable`) skips the personal pointer: the public pointer is frozen directly on the zone chunk.
+
+### Update Zone Flow
+Updating a mutable zone stores the new zone as a chunk and updates the personal pointer to it. Only the owner of the personal pointer can do this; immutable zones cannot be updated.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant AntTP
+    participant Autonomi
+
+    Client->>AntTP: PUT/PATCH /anttp-0/pnr/{name}
+    AntTP->>Autonomi: Follow Public Pointer ⇒ Personal Pointer
+    AntTP->>Autonomi: Create Chunk (PNR Zone)
+    AntTP->>Autonomi: Update Personal Pointer ⇒ Zone
     AntTP-->>Client: PNR Zone Info
 ```
 
 ### Resolve Name Flow
-When a name is encountered (e.g., in a browser URL), AntTP resolves the pointer chain to find the ultimate target XOR address.
+When a name is encountered (e.g., in a browser URL), AntTP follows the pointer chain to the zone and looks up the record for the sub-name.
 
 ```mermaid
 sequenceDiagram
@@ -30,36 +49,44 @@ sequenceDiagram
     participant Cache
     participant Autonomi
 
-    Client->>AntTP: GET http://[NAME]/
-    AntTP->>Cache: Check PNR Cache
+    Client->>AntTP: GET http://[SUB.]NAME/
+    AntTP->>AntTP: Derive Public Pointer Address (Resolver Seed + Name)
+    AntTP->>Cache: Check Pointer Cache
     alt Cache Miss
-        AntTP->>Autonomi: Follow Pointer Chain
-        Autonomi-->>AntTP: Target XOR
-        AntTP->>Cache: Cache Result
+        AntTP->>Autonomi: Follow Pointer Chain to Zone
+        AntTP->>Cache: Cache Pointers (record TTL)
     end
-    AntTP->>AntTP: Serve Archive/File at XOR
+    AntTP->>AntTP: Look Up Record for Sub-name
+    AntTP->>AntTP: Serve Archive/File at Record Address
     AntTP-->>Client: Content
 ```
 
 ## API Endpoints
 
 ### REST API
-*   `POST /anttp-0/pnr`: Create a new PNR name registration.
-*   `PUT /anttp-0/pnr/{name}`: Update an existing PNR name.
-*   `GET /anttp-0/pnr/{name}`: Retrieve the current registration info for a name.
+*   `POST /anttp-0/pnr/mutable`: Register a name with a mutable zone.
+*   `POST /anttp-0/pnr/immutable`: Register a name with an immutable zone.
+*   `PUT /anttp-0/pnr/{name}`: Replace the records of a mutable zone.
+*   `PATCH /anttp-0/pnr/{name}`: Add or replace records in a mutable zone.
+*   `PUT /anttp-0/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
+*   `GET /anttp-0/pnr/{name}`: Retrieve the zone for a name.
+
+All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
 
 ### MCP Tools
-*   `create_pnr`: Registers a new name.
-*   `update_pnr`: Updates an existing name.
-*   `get_pnr`: Retrieves info for a registered name.
+*   `create_pnr_zone`: Registers a name with a mutable zone and a default record.
+*   `update_pnr_zone`: Replaces the default record of a zone.
+*   `update_pnr_record`: Adds or replaces a record in a zone.
+*   `get_pnr_zone`: Retrieves the zone for a name.
 
 ### gRPC API
-*   `CreatePnr`: Register or update a name.
-*   `UpdatePnr`: Updates an existing name.
-*   `GetPnr`: Retrieve name registration info.
+*   `CreatePnr`: Register a name (mutable, or immutable with `is_immutable`).
+*   `UpdatePnr`: Replace the records of a mutable zone.
+*   `UpdatePnrRecord`: Add or replace a record in a mutable zone.
+*   `GetPnr`: Retrieve the zone for a name.
 
 ## Ownership and Chains
-PNR names can be transferred between owners. Each transfer adds a link to the pointer chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.
+PNR names can be transferred between owners. Each transfer adds a final pointer to the chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.
 
 ---
 [<< Previous](archives.md) | [Up](../../README.md)

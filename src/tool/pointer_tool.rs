@@ -20,6 +20,8 @@ struct CreatePointerRequest {
     content: String,
     #[schemars(description = "Target type of the content: chunk (default) or pointer")]
     target_kind: Option<String>,
+    #[schemars(description = "Make the pointer final so it can never change: a pointer target transfers the address to that pointer, a chunk target freezes it (default: false)")]
+    is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
     #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
@@ -36,6 +38,8 @@ struct UpdatePointerRequest {
     content: String,
     #[schemars(description = "Target type of the content: chunk (default) or pointer")]
     target_kind: Option<String>,
+    #[schemars(description = "Make the pointer final so it can never change: a pointer target transfers the address to that pointer, a chunk target freezes it (default: false)")]
+    is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
     #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
@@ -68,9 +72,9 @@ impl McpTool {
     #[tool(description = "Create a new pointer")]
     async fn create_pointer(
         &self,
-        Parameters(CreatePointerRequest { name, content, target_kind, store_type, data_key }): Parameters<CreatePointerRequest>,
+        Parameters(CreatePointerRequest { name, content, target_kind, is_final, store_type, data_key }): Parameters<CreatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind);
+        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind).with_final(is_final.unwrap_or(false));
         Ok(self.pointer_service.create_pointer(
             pointer,
             StoreType::from(store_type),
@@ -81,9 +85,9 @@ impl McpTool {
     #[tool(description = "Update an existing pointer")]
     async fn update_pointer(
         &self,
-        Parameters(UpdatePointerRequest { address, name, content, target_kind, store_type, data_key }): Parameters<UpdatePointerRequest>,
+        Parameters(UpdatePointerRequest { address, name, content, target_kind, is_final, store_type, data_key }): Parameters<UpdatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind);
+        let pointer = Pointer::new(Some(name), content, None, None, None, target_kind).with_final(is_final.unwrap_or(false));
         Ok(self.pointer_service.update_pointer(
             address,
             pointer,

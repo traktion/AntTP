@@ -14,7 +14,7 @@ pub mod chunk_controller;
 pub mod public_data_controller;
 pub mod command_controller;
 pub mod connect_controller;
-//pub mod pnr_controller;
+pub mod pnr_controller;
 //pub mod key_value_controller;
 pub mod resolver_controller;
 pub mod crypto_controller;

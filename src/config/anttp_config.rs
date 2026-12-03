@@ -7,6 +7,11 @@ use crate::error::CreateError;
 use saorsa_pqc::api::sig::{MlDsaSecretKey, MlDsaVariant};
 use saorsa_pqc::ml_dsa_65;
 
+/// Default public passphrase for the shared PNR resolver key. Changing it moves the public namespace.
+pub const DEFAULT_RESOLVER_SEED: &'static str = "anttp.resolver.v1";
+/// BLAKE3 derive-key context for turning the resolver seed passphrase into the 32-byte ML-DSA-65 seed.
+const RESOLVER_SEED_CONTEXT: &'static str = "anttp.resolver.seed.v1";
+
 #[derive(Clone, Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct AntTpConfig {
@@ -31,8 +36,9 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value = "")]
     pub app_private_key: String,
 
-    #[arg(short, long, default_value = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce")]
-    pub resolver_private_key: String,
+    /// Public, well-known passphrase used to derive the shared PNR resolver key
+    #[arg(short, long, default_value = DEFAULT_RESOLVER_SEED)]
+    pub resolver_seed: String,
 
     #[arg(short, long, default_value = "43533a7c56b27cb44ef78d84458dd8494ead68ac71f53781ff166fa1a1b31a64")]
     pub bookmarks_address: String,
@@ -102,7 +108,7 @@ impl AntTpConfig {
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
-        info!("Resolver private key: {:?}", ant_tp_config.resolver_private_key);
+        info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         ant_tp_config
     }
 
@@ -124,20 +130,46 @@ impl AntTpConfig {
         }
     }
 
+    /// Derives the shared resolver key from the public resolver seed passphrase.
     pub fn get_resolver_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
-        match MlDsaSecretKey::from_bytes(
-            MlDsaVariant::MlDsa65,
-            hex::decode(self.resolver_private_key.clone().as_str()).unwrap_or(vec![]).as_slice())
-        {
-            Ok(resolver_secret_key) => Ok(resolver_secret_key),
-            Err(e) => Err(CreateError::DataKeyMissing(e.to_string()))
+        if self.resolver_seed.is_empty() {
+            return Err(CreateError::DataKeyMissing("resolver seed is empty".to_string()));
         }
+        let (_, resolver_secret_key) = ml_dsa_65().generate_keypair_from_seed(&Self::derive_resolver_seed(&self.resolver_seed));
+        Ok(resolver_secret_key)
+    }
+
+    /// The 32-byte ML-DSA-65 seed (FIPS 204 xi) derived from a resolver seed passphrase.
+    /// Other software can use this seed directly, without BLAKE3.
+    pub fn derive_resolver_seed(resolver_seed: &str) -> [u8; 32] {
+        blake3::derive_key(RESOLVER_SEED_CONTEXT, resolver_seed.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolver_seed_default_derives_stable_key() {
+        let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
+        assert_eq!(config.resolver_seed, DEFAULT_RESOLVER_SEED);
+        let key_a = config.get_resolver_private_key().unwrap();
+        let key_b = AntTpConfig::try_parse_from(&["anttp"]).unwrap().get_resolver_private_key().unwrap();
+        assert_eq!(key_a.to_bytes(), key_b.to_bytes());
+        // seed published for other software must reproduce the same key
+        let (_, from_seed) = ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_resolver_seed(DEFAULT_RESOLVER_SEED));
+        assert_eq!(key_a.to_bytes(), from_seed.to_bytes());
+    }
+
+    #[test]
+    fn test_resolver_seed_custom_and_empty() {
+        let default_key = AntTpConfig::try_parse_from(&["anttp"]).unwrap().get_resolver_private_key().unwrap();
+        let custom = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "my.private.resolver"]).unwrap();
+        assert_ne!(custom.get_resolver_private_key().unwrap().to_bytes(), default_key.to_bytes());
+        let empty = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", ""]).unwrap();
+        assert!(empty.get_resolver_private_key().is_err());
+    }
 
     #[test]
     fn test_anttp_config_mcp_tools_disabled_default() {

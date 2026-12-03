@@ -1,4 +1,4 @@
-use ant_core::data::{MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, XorName};
+use ant_core::data::{MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, XorName, FINAL_COUNTER};
 use log::{debug, info, warn};
 use mockall::mock;
 use mockall_double::double;
@@ -8,6 +8,7 @@ use crate::client::CachingClient;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::command::Command;
 use crate::client::command::pointer::create_pointer_command::CreatePointerCommand;
+use crate::client::command::pointer::finalize_pointer_command::FinalizePointerCommand;
 use crate::client::command::pointer::get_pointer_command::GetPointerCommand;
 use crate::client::command::pointer::update_pointer_command::UpdatePointerCommand;
 use crate::controller::StoreType;
@@ -36,7 +37,15 @@ mock! {
             target: PointerTarget,
             store_type: StoreType,
         ) -> Result<Pointer, PointerError>;
+        pub async fn pointer_finalize(
+            &self,
+            secret_key: &MlDsaSecretKey,
+            owner: &MlDsaPublicKey,
+            target: PointerTarget,
+            store_type: StoreType,
+        ) -> Result<Pointer, PointerError>;
         pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError>;
+        pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError>;
     }
     impl Clone for PointerCachingClient {
         fn clone(&self) -> Self;
@@ -98,6 +107,35 @@ impl PointerCachingClient {
         Ok(pointer)
     }
 
+    /// Signs the final state of a pointer (counter `FINAL_COUNTER`), after which it can never
+    /// change, and caches it. A pointer target hands the address over to that pointer (a
+    /// transfer); a chunk target freezes it. For network store type, a command is queued which
+    /// checks the recipient and the close group before paying for and publishing it.
+    pub async fn pointer_finalize(
+        &self,
+        secret_key: &MlDsaSecretKey,
+        owner: &MlDsaPublicKey,
+        target: PointerTarget,
+        store_type: StoreType,
+    ) -> Result<Pointer, PointerError> {
+        let address = ant_core::data::pointer_address(owner);
+        if let Ok(current) = self.pointer_get(&address).await && current.is_terminal() {
+            return Err(UpdateError::InvalidData(format!(
+                "pointer [{}] is already final and can never change", hex::encode(address))).into());
+        }
+        let pointer = Pointer::sign(secret_key, owner, FINAL_COUNTER, target)
+            .map_err(|e| UpdateError::InvalidData(format!("cannot sign final pointer: {}", e)))?;
+        self.cache_pointer(&pointer, &store_type);
+
+        if store_type == StoreType::Network {
+            let command = Box::new(
+                FinalizePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), owner.clone(), target)
+            );
+            self.caching_client.send_update_command(command).await?;
+        }
+        Ok(pointer)
+    }
+
     fn cache_pointer(&self, pointer: &Pointer, store_type: &StoreType) {
         let address_hex = hex::encode(pointer.address());
         let ttl = if *store_type != StoreType::Network { u64::MAX } else { self.caching_client.get_ant_tp_config().cached_mutable_ttl };
@@ -119,28 +157,23 @@ impl PointerCachingClient {
 
     pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError> {
         let address_hex = hex::encode(address);
-        let mut cache_item = self.get_cache_item(address).await?;
-        if cache_item.item.is_none() && cache_item.has_expired() {
-            // expired negative cache entry - evict and look up again
-            debug!("negative cache for pointer [{}] expired - retrying from network", address_hex);
-            self.caching_client.get_hybrid_cache().remove(&Self::cache_key(address));
-            cache_item = self.get_cache_item(address).await?;
+        let cache_item = self.get_cache_item(address).await?;
+        if cache_item.has_expired() {
+            // serve the cached (positive or negative) entry and refresh it in the background
+            debug!("cached pointer [{}] expired - refreshing from network", address_hex);
+            let command = GetPointerCommand::new(
+                self.caching_client.get_client_harness().clone(),
+                self.caching_client.get_hybrid_cache().clone(),
+                address.clone(),
+                self.caching_client.get_ant_tp_config().cached_mutable_ttl
+            );
+            tokio::spawn(async move {
+                let _ = command.execute().await;
+            });
         }
-        let has_expired = cache_item.has_expired();
         match cache_item.item {
             Some(pointer_bytes) => {
                 info!("retrieved pointer for [{}] from hybrid cache", address_hex);
-                if has_expired {
-                    let command = GetPointerCommand::new(
-                        self.caching_client.get_client_harness().clone(),
-                        self.caching_client.get_hybrid_cache().clone(),
-                        address.clone(),
-                        self.caching_client.get_ant_tp_config().cached_mutable_ttl
-                    );
-                    tokio::spawn(async move {
-                        let _ = command.execute().await;
-                    });
-                }
                 Pointer::from_bytes(&pointer_bytes).map_err(|e| PointerError::GetError(
                     GetError::Decode(format!("Failed to decode pointer for [{}]: {}", address_hex, e))
                 ))
@@ -150,6 +183,19 @@ impl PointerCachingClient {
                 Err(PointerError::GetError(GetError::RecordNotFound(format!("Failed to retrieve pointer for [{}] from network", address_hex))))
             }
         }
+    }
+
+    /// Re-caches the pointer at `address` with `ttl_override` (e.g. the TTL of a PNR record).
+    pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError> {
+        let pointer = self.pointer_get(address).await?;
+        let cache_item = CacheItem::new(Some(pointer.to_bytes()), ttl_override);
+        match rmp_serde::to_vec(&cache_item) {
+            Ok(serialised_cache_item) => {
+                self.caching_client.get_hybrid_cache().insert(Self::cache_key(address), serialised_cache_item);
+            },
+            Err(e) => warn!("Failed to update TTL for pointer [{}] in hybrid cache: {}", hex::encode(address), e),
+        }
+        Ok(pointer)
     }
 
     fn cache_key(address: &XorName) -> String {

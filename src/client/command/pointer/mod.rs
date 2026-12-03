@@ -1,11 +1,13 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 pub mod create_pointer_command;
+pub mod finalize_pointer_command;
 pub mod update_pointer_command;
 pub mod get_pointer_command;
 
 #[cfg(test)]
 mod tests {
     use super::create_pointer_command::CreatePointerCommand;
+    use super::finalize_pointer_command::FinalizePointerCommand;
     use super::update_pointer_command::UpdatePointerCommand;
     use crate::client::client_harness::ClientHarness;
     use crate::client::command::Command;
@@ -29,14 +31,17 @@ mod tests {
         let secret_hex = hex::encode(secret_key.to_bytes());
 
         let create = CreatePointerCommand::new(harness(), secret_key.clone(), owner.clone(), target);
-        let update = UpdatePointerCommand::new(harness(), secret_key, owner, target);
-        for (name, props) in [(create.name(), create.properties()), (update.name(), update.properties())] {
+        let update = UpdatePointerCommand::new(harness(), secret_key.clone(), owner.clone(), target);
+        let finalize = FinalizePointerCommand::new(harness(), secret_key, owner, target);
+        for (name, props) in [(create.name(), create.properties()), (update.name(), update.properties()), (finalize.name(), finalize.properties())] {
             assert_eq!(props.get("address").unwrap(), &address_hex, "{}", name);
             assert_eq!(props.get("target").unwrap(), &hex::encode([2u8; 32]), "{}", name);
             assert!(props.values().all(|v| v != &secret_hex), "{}", name);
         }
         assert_eq!(create.name(), "CreatePointerCommand");
         assert_eq!(update.name(), "UpdatePointerCommand");
+        assert_eq!(finalize.name(), "FinalizePointerCommand");
         assert_ne!(create.action_hash(), update.action_hash());
+        assert_ne!(update.action_hash(), finalize.action_hash());
     }
 }

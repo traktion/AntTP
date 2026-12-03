@@ -1,6 +1,5 @@
-/*use actix_web::{web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
-use ant_core::data::Wallet;
 use log::debug;
 use crate::controller::get_store_type;
 use crate::error::pointer_error::PointerError;
@@ -24,13 +23,12 @@ use crate::service::pnr_service::PnrService;
 )]
 pub async fn post_mutable_pnr(
     pnr_service: Data<PnrService>,
-    evm_wallet_data: Data<Wallet>,
     pnr_zone: web::Json<PnrZone>,
     request: HttpRequest,
 ) -> Result<HttpResponse, PointerError> {
     debug!("Creating new mutable PNR zone");
     Ok(HttpResponse::Created().json(
-        pnr_service.create_mutable_pnr(pnr_zone.into_inner(), evm_wallet_data.get_ref().clone(), get_store_type(&request)).await?
+        pnr_service.create_mutable_pnr(pnr_zone.into_inner(), get_store_type(&request)).await?
     ))
 }
 
@@ -51,13 +49,12 @@ pub async fn post_mutable_pnr(
 )]
 pub async fn post_immutable_pnr(
     pnr_service: Data<PnrService>,
-    evm_wallet_data: Data<Wallet>,
     pnr_zone: web::Json<PnrZone>,
     request: HttpRequest,
 ) -> Result<HttpResponse, PointerError> {
     debug!("Creating new immutable PNR zone");
     Ok(HttpResponse::Created().json(
-        pnr_service.create_immutable_pnr(pnr_zone.into_inner(), evm_wallet_data.get_ref().clone(), get_store_type(&request)).await?
+        pnr_service.create_immutable_pnr(pnr_zone.into_inner(), get_store_type(&request)).await?
     ))
 }
 
@@ -80,7 +77,6 @@ pub async fn post_immutable_pnr(
 pub async fn put_pnr(
     path: web::Path<String>,
     pnr_service: Data<PnrService>,
-    evm_wallet_data: Data<Wallet>,
     pnr_zone: web::Json<PnrZone>,
     request: HttpRequest,
 ) -> Result<HttpResponse, PointerError> {
@@ -88,7 +84,7 @@ pub async fn put_pnr(
 
     debug!("Updating PNR zone");
     Ok(HttpResponse::Ok().json(
-        pnr_service.update_pnr(name, pnr_zone.into_inner(), evm_wallet_data.get_ref().clone(), get_store_type(&request)).await?
+        pnr_service.update_pnr(name, pnr_zone.into_inner(), get_store_type(&request)).await?
     ))
 }
 
@@ -111,7 +107,6 @@ pub async fn put_pnr(
 pub async fn patch_pnr(
     path: web::Path<String>,
     pnr_service: Data<PnrService>,
-    evm_wallet_data: Data<Wallet>,
     pnr_zone: web::Json<PnrZone>,
     request: HttpRequest,
 ) -> Result<HttpResponse, PointerError> {
@@ -119,7 +114,7 @@ pub async fn patch_pnr(
 
     debug!("Appending PNR records to zone");
     Ok(HttpResponse::Ok().json(
-        pnr_service.append_pnr(name, pnr_zone.into_inner(), evm_wallet_data.get_ref().clone(), get_store_type(&request)).await?
+        pnr_service.append_pnr(name, pnr_zone.into_inner(), get_store_type(&request)).await?
     ))
 }
 
@@ -166,7 +161,6 @@ pub async fn get_pnr(
 pub async fn put_pnr_record(
     path: web::Path<(String, String)>,
     pnr_service: Data<PnrService>,
-    evm_wallet_data: Data<Wallet>,
     pnr_record: web::Json<PnrRecord>,
     request: HttpRequest,
 ) -> Result<HttpResponse, PointerError> {
@@ -174,6 +168,6 @@ pub async fn put_pnr_record(
 
     debug!("Updating PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
-        pnr_service.update_pnr_record(name, record_key, pnr_record.into_inner(), evm_wallet_data.get_ref().clone(), get_store_type(&request)).await?
+        pnr_service.update_pnr_record(name, record_key, pnr_record.into_inner(), get_store_type(&request)).await?
     ))
-}*/
+}

@@ -2,6 +2,7 @@ use actix_multipart::form::MultipartForm;
 use actix_web::{web, web::Data, HttpRequest, HttpResponse};
 use crate::controller::get_store_type;
 use crate::error::archive_error::ArchiveError;
+use log::debug;
 use crate::service::archive_service::{ArchiveForm, ArchiveResponse, ArchiveService, Upload};
 
 /// GET /anttp-0/archive/{address}
@@ -47,13 +48,60 @@ pub async fn get_archive(
     Ok(HttpResponse::Ok().json(res))
 }
 
+/// POST /anttp-0/multipart/archive
+#[utoipa::path(
+    post,
+    path = "/anttp-0/multipart/archive",
+    request_body(content = ArchiveForm, content_type = "multipart/form-data"),
+    responses(
+        (status = CREATED, description = "Archive created successfully", body = Upload)
+    ),
+    params(
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+    )
+)]
+pub async fn post_archive_root(
+    archive_form: MultipartForm<ArchiveForm>,
+    archive_service: Data<ArchiveService>,
+    request: HttpRequest,
+) -> Result<HttpResponse, ArchiveError> {
+    debug!("Creating new archive from multipart POST");
+    let res = archive_service.create_archive(None, archive_form, get_store_type(&request)).await?;
+    Ok(HttpResponse::Created().json(res))
+}
+
+/// POST /anttp-0/multipart/archive/{path}
+#[utoipa::path(
+    post,
+    path = "/anttp-0/multipart/archive/{path}",
+    request_body(content = ArchiveForm, content_type = "multipart/form-data"),
+    responses(
+        (status = CREATED, description = "Archive created successfully", body = Upload)
+    ),
+    params(
+        ("path" = String, Path, description = "Target path (directory) for all uploads"),
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+    )
+)]
+pub async fn post_archive(
+    path_params: web::Path<String>,
+    archive_form: MultipartForm<ArchiveForm>,
+    archive_service: Data<ArchiveService>,
+    request: HttpRequest,
+) -> Result<HttpResponse, ArchiveError> {
+    let path = path_params.into_inner().replace("%2F", "/");
+    debug!("Creating new archive from multipart POST at path [{}]", path);
+    let res = archive_service.create_archive(Some(path), archive_form, get_store_type(&request)).await?;
+    Ok(HttpResponse::Created().json(res))
+}
+
 /// PUT /anttp-0/multipart/archive/{address}
 #[utoipa::path(
     put,
     path = "/anttp-0/multipart/archive/{address}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = OK, description = "Archive updated successfully", body = ArchiveResponse)
+        (status = OK, description = "Archive updated successfully", body = Upload)
     ),
     params(
         ("address" = String, Path, description = "Archive address"),
@@ -85,7 +133,7 @@ pub async fn put_archive_root(
     path = "/anttp-0/multipart/archive/{address}/{path}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = OK, description = "Archive updated successfully", body = ArchiveResponse)
+        (status = OK, description = "Archive updated successfully", body = Upload)
     ),
     params(
         ("address" = String, Path, description = "Archive address"),

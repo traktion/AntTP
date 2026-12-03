@@ -45,12 +45,8 @@ use crate::client::CachingClient;
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
-/*#[double]
-use crate::client::PublicArchiveCachingClient;*/
 #[double]
 use crate::client::PublicDataCachingClient;
-#[double]
-use crate::client::TArchiveCachingClient;
 #[double]
 use crate::client::StreamingClient;
 #[double]
@@ -75,11 +71,8 @@ use crate::service::command_service::CommandService;
 #[double]
 use crate::service::file_service::FileService;
 use crate::service::pointer_service::{Pointer, PointerService};
-/*use crate::service::public_archive_service::{PublicArchiveForm, PublicArchiveService, Upload, ArchiveResponse};*/
-use crate::service::archive_service::{ArchiveService, ArchiveForm, PublicArchiveForm, Upload, ArchiveResponse};
-use crate::model::archive::ArchiveType;
+use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
-use crate::service::tarchive_service::TarchiveService;
 use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -96,10 +89,6 @@ use crate::grpc::command_handler::{CommandHandler, CommandServiceServer};
 use crate::grpc::pnr_handler::{PnrHandler, PnrServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::public_archive_handler::{PublicArchiveHandler, PublicArchiveServiceServer};*/
-#[cfg(not(grpc_disabled))]
-use crate::grpc::tarchive_handler::{TarchiveHandler, TarchiveServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::resolver_handler::{ResolverHandler, ResolverServiceServer};
 /*#[cfg(not(grpc_disabled))]
@@ -128,22 +117,12 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             pointer_controller::put_pointer,
             archive_controller::get_archive,
             archive_controller::get_archive_root,
+            archive_controller::post_archive,
+            archive_controller::post_archive_root,
             archive_controller::put_archive,
             archive_controller::put_archive_root,
             archive_controller::delete_archive,
             archive_controller::push_archive,
-            /*public_archive_controller::get_public_archive,
-            public_archive_controller::get_public_archive_root,
-            public_archive_controller::post_public_archive,
-            public_archive_controller::put_public_archive,
-            public_archive_controller::delete_public_archive,
-            public_archive_controller::push_public_archive,*/
-            tarchive_controller::get_tarchive,
-            tarchive_controller::get_tarchive_root,
-            tarchive_controller::post_tarchive,
-            tarchive_controller::put_tarchive,
-            tarchive_controller::delete_tarchive,
-            tarchive_controller::push_tarchive,
             public_data_controller::get_public_data,
             public_data_controller::post_public_data,
             public_data_controller::push_public_data,
@@ -165,7 +144,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             crypto_controller::post_decrypt*/
         ),
         components(
-            schemas(PublicArchiveForm, ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, ArchiveType, Resolve, Crypto, CryptoContent)
+            schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent)
         )
     )]
     struct ApiDoc;
@@ -207,8 +186,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let streaming_client_data = Data::new(streaming_client.clone());
     let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
-    //let public_archive_caching_client = PublicArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
-    let tarchive_caching_client = TArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
     let public_data_caching_client = PublicDataCachingClient::new(caching_client.clone(), streaming_client.clone());
 
     let pointer_name_resolver_data = Data::new(PointerNameResolver::new(pointer_caching_client.clone(), chunk_caching_client.clone(), ant_tp_config.get_resolver_private_key().expect("invalid resolver seed"), ant_tp_config.cached_mutable_ttl));
@@ -226,30 +203,17 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     Runner::new().add(Box::new(caching_client_data.get_ref().clone())).run().await;
 
     // define services
-    /*let public_archive_service_data = Data::new(PublicArchiveService::new(
-        FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads),
-        public_archive_caching_client.clone(),
-        public_data_caching_client.clone(),
-        resolver_service_data.get_ref().clone()
-    ));*/
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
-    let tarchive_service_data = Data::new(TarchiveService::new(
-        PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()),
-        tarchive_caching_client.clone(),
-        file_service.clone(),
-        resolver_service_data.get_ref().clone(),
-        ant_tp_config.clone()
-    ));
     let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let archive_service_data = Data::new(ArchiveService::new(
-        /*public_archive_service_data.get_ref().clone(),*/
-        tarchive_service_data.get_ref().clone(),
-        resolver_service_data.get_ref().clone(),
+        public_data_service_data.get_ref().clone(),
         archive_caching_client.clone(),
-        file_service.clone()
+        file_service.clone(),
+        resolver_service_data.get_ref().clone(),
+        ant_tp_config.clone()
     ));
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     //let key_value_service_data = Data::new(KeyValueService::new(public_data_service_data.clone(), pnr_service_data.clone()));
@@ -262,9 +226,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         pnr_service_data.clone(),
         public_data_service_data.clone(),
         pointer_service_data.clone(),
-        /*public_archive_service_data.clone(),*/
         archive_service_data.clone(),
-        tarchive_service_data.clone(),
         resolver_service_data.clone(),
         /*key_value_service_data.clone(),*/
         crypto_service_data.clone()
@@ -284,9 +246,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         let command_handler = CommandHandler::new(command_service_data.clone());
         let pnr_handler = PnrHandler::new(pnr_service_data.clone());
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
-        //let public_archive_handler = PublicArchiveHandler::new(public_archive_service_data.clone(), evm_wallet_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
-        let tarchive_handler = TarchiveHandler::new(tarchive_service_data.clone(), public_data_service_data.clone());
         let resolver_handler = ResolverHandler::new(resolver_service_data.clone());
         //let key_value_handler = KeyValueHandler::new(key_value_service_data.clone(), evm_wallet_data.clone());
         let crypto_handler = CryptoHandler::new(crypto_service_data.clone());
@@ -305,9 +265,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(CommandServiceServer::new(command_handler))
                 .add_service(PnrServiceServer::new(pnr_handler))
                 .add_service(PublicServiceServer::new(public_data_handler))
-                //.add_service(PublicArchiveServiceServer::new(public_archive_handler))
                 .add_service(ArchiveServiceServer::new(archive_handler))
-                .add_service(TarchiveServiceServer::new(tarchive_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))
                 //.add_service(KeyValueServiceServer::new(key_value_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
@@ -385,22 +343,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                 format!("{}archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
                 web::get().to(archive_controller::get_archive),
             )
-            /*.route(
-                format!("{}public_archive/{{address}}", API_BASE).as_str(),
-                web::get().to(public_archive_controller::get_public_archive_root),
-            )*/
-            /*.route(
-                format!("{}public_archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                web::get().to(public_archive_controller::get_public_archive),
-            )*/
-            .route(
-                format!("{}tarchive/{{address}}", API_BASE).as_str(),
-                web::get().to(tarchive_controller::get_tarchive_root),
-            )
-            .route(
-                format!("{}tarchive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                web::get().to(tarchive_controller::get_tarchive),
-            )
             .route(
                 format!("{}resolve/{{name}}", API_BASE).as_str(),
                 web::get().to(resolver_controller::resolve)
@@ -442,8 +384,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(chunk_service_data.clone())
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
-            //.app_data(public_archive_service_data.clone())
-            .app_data(tarchive_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())
             .app_data(resolver_service_data.clone())
@@ -485,6 +425,14 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     web::put().to(pointer_controller::put_pointer),
                 )
                 .route(
+                    format!("{}multipart/archive", API_BASE).as_str(),
+                    web::post().to(archive_controller::post_archive_root),
+                )
+                .route(
+                    format!("{}multipart/archive/{{path:.*}}", API_BASE).as_str(),
+                    web::post().to(archive_controller::post_archive),
+                )
+                .route(
                     format!("{}multipart/archive/{{address}}", API_BASE).as_str(),
                     web::put().to(archive_controller::put_archive_root),
                 )
@@ -500,57 +448,9 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     format!("{}archive/{{address}}", API_BASE).as_str(),
                     web::post().to(archive_controller::push_archive),
                 )
-                /*.route(
-                    format!("{}multipart/public_archive", API_BASE).as_str(),
-                    web::post().to(public_archive_controller::post_public_archive_root),
-                )*/
-                /*.route(
-                    format!("{}multipart/public_archive/{{path:.*}}", API_BASE).as_str(),
-                    web::post().to(public_archive_controller::post_public_archive),
-                )*/
-                /*.route(
-                    format!("{}multipart/public_archive/{{address}}", API_BASE).as_str(),
-                    web::put().to(public_archive_controller::put_public_archive_root),
-                )*/
-                /*.route(
-                    format!("{}multipart/public_archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::put().to(public_archive_controller::put_public_archive),
-                )*/
-                /*.route(
-                    format!("{}public_archive/{{address}}", API_BASE).as_str(),
-                    web::post().to(public_archive_controller::push_public_archive),
-                )*/
-                /*.route(
-                    format!("{}public_archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::delete().to(public_archive_controller::delete_public_archive),
-                )*/
-                .route(
-                    format!("{}multipart/tarchive", API_BASE).as_str(),
-                    web::post().to(tarchive_controller::post_tarchive_root),
-                )
-                .route(
-                    format!("{}multipart/tarchive/{{path:.*}}", API_BASE).as_str(),
-                    web::post().to(tarchive_controller::post_tarchive),
-                )
-                .route(
-                    format!("{}multipart/tarchive/{{address}}", API_BASE).as_str(),
-                    web::put().to(tarchive_controller::put_tarchive_root),
-                )
-                .route(
-                    format!("{}multipart/tarchive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::put().to(tarchive_controller::put_tarchive),
-                )
-                .route(
-                    format!("{}tarchive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::delete().to(tarchive_controller::delete_tarchive),
-                )
                 .route(
                     format!("{}public_data/{{address}}", API_BASE).as_str(),
                     web::post().to(public_data_controller::push_public_data),
-                )
-                .route(
-                    format!("{}tarchive/{{address}}", API_BASE).as_str(),
-                    web::post().to(tarchive_controller::push_tarchive),
                 )
                 .route(
                     format!("{}binary/public_data", API_BASE).as_str(),

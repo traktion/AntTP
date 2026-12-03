@@ -37,16 +37,19 @@ The MCP server provides tools for interacting with various Autonomi data types:
 *   **Chunks:** Create and retrieve immutable data chunks.
 *   **Files:** Upload and download files.
 *   **Pointers:** Create and resolve pointers.
-*   **Archives:** Work with public archives and tarchives.
+*   **Archives:** Create, update, list and retrieve archives.
 *   **PNR:** Resolve human-readable names via the Pointer Name Resolver.
 
 For more information on the Model Context Protocol, visit [modelcontextprotocol.io](https://modelcontextprotocol.io/).
 
-### Public Archive & Tarchive Tools
-- `create_public_archive`: Creates a new public archive.
-- `update_public_archive`: Updates an existing public archive.
-- `create_tarchive`: Creates a new tarchive.
-- `update_tarchive`: Updates an existing tarchive.
-These tools accept a `files` map (filename to base64 content) and an optional `target_paths` map (filename to relative target path).
+### Archive Tools
+- `create_archive`: Creates a new archive.
+- `update_archive`: Adds files to an existing archive.
+- `truncate_archive`: Removes a file or directory from an archive.
+- `get_archive`: Gets a file from an archive.
+- `list_archive`: Lists files and directories in an archive.
+- `push_archive`: Pushes a staged archive to the network.
+
+`create_archive` and `update_archive` accept a `files` map (filename to base64 content) and an optional `path` (directory for all files in the archive).
 ---
 [<< Previous](grpc.md) | [Up](../README.md) | [Next >>](roadmap.md)

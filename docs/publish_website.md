@@ -9,7 +9,7 @@ For a comprehensive guide and tools to help you publish, we recommend visiting *
 ## Quick Steps to Publish
 
 1.  **Prepare your files:** Ensure all your website files are in a single directory. If it's an SPA, include an `app-config.json` for routing (see [Web Application Customisation](web_app.md)).
-2.  **Upload to Autonomi:** Use the `ant` CLI or AntTP's upload features to push your directory as a public archive.
+2.  **Upload to Autonomi:** Upload your files as an [archive](archive.md), using AntTP's `POST /anttp-0/multipart/archive` endpoint, or by building a tar with an index and uploading it with the `ant` CLI.
 3.  **Obtain the XOR Address:** The upload process will provide you with a unique XOR address. This is the permanent address of your site on the network.
 4.  **Access via AntTP:** You can now browse your site using `http://[XOR_ADDRESS]/` through any AntTP instance.
 

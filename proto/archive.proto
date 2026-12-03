@@ -7,12 +7,8 @@ service ArchiveService {
   rpc UpdateArchive(UpdateArchiveRequest) returns (ArchiveResponse);
   rpc TruncateArchive(TruncateArchiveRequest) returns (ArchiveResponse);
   rpc GetArchive(GetArchiveRequest) returns (ArchiveResponse);
+  rpc ListArchive(ListArchiveRequest) returns (ListArchiveResponse);
   rpc PushArchive(PushArchiveRequest) returns (ArchiveResponse);
-}
-
-enum ArchiveType {
-  PUBLIC = 0;
-  TARCHIVE = 1;
 }
 
 message File {
@@ -21,7 +17,7 @@ message File {
 }
 
 message CreateArchiveRequest {
-  ArchiveType archive_type = 1;
+  reserved 1; // was archive_type
   repeated File files = 2;
   optional string path = 3;
   optional string store_type = 4;
@@ -44,6 +40,16 @@ message GetArchiveRequest {
   string address = 1;
   optional string path = 2;
   optional string store_type = 3;
+}
+
+message ListArchiveRequest {
+  string address = 1;
+  optional string path = 2;
+}
+
+message ListArchiveResponse {
+  string address = 1;
+  repeated Item items = 2;
 }
 
 message PushArchiveRequest {

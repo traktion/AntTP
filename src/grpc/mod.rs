@@ -12,10 +12,6 @@ pub mod pnr_handler;
 #[cfg(not(grpc_disabled))]
 pub mod public_data_handler;
 #[cfg(not(grpc_disabled))]
-pub mod public_archive_handler;
-#[cfg(not(grpc_disabled))]
-pub mod tarchive_handler;
-#[cfg(not(grpc_disabled))]
 pub mod resolver_handler;
 #[cfg(not(grpc_disabled))]
 pub mod key_value_handler;

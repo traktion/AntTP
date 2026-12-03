@@ -15,7 +15,7 @@ The gRPC API supports CRUD operations for all primary Autonomi data types:
 *   **Pointers:** Create, retrieve, and update pointers.
 *   **Chunks:** Upload and download data chunks.
 *   **Files:** Handle file uploads and downloads.
-*   **Archives:** Interact with public archives and tarchives.
+*   **Archives:** Create, update, list and retrieve archives.
 *   **Pointer Name Resolver (PNR):** Resolve human-readable names to network addresses.
 
 ## Usage
@@ -27,10 +27,11 @@ For Rust developers, AntTP uses `tonic` for its gRPC implementation.
 ### Disabling gRPC
 If you do not require gRPC functionality, it can be disabled using the `--grpc-disabled` flag when starting AntTP.
 
-### Public Archive & Tarchive
-Allows creating and updating archives and tarchives. The `File` message includes:
+### Archive
+`ArchiveService` (`proto/archive.proto`) provides `CreateArchive`, `UpdateArchive`, `TruncateArchive`, `GetArchive`, `ListArchive` and `PushArchive`. Files are sent as `File` messages:
 - `name`: Filename.
 - `content`: File bytes.
-- `target_path`: (Optional) The relative path in the archive.
+
+Create and update requests take an optional `path`, which places all files under that directory in the archive.
 ---
 [<< Previous](rest.md) | [Up](../README.md) | [Next >>](mcp.md)

@@ -367,87 +367,7 @@
 					"name": "Archive",
 					"item": [
 						{
-							"name": "Get Public Archive Root Unified",
-							"request": {
-								"method": "GET",
-								"header": [],
-								"url": {
-									"raw": "{{base_url}}/anttp-0/archive/{{public_archive_address}}",
-									"host": [
-										"{{base_url}}"
-									],
-									"path": [
-										"anttp-0",
-										"archive",
-										
-										"{{public_archive_address}}"
-									]
-								}
-							}
-						},
-						{
-							"name": "Get Tarchive Root Unified",
-							"request": {
-								"method": "GET",
-								"header": [],
-								"url": {
-									"raw": "{{base_url}}/anttp-0/archive/{{tarchive_address}}",
-									"host": [
-										"{{base_url}}"
-									],
-									"path": [
-										"anttp-0",
-										"archive",
-										
-										"{{tarchive_address}}"
-									]
-								}
-							}
-						},
-						{
-							"name": "Update Public Archive Unified",
-							"request": {
-								"method": "PUT",
-								"header": [
-									{
-										"key": "x-store-type",
-										"value": "memory",
-										"type": "text"
-									}
-								],
-								"body": {
-									"mode": "formdata",
-									"formdata": [
-										{
-											"key": "files",
-											"type": "text",
-											"value": "updated content",
-											"contentType": "text/plain"
-										}
-									]
-								},
-								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/archive/{{public_archive_address}}",
-									"host": [
-										"{{base_url}}"
-									],
-									"path": [
-										"anttp-0",
-										"multipart",
-										"archive",
-										
-										"{{public_archive_address}}"
-									]
-								}
-							}
-						}
-					]
-				},
-				{
-					"name": "Public Archive",
-					"item": [
-						{
-							"name": "Create Public Archive",
+							"name": "Create Archive",
 							"event": [
 								{
 									"listen": "test",
@@ -455,7 +375,7 @@
 										"exec": [
 											"var jsonData = pm.response.json();",
 											"if (jsonData.address) {",
-											"    pm.environment.set(\"public_archive_address\", jsonData.address);",
+											"    pm.environment.set(\"archive_address\", jsonData.address);",
 											"}"
 										],
 										"type": "text/javascript"
@@ -489,20 +409,20 @@
 									]
 								},
 								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/public_archive",
+									"raw": "{{base_url}}/anttp-0/multipart/archive",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
 										"multipart",
-										"public_archive"
+										"archive"
 									]
 								}
 							}
 						},
 						{
-							"name": "Create Public Archive with Path",
+							"name": "Create Archive with Path",
 							"event": [
 								{
 									"listen": "test",
@@ -510,7 +430,7 @@
 										"exec": [
 											"var jsonData = pm.response.json();",
 											"if (jsonData.address) {",
-											"    pm.environment.set(\"public_archive_address_path\", jsonData.address);",
+											"    pm.environment.set(\"archive_address_path\", jsonData.address);",
 											"}"
 										],
 										"type": "text/javascript"
@@ -538,14 +458,14 @@
 									]
 								},
 								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/public_archive/docs/v1",
+									"raw": "{{base_url}}/anttp-0/multipart/archive/docs/v1",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
 										"multipart",
-										"public_archive",
+										"archive",
 										"docs",
 										"v1"
 									]
@@ -553,7 +473,7 @@
 							}
 						},
 						{
-							"name": "Update Public Archive",
+							"name": "Update Archive",
 							"request": {
 								"method": "PUT",
 								"header": [
@@ -575,21 +495,21 @@
 									]
 								},
 								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/public_archive/{{public_archive_address}}",
+									"raw": "{{base_url}}/anttp-0/multipart/archive/{{archive_address}}",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
 										"multipart",
-										"public_archive",
-										"{{public_archive_address}}"
+										"archive",
+										"{{archive_address}}"
 									]
 								}
 							}
 						},
 						{
-							"name": "Update Public Archive with Path",
+							"name": "Update Archive with Path",
 							"request": {
 								"method": "PUT",
 								"header": [
@@ -611,15 +531,15 @@
 									]
 								},
 								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/public_archive/{{public_archive_address_path}}/docs/v2",
+									"raw": "{{base_url}}/anttp-0/multipart/archive/{{archive_address_path}}/docs/v2",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
 										"multipart",
-										"public_archive",
-										"{{public_archive_address_path}}",
+										"archive",
+										"{{archive_address_path}}",
 										"docs",
 										"v2"
 									]
@@ -627,7 +547,7 @@
 							}
 						},
 						{
-							"name": "Get Public Archive Root",
+							"name": "Get Archive Root (list)",
 							"request": {
 								"method": "GET",
 								"header": [
@@ -638,20 +558,20 @@
 									}
 								],
 								"url": {
-									"raw": "{{base_url}}/anttp-0/public_archive/{{public_archive_address}}",
+									"raw": "{{base_url}}/anttp-0/archive/{{archive_address}}",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
-										"public_archive",
-										"{{public_archive_address}}"
+										"archive",
+										"{{archive_address}}"
 									]
 								}
 							}
 						},
 						{
-							"name": "Get Public Archive Path",
+							"name": "Get Archive Path (file or list)",
 							"request": {
 								"method": "GET",
 								"header": [
@@ -662,46 +582,71 @@
 									}
 								],
 								"url": {
-									"raw": "{{base_url}}/anttp-0/public_archive/{{public_archive_address}}/docs/v1",
+									"raw": "{{base_url}}/anttp-0/archive/{{archive_address}}/docs/v1",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
-										"public_archive",
-										"{{public_archive_address}}",
+										"archive",
+										"{{archive_address}}",
 										"docs",
 										"v1"
 									]
 								}
 							}
 						},
- 					{
- 						"name": "Push Public Archive",
- 						"request": {
- 							"method": "POST",
- 							"header": [
- 								{
- 									"key": "x-store-type",
- 									"value": "disk",
- 									"type": "text"
- 								}
- 							],
- 							"url": {
- 								"raw": "{{base_url}}/anttp-0/public_archive/{{public_archive_address}}",
- 								"host": [
- 									"{{base_url}}"
- 								],
- 								"path": [
- 									"anttp-0",
- 									"public_archive",
- 									"{{public_archive_address}}"
- 								]
- 							}
- 						}
- 					},
- 					{
- 						"name": "Delete Public Archive Path",
+						{
+							"name": "List Archive Directory",
+							"request": {
+								"method": "GET",
+								"header": [
+									{
+										"key": "x-store-type",
+										"value": "memory",
+										"type": "text"
+									}
+								],
+								"url": {
+									"raw": "{{base_url}}/anttp-0/archive/{{archive_address_path}}/docs",
+									"host": [
+										"{{base_url}}"
+									],
+									"path": [
+										"anttp-0",
+										"archive",
+										"{{archive_address_path}}",
+										"docs"
+									]
+								}
+							}
+						},
+						{
+							"name": "Push Archive",
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "x-store-type",
+										"value": "disk",
+										"type": "text"
+									}
+								],
+								"url": {
+									"raw": "{{base_url}}/anttp-0/archive/{{archive_address}}",
+									"host": [
+										"{{base_url}}"
+									],
+									"path": [
+										"anttp-0",
+										"archive",
+										"{{archive_address}}"
+									]
+								}
+							}
+						},
+						{
+							"name": "Delete Archive Path",
 							"event": [
 								{
 									"listen": "test",
@@ -725,14 +670,14 @@
 									}
 								],
 								"url": {
-									"raw": "{{base_url}}/anttp-0/public_archive/{{public_archive_address}}/docs/v1",
+									"raw": "{{base_url}}/anttp-0/archive/{{archive_address}}/docs/v1",
 									"host": [
 										"{{base_url}}"
 									],
 									"path": [
 										"anttp-0",
-										"public_archive",
-										"{{public_archive_address}}",
+										"archive",
+										"{{archive_address}}",
 										"docs",
 										"v1"
 									]
@@ -811,52 +756,6 @@
 										"binary",
 										"public_data",
 										"{{public_data_address}}"
-									]
-								}
-							}
-						}
-					]
-				},
-				{
-					"name": "Tarchive",
-					"item": [
-						{
-							"name": "Create Tarchive",
-							"request": {
-								"method": "POST",
-								"header": [
-									{
-										"key": "x-store-type",
-										"value": "memory",
-										"type": "text"
-									}
-								],
-        "body": {
-							"mode": "formdata",
-							"formdata": [
-								{
-									"key": "files",
-									"type": "text",
-									"value": "tarchive content 1",
-									"contentType": "text/plain"
-								},
-								{
-									"key": "files",
-									"type": "text",
-									"value": "tarchive content 2",
-									"contentType": "text/plain"
-								}
-							]
-						},
-								"url": {
-									"raw": "{{base_url}}/anttp-0/multipart/tarchive",
-									"host": [
-										"{{base_url}}"
-									],
-									"path": [
-										"anttp-0",
-										"multipart",
-										"tarchive"
 									]
 								}
 							}

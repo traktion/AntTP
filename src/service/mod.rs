@@ -1,6 +1,4 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
-pub mod public_archive_service;
-pub mod tarchive_service;
 pub mod archive_service;
 pub mod file_service;
 pub mod pointer_service;

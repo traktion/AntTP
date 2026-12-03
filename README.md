@@ -13,7 +13,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 
 ## User Guides
 
-*   **[Archives & Tarchives](docs/archive.md)** - Hosting collections of files.
+*   **[Archives](docs/archive.md)** - Hosting collections of files.
 *   **[Web App Customisation](docs/web_app.md)** - Routing for SPAs (Angular, React, etc.).
 *   **[Publish Your Website](docs/publish_website.md)** - How to get your site onto Autonomi.
 *   **[Pointer Name Resolver (PNR)](docs/pnr.md)** - Human-readable names on Autonomi.

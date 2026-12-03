@@ -2,7 +2,7 @@ use std::ops::Range;
 
 pub const ARCHIVE_TAR_IDX_NAME: &[u8] = b"archive.tar.idx";
 const BLOCK_SIZE: u64 = 512;
-/// Smallest tarchive: index header, then two end-of-archive blocks.
+/// Smallest archive: index header, then two end-of-archive blocks.
 const MIN_TAR_SIZE: u64 = 3 * BLOCK_SIZE;
 /// Trailing zero padding to allow for (GNU tar pads to its record size, 10 KiB by default).
 const MAX_TRAILING_ZERO_BYTES: u64 = 1024 * 1024;

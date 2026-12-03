@@ -32,7 +32,7 @@ pub enum ArchiveAction {
 impl ArchiveInfo {
     pub fn new(path_string: String, resolved_xor_addr: XorName, action: ArchiveAction, is_modified: bool, offset: u64, size: u64, modified_time: u64) -> ArchiveInfo {
         // note: offset is 0 indexed, size is 1 indexed
-        //       offset is never 0 in a tarchive, due to header
+        //       offset is never 0 in an archive, due to header
         let limit = if size > 0 { size - 1 } else { 0 };
         ArchiveInfo { path_string, resolved_xor_addr, action, is_modified, offset, size, limit, modified_time }
     }
@@ -226,7 +226,7 @@ mod tests {
         map.insert("sub/test.txt".to_string(), file3.clone());
         vec.push(file3);
 
-        Archive::new(map, vec, crate::model::archive::ArchiveType::Public)
+        Archive::new(map, vec)
     }
 
     fn create_resolved_address(file_path: &str) -> ResolvedAddress {

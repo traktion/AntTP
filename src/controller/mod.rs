@@ -4,8 +4,6 @@ use actix_web::HttpRequest;
 pub mod archive_controller;
 pub mod pointer_controller;
 pub mod file_controller;
-//pub mod public_archive_controller;
-pub mod tarchive_controller;
 pub mod chunk_controller;
 pub mod public_data_controller;
 pub mod command_controller;

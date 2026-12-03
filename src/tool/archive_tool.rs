@@ -14,16 +14,10 @@ use serde_json::json;
 use crate::controller::StoreType;
 use crate::error::archive_error::ArchiveError;
 use crate::service::archive_service::{ArchiveForm, ArchiveResponse, Upload, ArchiveRaw};
-use crate::model::archive::ArchiveType;
 use crate::tool::McpTool;
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
-pub struct ArchiveTypeParam(pub String);
-
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
 struct CreateArchiveRequest {
-    #[schemars(description = "Type of archive: public or tarchive")]
-    archive_type: String,
     #[schemars(description = "Base64 encoded content of the files to archive (map of filename to base64 content)")]
     files: HashMap<String, String>,
     #[schemars(description = "Optional shared target path (directory) for all files in the archive")]
@@ -34,8 +28,6 @@ struct CreateArchiveRequest {
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 struct UpdateArchiveRequest {
-    #[schemars(description = "Type of archive: public or tarchive")]
-    archive_type: String,
     #[schemars(description = "Address of the archive")]
     address: String,
     #[schemars(description = "Base64 encoded content of the files to add to archive (map of filename to base64 content)")]
@@ -48,8 +40,6 @@ struct UpdateArchiveRequest {
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 struct TruncateArchiveRequest {
-    #[schemars(description = "Type of archive: public or tarchive")]
-    archive_type: String,
     #[schemars(description = "Hex-encoded data address of the archive to truncate")]
     address: String,
     #[schemars(description = "The path within the archive to truncate (all files under this path will be removed)")]
@@ -60,8 +50,6 @@ struct TruncateArchiveRequest {
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 struct GetArchiveRequest {
-    #[schemars(description = "Type of archive: public or tarchive")]
-    archive_type: String,
     #[schemars(description = "Hex-encoded data address of the archive to retrieve")]
     address: String,
     #[schemars(description = "Path within the archive to a specific file to retrieve")]
@@ -69,9 +57,15 @@ struct GetArchiveRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
+struct ListArchiveRequest {
+    #[schemars(description = "Hex-encoded data address of the archive to list")]
+    address: String,
+    #[schemars(description = "Optional path within the archive to list (e.g. 'folder/')")]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
 struct PushArchiveRequest {
-    #[schemars(description = "Type of archive: public or tarchive")]
-    archive_type: String,
     #[schemars(description = "Hex-encoded data address of the archive to push")]
     address: String,
     #[schemars(description = "Store archive on memory, disk or network")]
@@ -112,29 +106,20 @@ impl McpTool {
     #[tool(description = "Create a new archive")]
     async fn create_archive(
         &self,
-        Parameters(CreateArchiveRequest { archive_type, files, path, store_type }): Parameters<CreateArchiveRequest>,
+        Parameters(CreateArchiveRequest { files, path, store_type }): Parameters<CreateArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let archive_form = self.map_to_archive_multipart_form(files)?;
-        let atype = self.parse_archive_type(&archive_type)?;
-        
-        match atype {
-            ArchiveType::Public => Ok(self.archive_service.create_public_archive(
-                path,
-                archive_form,
-                StoreType::from(store_type)
-            ).await?.into()),
-            ArchiveType::Tarchive => Ok(self.archive_service.create_tarchive(
-                path,
-                archive_form,
-                StoreType::from(store_type)
-            ).await?.into()),
-        }
+        Ok(self.archive_service.create_archive(
+            path,
+            archive_form,
+            StoreType::from(store_type)
+        ).await?.into())
     }
 
     #[tool(description = "Update an existing archive")]
     async fn update_archive(
         &self,
-        Parameters(UpdateArchiveRequest { address, files, path, store_type, .. }): Parameters<UpdateArchiveRequest>,
+        Parameters(UpdateArchiveRequest { address, files, path, store_type }): Parameters<UpdateArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let archive_form = self.map_to_archive_multipart_form(files)?;
         Ok(self.archive_service.update_archive(
@@ -148,7 +133,7 @@ impl McpTool {
     #[tool(description = "Truncate an archive (delete file or directory)")]
     async fn truncate_archive(
         &self,
-        Parameters(TruncateArchiveRequest { address, path, store_type, .. }): Parameters<TruncateArchiveRequest>,
+        Parameters(TruncateArchiveRequest { address, path, store_type }): Parameters<TruncateArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.archive_service.truncate_archive(
             address,
@@ -160,15 +145,23 @@ impl McpTool {
     #[tool(description = "Get a file from an archive")]
     async fn get_archive(
         &self,
-        Parameters(GetArchiveRequest { address, path, .. }): Parameters<GetArchiveRequest>,
+        Parameters(GetArchiveRequest { address, path }): Parameters<GetArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.archive_service.get_archive_binary(address, Some(path)).await?.into())
+    }
+
+    #[tool(description = "List files and directories in an archive")]
+    async fn list_archive(
+        &self,
+        Parameters(ListArchiveRequest { address, path }): Parameters<ListArchiveRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.archive_service.get_archive(address, path).await?.into())
     }
 
     #[tool(description = "Push a staged archive from cache to a target store type (default: network)")]
     async fn push_archive(
         &self,
-        Parameters(PushArchiveRequest { address, store_type, .. }): Parameters<PushArchiveRequest>,
+        Parameters(PushArchiveRequest { address, store_type }): Parameters<PushArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.archive_service.push_archive(
             address,
@@ -200,12 +193,92 @@ impl McpTool {
         }
         Ok(MultipartForm(ArchiveForm { files: temp_files }))
     }
+}
 
-    fn parse_archive_type(&self, archive_type: &str) -> Result<ArchiveType, ErrorData> {
-        match archive_type.to_lowercase().as_str() {
-            "public" => Ok(ArchiveType::Public),
-            "tarchive" => Ok(ArchiveType::Tarchive),
-            _ => Err(ErrorData::new(ErrorCode::INVALID_PARAMS, format!("Invalid archive type: {}. Must be 'public' or 'tarchive'", archive_type), None)),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_create_archive_request_serialization() {
+        let mut files = HashMap::new();
+        files.insert("test.txt".to_string(), "SGVsbG8gd29ybGQ=".to_string());
+        let request = CreateArchiveRequest {
+            files,
+            path: None,
+            store_type: "memory".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: CreateArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.store_type, "memory");
+        assert_eq!(deserialized.files.get("test.txt").unwrap(), "SGVsbG8gd29ybGQ=");
+    }
+
+    #[tokio::test]
+    async fn test_update_archive_request_serialization() {
+        let mut files = HashMap::new();
+        files.insert("test2.txt".to_string(), "VXBkYXRlZA==".to_string());
+        let request = UpdateArchiveRequest {
+            address: "0x123".to_string(),
+            files,
+            path: Some("secret".to_string()),
+            store_type: "disk".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: UpdateArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.address, "0x123");
+        assert_eq!(deserialized.store_type, "disk");
+        assert_eq!(deserialized.files.get("test2.txt").unwrap(), "VXBkYXRlZA==");
+        assert_eq!(deserialized.path, Some("secret".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_truncate_archive_request_serialization() {
+        let request = TruncateArchiveRequest {
+            address: "0x123".to_string(),
+            path: "folder/".to_string(),
+            store_type: "memory".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: TruncateArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.address, "0x123");
+        assert_eq!(deserialized.path, "folder/");
+        assert_eq!(deserialized.store_type, "memory");
+    }
+
+    #[tokio::test]
+    async fn test_list_archive_request_serialization() {
+        let request = ListArchiveRequest {
+            address: "0x123".to_string(),
+            path: Some("folder/".to_string()),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: ListArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.address, "0x123");
+        assert_eq!(deserialized.path, Some("folder/".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_get_archive_request_serialization() {
+        let request = GetArchiveRequest {
+            address: "0x123".to_string(),
+            path: "file.txt".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: GetArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.address, "0x123");
+        assert_eq!(deserialized.path, "file.txt");
+    }
+
+    #[tokio::test]
+    async fn test_push_archive_request_serialization() {
+        let request = PushArchiveRequest {
+            address: "0x123".to_string(),
+            store_type: "network".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        let deserialized: PushArchiveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.address, "0x123");
+        assert_eq!(deserialized.store_type, "network");
     }
 }

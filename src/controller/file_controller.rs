@@ -7,14 +7,9 @@ use mime::{Mime, APPLICATION_JSON, TEXT_HTML};
 use mockall_double::double;
 #[double]
 use crate::client::ArchiveCachingClient;
-#[double]
-use crate::client::TArchiveCachingClient;
 use crate::config::anttp_config::AntTpConfig;
-/*use crate::service::public_archive_service::PublicArchiveService;*/
 #[double]
 use crate::client::ChunkCachingClient;
-/*#[double]
-use crate::client::PublicArchiveCachingClient;*/
 #[double]
 use crate::client::PublicDataCachingClient;
 #[double]
@@ -35,7 +30,6 @@ use crate::service::resolver_service::ResolvedAddress;
 use crate::service::crypto_service::CryptoService;
 #[double]
 use crate::service::public_data_service::PublicDataService;
-use crate::service::tarchive_service::TarchiveService;
 
 pub async fn get_public_data(
     request: HttpRequest,
@@ -96,10 +90,8 @@ async fn fetch_public_data(
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
                 
                 let public_data_service = PublicDataService::new(public_data_caching_client, resolver_service.clone());
-                let tarchive_caching_client = TArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
-                let tarchive_service = TarchiveService::new(public_data_service, tarchive_caching_client, file_service.clone(), resolver_service.clone(), ant_tp_config);
                 let archive_caching_client = ArchiveCachingClient::new(caching_client, streaming_client);
-                let archive_service = ArchiveService::new(tarchive_service, resolver_service.clone(), archive_caching_client, file_service.clone());
+                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), ant_tp_config);
 
                 let archive_info = archive_service.get_archive_info(&resolved_address, &request).await;
 

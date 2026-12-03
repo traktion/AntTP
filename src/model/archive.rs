@@ -1,24 +1,18 @@
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use ant_core::data::XorName;
 use bytes::Bytes;
 use hex::FromHex;
 use log::{debug, error};
+use saorsa_pqc::api::sig::MlDsaSecretKey;
+use saorsa_pqc::ml_dsa_65;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 use crate::model::path_detail::{PathDetail, PathDetailType};
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveType {
-    Public,
-    Tarchive,
-}
 
 #[derive(Clone,Serialize,Deserialize)]
 pub struct Archive {
     data_address_offsets_map: HashMap<String, DataAddressOffset>,
     data_address_offsets_vec: Vec<DataAddressOffset>,
-    pub archive_type: ArchiveType,
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -32,8 +26,8 @@ pub struct DataAddressOffset {
 }
 
 impl Archive {
-    pub fn new(data_address_offsets_map: HashMap<String, DataAddressOffset>, data_address_offsets_vec: Vec<DataAddressOffset>, archive_type: ArchiveType) -> Self {
-        Archive { data_address_offsets_map, data_address_offsets_vec, archive_type }
+    pub fn new(data_address_offsets_map: HashMap<String, DataAddressOffset>, data_address_offsets_vec: Vec<DataAddressOffset>) -> Self {
+        Archive { data_address_offsets_map, data_address_offsets_vec }
     }
 
     pub fn build_from_tar(tar_data_addr: &XorName, data: Bytes) -> Self {
@@ -87,7 +81,7 @@ impl Archive {
             }
         }
         debug!("data_address_offsets size [{}]", data_address_offsets_map.len());
-        Archive::new(data_address_offsets_map, data_address_offsets_vec, ArchiveType::Tarchive)
+        Archive::new(data_address_offsets_map, data_address_offsets_vec)
     }
 
     pub fn sanitise_path(path: &str) -> String {
@@ -97,34 +91,38 @@ impl Archive {
             .to_string()
     }
 
-    /*pub fn build_from_public_archive(public_archive: PublicArchive) -> Self {
-        public_archive.iter().for_each(|(path_buf, data_address, _)|
-            debug!("public archive entry: [{}] at [{:x}]",
-                path_buf.to_str().unwrap().to_string().replace("\\", "/"), data_address.xorname()));
+    /// Generates the archive.tar.idx content for the given tar file.
+    /// Each line is "path offset size xorname signature", for each file in the tar.
+    pub fn index<R: Read + Seek>(reader: &mut R, app_private_key: &MlDsaSecretKey) -> Result<String, std::io::Error> {
+        let mut tar_archive = tar::Archive::new(reader);
+        let mut index = String::new();
 
-        // todo: Replace with contains() once keys are a more useful shape
-        let mut data_address_offsets_map = HashMap::new();
-        let mut data_address_offsets_vec = Vec::new();
-        for key in public_archive.map().keys() {
-            let path_string = Self::sanitise_path(key.to_str().unwrap());
+        let entries = tar_archive.entries()?;
+        for entry_result in entries {
+            let mut entry = entry_result?;
+            let header = entry.header();
 
-            let (data_addr, metadata) = public_archive.map().get(key).unwrap();
-            let data_address_offset = DataAddressOffset {
-                data_address: data_addr.clone(),
-                path: path_string.clone(),
-                offset: 0,
-                size: metadata.size,
-                modified: metadata.modified,
-                signature: None,
-            };
-            data_address_offsets_map.insert(
-                path_string.clone(),
-                data_address_offset.clone()
-            );
-            data_address_offsets_vec.push(data_address_offset);
+            // We only index files
+            if header.entry_type().is_file() {
+                let path = entry.path()?.to_path_buf();
+                let path_str = path.to_str().unwrap_or("").to_string();
+                let offset = entry.raw_file_position();
+                let size = header.size()?;
+
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content)?;
+                let xor_name = xor_name::XorName::from_content(&content).0;
+                let xor_name_hex = hex::encode(xor_name);
+                let dsa = ml_dsa_65();
+                let signature = dsa.sign(app_private_key, &xor_name).unwrap();
+                let signature_hex = hex::encode(signature.to_bytes());
+
+                index.push_str(&format!("{} {} {} {} {}\n", path_str, offset, size, xor_name_hex, signature_hex));
+            }
         }
-        Archive::new(data_address_offsets_map, data_address_offsets_vec, ArchiveType::Public)
-    }*/
+
+        Ok(index)
+    }
 
     pub fn find_file(&self, search_key: &String) -> Option<&DataAddressOffset> {
         let search_key = Archive::sanitise_path(&search_key);
@@ -216,6 +214,8 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use tar::Builder;
 
     fn create_test_data_address() -> XorName {
         XorName::default()
@@ -238,7 +238,6 @@ mod tests {
         let archive = Archive::build_from_tar(&addr, data);
         
         assert_eq!(archive.map().len(), 2);
-        assert!(matches!(archive.archive_type, ArchiveType::Tarchive));
         assert!(archive.find_file(&"file1.txt".to_string()).is_some());
         assert!(archive.find_file(&"folder/file2.txt".to_string()).is_some());
         
@@ -308,5 +307,52 @@ mod tests {
         
         assert_eq!(list1.len(), list2.len());
         assert_eq!(list1[0].path, list2[0].path);
+    }
+
+    #[test]
+    fn test_index() {
+        let mut buf = Vec::new();
+        let dsa = ml_dsa_65();
+        let (_, app_private_key) = dsa.generate_keypair().unwrap();
+
+        {
+            let mut builder = Builder::new(&mut buf);
+
+            let data1 = b"hello world";
+            let mut header1 = tar::Header::new_gnu();
+            header1.set_size(data1.len() as u64);
+            header1.set_path("file1.txt").unwrap();
+            header1.set_cksum();
+            builder.append(&header1, &data1[..]).unwrap();
+
+            let data2 = b"anttp archive support";
+            let mut header2 = tar::Header::new_gnu();
+            header2.set_size(data2.len() as u64);
+            header2.set_path("dir/file2.txt").unwrap();
+            header2.set_cksum();
+            builder.append(&header2, &data2[..]).unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        //let mut buf2 = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        let index = Archive::index(&mut cursor, &app_private_key).unwrap();
+        
+        let lines: Vec<&str> = index.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("file1.txt "));
+        assert!(lines[1].starts_with("dir/file2.txt "));
+        
+        // Verify offset and size
+        let parts1: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(parts1[2], "11");
+        assert_eq!(parts1[3], hex::encode(xor_name::XorName::from_content(b"hello world").0));
+        assert_eq!(parts1[4].len(), 6618); // 6618 bytes as hex
+        
+        let parts2: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!(parts2[2], "21");
+        assert_eq!(parts2[3], hex::encode(xor_name::XorName::from_content(b"anttp archive support").0));
+        assert_eq!(parts2[4].len(), 6618);
     }
 }

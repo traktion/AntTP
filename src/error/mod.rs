@@ -12,8 +12,6 @@ use tokio::sync::mpsc::error::SendError;
 
 pub mod chunk_error;
 pub mod pointer_error;
-//pub mod public_archive_error;
-pub mod tarchive_error;
 pub mod public_data_error;
 pub mod archive_error;
 // todo: split into a crate + separate files

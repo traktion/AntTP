@@ -1,3 +1,4 @@
+use std::io;
 use thiserror::Error;
 use serde::Serialize;
 use actix_http::StatusCode;
@@ -5,8 +6,8 @@ use actix_web::HttpResponse;
 use actix_web::http::header::ContentType;
 use hex::FromHexError;
 use crate::error::{CreateError, GetError, UpdateError};
-/*use crate::error::public_archive_error::PublicArchiveError;*/
-use crate::error::tarchive_error::TarchiveError;
+use crate::error::chunk_error::ChunkError;
+use crate::error::public_data_error::PublicDataError;
 
 #[derive(Error, Debug, Serialize)]
 pub enum ArchiveError {
@@ -16,28 +17,46 @@ pub enum ArchiveError {
     UpdateError(UpdateError),
     #[error("get error: {0}")]
     GetError(GetError),
-    #[error("not implemented: {0}")]
-    NotImplemented(String),
+    #[error("chunk error: {0}")]
+    ChunkError(ChunkError),
 }
 
-/*impl From<PublicArchiveError> for ArchiveError {
-    fn from(value: PublicArchiveError) -> Self {
+impl From<CreateError> for ArchiveError {
+    fn from(value: CreateError) -> Self {
+        Self::CreateError(value)
+    }
+}
+
+impl From<GetError> for ArchiveError {
+    fn from(value: GetError) -> Self {
+        Self::GetError(value)
+    }
+}
+
+impl From<UpdateError> for ArchiveError {
+    fn from(value: UpdateError) -> Self {
+        Self::UpdateError(value)
+    }
+}
+
+impl From<ChunkError> for ArchiveError {
+    fn from(value: ChunkError) -> Self {
+        Self::ChunkError(value)
+    }
+}
+
+impl From<PublicDataError> for ArchiveError {
+    fn from(value: PublicDataError) -> Self {
         match value {
-            PublicArchiveError::CreateError(e) => Self::CreateError(e),
-            PublicArchiveError::UpdateError(e) => Self::UpdateError(e),
-            PublicArchiveError::GetError(e) => Self::GetError(e),
+            PublicDataError::CreateError(e) => Self::CreateError(e),
+            PublicDataError::GetError(e) => Self::GetError(e),
         }
     }
-}*/
+}
 
-impl From<TarchiveError> for ArchiveError {
-    fn from(value: TarchiveError) -> Self {
-        match value {
-            TarchiveError::CreateError(e) => Self::CreateError(e),
-            TarchiveError::UpdateError(e) => Self::UpdateError(e),
-            TarchiveError::GetError(e) => Self::GetError(e),
-            TarchiveError::ChunkError(e) => Self::GetError(GetError::Decode(e.to_string())), 
-        }
+impl From<io::Error> for ArchiveError {
+    fn from(value: io::Error) -> Self {
+        Self::UpdateError(value.into())
     }
 }
 
@@ -65,7 +84,7 @@ impl actix_web::ResponseError for ArchiveError {
             ArchiveError::GetError(v) => v.status_code(),
             ArchiveError::CreateError(v) => v.status_code(),
             ArchiveError::UpdateError(v) => v.status_code(),
-            ArchiveError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            ArchiveError::ChunkError(v) => v.status_code(),
         }
     }
 

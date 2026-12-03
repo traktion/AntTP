@@ -8,9 +8,8 @@ The collection `anttp_postman_collection.json` provides a comprehensive set of R
 
 - **Chunk**: Create and retrieve data chunks (JSON and Binary).
 - **Pointer**: Create, update, and retrieve pointers to chunks or other pointers.
-- **Public Archive**: Create and update public archives using multipart/form-data.
+- **Archive**: Create, update, get, list, delete (truncate) and push archives using multipart/form-data.
 - **Public Data**: Create and retrieve public data (binary).
-- **Tarchive**: Create and update tarchives (TAR-based archives).
 - **Command**: Retrieve the list of background commands.
 - **PNR**: Create, update, and retrieve PNR (Pointer Name Record) zones.
 

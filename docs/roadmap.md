@@ -14,7 +14,7 @@ AntTP is actively developed, with many features planned to enhance its capabilit
 ### Files & Directories
 - [x] File downloads from XOR addresses
 - [x] File downloads from archives with friendly names
-- [x] Download files directly from Tarchives
+- [x] Download files directly from tar-based archives
 - [x] Directory listing in HTML and JSON
 - [x] Multiple file uploads (multipart form data)
 - [x] Default to `index.html` via route maps
@@ -34,23 +34,23 @@ AntTP is actively developed, with many features planned to enhance its capabilit
 ## API Integration
 
 ### REST API
-- [x] Pointer, Chunk, Public Archive
+- [x] Pointer, Chunk, Archive
 - [x] Async command/upload queue
-- [x] Tarchive & PNR support
+- [x] PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
 - [ ] Vault & Wallet management
 - [ ] Data upload cost analysis
 
 ### gRPC API
-- [x] Pointer, Chunk, Public Archive
-- [x] Tarchive & PNR support
+- [x] Pointer, Chunk, Archive
+- [x] PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
 - [ ] Vault & Wallet management
 - [ ] Data upload cost analysis
 
 ### MCP API
-- [x] Pointer, Chunk, Public Archive
-- [x] Tarchive & PNR support
+- [x] Pointer, Chunk, Archive
+- [x] PNR support
 - [x] BLS support (encrypt, decrypt, sign, verify)
 - [ ] Vault & Wallet management
 - [ ] Data upload cost analysis

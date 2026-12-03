@@ -17,7 +17,7 @@ The REST API supports all primary Autonomi data types:
 *   **Chunks:** `/chunk`
 *   **Files:** `/file`
 *   **Pointers:** `/pointer`
-*   **Archives:** `/archive`
+*   **Archives:** `/archive` and `/multipart/archive` (see [Archives](data_types/archives.md))
 
 ### Custom Storage Header (`x-store-type`)
 Developers can use the `x-store-type` header to control where data is stored:

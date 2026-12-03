@@ -14,7 +14,7 @@ AntTP allows data on the Autonomi Network to be browsed directly via HTTP. It ma
 
 ### Core Concepts
 
-*   **Archives:** These act as file containers on the network. They can be public or tarchives (tar-based archives). AntTP can retrieve files from these archives using their network address and the filename within them.
+*   **Archives:** These act as file containers on the network. An archive is a tar file with an index, uploaded as public data. AntTP can retrieve files from these archives using their network address and the filename within them.
 *   **Direct Addressing:** Files can also be accessed directly using their network (XOR) address. An optional friendly filename can be added to the URL to assist browsers in identifying the file type.
 *   **Mutable Data (Pointers):** These allow for dynamic content. A pointer can be updated to point to new immutable data, enabling a consistent URL for changing content.
 *   **Bookmarks:** Local aliases within an AntTP instance that point to specific network addresses, simplifying access to frequently used resources.

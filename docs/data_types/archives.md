@@ -1,11 +1,13 @@
-# Archives & Tarchives
+# Archives
 
 Archives are used to group multiple files together on the Autonomi Network, allowing them to be retrieved by name.
 
+An archive is a standard tar file, uploaded as public data, with an `archive.tar.idx` index as the last entry. The index has one line per file: `path offset size xorname signature`. Combining many small files into one upload needs fewer chunks, and the index lets AntTP fetch individual files by byte range. See [Archives](../archive.md) for details of the format.
+
 ## Data Flow
 
-### Create Public Archive
-Creating a public archive involves uploading multiple files as `multipart/form-data`. AntTP handles chunking each file and generating an archive index.
+### Create Archive
+Files are uploaded as `multipart/form-data`. AntTP builds a tar file from them, appends a signed index, then uploads the tar as public data.
 
 ```mermaid
 sequenceDiagram
@@ -13,14 +15,12 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST /anttp-0/multipart/public_archive
-    loop For each file
-        AntTP->>Autonomi: Store Chunks
-    end
-    AntTP->>AntTP: Generate Index
-    AntTP->>Autonomi: Store Index
+    Client->>AntTP: POST /anttp-0/multipart/archive
+    AntTP->>AntTP: Build tar from files
+    AntTP->>AntTP: Generate and append archive.tar.idx
+    AntTP->>Autonomi: Store tar as public data
     Autonomi-->>AntTP: Archive Address
-    AntTP-->>Client: Upload Summary
+    AntTP-->>Client: Upload (address)
 ```
 
 ### Retrieve from Archive
@@ -36,35 +36,36 @@ sequenceDiagram
     Client->>AntTP: GET /[ARCHIVE_ADDRESS]/file.txt
     AntTP->>Cache: Check Index Cache
     alt Index Not Cached
-        AntTP->>Autonomi: Retrieve Index
-        Autonomi-->>AntTP: Index
+        AntTP->>Autonomi: Retrieve last chunk(s) of tar
+        Autonomi-->>AntTP: archive.tar.idx
         AntTP->>Cache: Cache Index
     end
-    AntTP->>AntTP: Lookup XOR for 'file.txt'
-    AntTP->>Client: Stream File Data (XOR)
+    AntTP->>AntTP: Lookup offset and size for 'file.txt'
+    AntTP->>Client: Stream File Data (byte range of tar)
 ```
 
 ## API Endpoints
 
 ### REST API
-*   **Public Archive:**
-    *   `POST /anttp-0/multipart/public_archive`: Create a new archive.
-    *   `PUT /anttp-0/multipart/public_archive/{address}`: Update an existing archive.
-*   **Tarchive:**
-    *   `POST /anttp-0/multipart/tarchive`: Create a new tarchive.
-    *   `PUT /anttp-0/multipart/tarchive/{address}`: Update an existing tarchive.
+*   `POST /anttp-0/multipart/archive`: Create a new archive.
+*   `POST /anttp-0/multipart/archive/{path}`: Create a new archive, with all files under `path`.
+*   `PUT /anttp-0/multipart/archive/{address}`: Add files to an existing archive.
+*   `PUT /anttp-0/multipart/archive/{address}/{path}`: Add files to an existing archive, under `path`.
+*   `GET /anttp-0/archive/{address}`: List the root of an archive.
+*   `GET /anttp-0/archive/{address}/{path}`: Get a file (base64 content) or list a directory in an archive.
+*   `DELETE /anttp-0/archive/{address}/{path}`: Remove a file or directory from an archive.
+*   `POST /anttp-0/archive/{address}`: Push a staged archive (from memory or disk cache) to the network.
 
 ### MCP Tools
-*   `create_archive`: Creates an archive of files.
-*   `update_archive`: Updates an existing archive.
+*   `create_archive`: Creates a new archive.
+*   `update_archive`: Adds files to an existing archive.
+*   `truncate_archive`: Removes a file or directory from an archive.
+*   `get_archive`: Gets a file from an archive.
+*   `list_archive`: Lists files and directories in an archive.
+*   `push_archive`: Pushes a staged archive to the network.
 
-### gRPC API
-*   `PutPublicArchive`: Create or update a public archive.
-*   `PutTarchive`: Create or update a tarchive.
-
-## Archive Types
-*   **Public Archive:** A collection of independent files and an index. Best for general-purpose file hosting.
-*   **Tarchive:** A tarball with an appended index. Highly efficient for many small files and maintaining chronological order.
+### gRPC API (`ArchiveService`)
+*   `CreateArchive`, `UpdateArchive`, `TruncateArchive`, `GetArchive`, `ListArchive`, `PushArchive`.
 
 ---
 [<< Previous](pointers.md) | [Up](../../README.md) | [Next >>](pnr.md)

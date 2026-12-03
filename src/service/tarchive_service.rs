@@ -1,9 +1,11 @@
 use std::{env, fs, io};
 use std::fs::create_dir;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use saorsa_pqc::api::sig::MlDsaSecretKey;
 use actix_multipart::form::MultipartForm;
 use actix_web::web::Bytes;
 use ant_core::data::XorName;
@@ -243,11 +245,16 @@ impl TarchiveService {
     }
 
     fn rebuild_with_index(&self, tar_path: &PathBuf, tmp_dir: &PathBuf) -> Result<PathBuf, TarchiveError> {
+        let app_private_key = self.ant_tp_config.get_app_private_key()
+            .map_err(|_| TarchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))?;
+        Self::build_indexed_tar(tar_path, tmp_dir, &app_private_key)
+    }
+
+    /// Copies the tar entries to a new tar, then appends a signed archive.tar.idx as the last entry.
+    fn build_indexed_tar(tar_path: &Path, tmp_dir: &Path, app_private_key: &MlDsaSecretKey) -> Result<PathBuf, TarchiveError> {
         let index_str = {
             let mut tar_file = fs::File::open(tar_path)?;
-            let app_private_key = self.ant_tp_config.get_app_private_key()
-                .map_err(|_| TarchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))?;
-            Tarchive::index(&mut tar_file, &app_private_key)?
+            Tarchive::index(&mut tar_file, app_private_key)?
         };
 
         let final_tar_path = tmp_dir.join("final_archive.tar");
@@ -268,6 +275,8 @@ impl TarchiveService {
         let mut header = tar::Header::new_gnu();
         header.set_size(index_str.len() as u64);
         header.set_path("archive.tar.idx").unwrap();
+        header.set_mode(0o644);
+        header.set_mtime(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
         header.set_cksum();
         builder.append(&header, index_str.as_bytes())?;
         builder.finish()?;
@@ -291,6 +300,57 @@ impl TarchiveService {
 
     fn purge_tmp_dir(tmp_dir: &PathBuf) {
         fs::remove_dir_all(tmp_dir.clone()).unwrap_or_else(|e| warn!("failed to delete temporary directory at [{:?}]: {}", tmp_dir, e));
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use saorsa_pqc::ml_dsa_65;
+    use crate::model::tar_index_scanner::{ScanResult, TarIndexScanner};
+
+    #[test]
+    fn test_build_indexed_tar() {
+        let tmp_dir = TarchiveService::create_tmp_dir().unwrap();
+        let tar_path = tmp_dir.join("test.tar");
+        {
+            let mut builder = Builder::new(fs::File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            let data = b"content";
+            header.set_size(data.len() as u64);
+            header.set_path("test.txt").unwrap();
+            header.set_cksum();
+            builder.append(&header, &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let (_, app_private_key) = ml_dsa_65().generate_keypair().unwrap();
+
+        let final_tar_path = TarchiveService::build_indexed_tar(&tar_path, &tmp_dir, &app_private_key).unwrap();
+
+        // index header has sensible permissions and time, so it extracts normally
+        let mut archive = tar::Archive::new(fs::File::open(&final_tar_path).unwrap());
+        let entries = archive.entries().unwrap().map(|e| e.unwrap())
+            .map(|e| (e.path().unwrap().to_str().unwrap().to_string(), e.header().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "test.txt");
+        let (name, index_header) = &entries[1];
+        assert_eq!(name, "archive.tar.idx");
+        assert_eq!(index_header.mode().unwrap(), 0o644);
+        assert!(index_header.mtime().unwrap() > 0);
+
+        // index is found by scanning back from the end of the tar
+        let tar_bytes = fs::read(&final_tar_path).unwrap();
+        let mut scanner = TarIndexScanner::new(tar_bytes.len() as u64).unwrap();
+        scanner.push_front(&tar_bytes);
+        match scanner.scan() {
+            ScanResult::Found(range) => {
+                let index = String::from_utf8(scanner.slice(range).to_vec()).unwrap();
+                assert!(index.starts_with("test.txt 512 7 "));
+            },
+            other => panic!("index not found: {:?}", other),
+        }
+        TarchiveService::purge_tmp_dir(&tmp_dir);
     }
 }
 

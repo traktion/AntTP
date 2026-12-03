@@ -75,5 +75,11 @@ Tarchives support appending new files while maintaining their chronological sequ
 
 AntTP transparently handles the retrieval of individual files from within a Tarchive.
 
+### How AntTP finds the index
+`archive.tar.idx` must be the last entry in the tar, followed only by the tar end-of-archive blocks and any padding to the record size (as written by `tar` or `tar -rf`). AntTP scans backwards from the end of the tar, a whole chunk at a time, for a valid tar header named `archive.tar.idx` whose data ends where the tar data ends. This means:
+- The index can be any size (up to 64 MB), so large tarchives are detected.
+- When a tarchive has been appended to, earlier `archive.tar.idx` entries are ignored and the latest one is used.
+- If the last entry is not an `archive.tar.idx`, the data is served as a plain tar file.
+
 ---
 [<< Previous](configuration.md) | [Up](../README.md) | [Next >>](web_app.md)

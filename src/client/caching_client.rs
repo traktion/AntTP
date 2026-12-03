@@ -40,7 +40,6 @@ mock! {
     }
  }
 
-pub const ARCHIVE_TAR_IDX_BYTES: &[u8] = "\0archive.tar.idx\0".as_bytes();
 
 #[cfg(not(test))]
 #[async_trait]

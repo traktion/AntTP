@@ -222,7 +222,7 @@ mod tests {
         let data = b"test data";
         let data_hex = hex::encode(data);
 
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let service = CryptoService::new(ant_tp_config);
         let signature = service.sign(&data_hex);
 
@@ -248,7 +248,7 @@ mod tests {
             verified: None,
         });
 
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let service = CryptoService::new(ant_tp_config);
         let result = service.sign_map(data_map);
 
@@ -321,7 +321,7 @@ mod tests {
         let encrypted_data = secret_key.public_key().encrypt(data).to_bytes();
         let encrypted_data_base64 = general_purpose::STANDARD.encode(encrypted_data);
 
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let service = CryptoService::new(ant_tp_config);
         let decrypted_bytes = service.decrypt(&encrypted_data_base64);
 
@@ -342,7 +342,7 @@ mod tests {
             content: None,
         });
 
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let service = CryptoService::new(ant_tp_config);
         let result = service.decrypt_map(data_map);
 

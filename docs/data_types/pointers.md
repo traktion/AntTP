@@ -100,9 +100,16 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 
 ## Private Keys (`x-data-key`)
 When working with pointers, you must specify which private key to use:
-*   `personal`: Uses the app private key provided at startup.
+*   `personal`: Uses your personal (app) key, derived from the `--app-private-seed` passphrase provided at startup.
 *   `resolver`: Uses the public PNR resolver key, derived from the resolver seed.
 *   `[Hex String]`: Uses a custom hex-encoded ML-DSA-65 private key.
+
+The personal key is derived from the app seed in the same way as the resolver key, but with its own context, so the same passphrase never gives the same key for both:
+
+1.  `seed = BLAKE3::derive_key("anttp.app.seed.v1", app_private_seed)` gives a 32-byte ML-DSA-65 seed.
+2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the personal key.
+
+Unlike the resolver seed, the app seed must stay private: anyone who knows it can update your pointers. Owner public keys are visible on the network, so a short or common passphrase could be guessed offline. Use a long, random seed (AntTP suggests one at startup if none is given).
 
 ---
 [<< Previous](registers.md) | [Up](../../README.md) | [Next >>](archives.md)

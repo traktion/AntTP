@@ -184,7 +184,7 @@ mod tests {
         let app_private_key_hex = secret_key.to_hex();
         let data_hex = hex::encode(b"hello world");
 
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let crypto_service = Data::new(CryptoService::new(ant_tp_config));
         let handler = CryptoHandler::new(crypto_service);
 
@@ -242,7 +242,7 @@ mod tests {
         let encrypted_data = secret_key.public_key().encrypt(data).to_bytes();
         let encrypted_data_base64 = base64::engine::general_purpose::STANDARD.encode(encrypted_data);
 
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-key", &app_private_key_hex]);
+        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
         let crypto_service = Data::new(CryptoService::new(ant_tp_config));
         let handler = CryptoHandler::new(crypto_service);
 

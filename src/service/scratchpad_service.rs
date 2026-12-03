@@ -117,7 +117,7 @@ impl ScratchpadService {
         if is_encrypted {
             match name {
                 Some(name) => {
-                    match SecretKey::from_hex(self.ant_tp_config.app_private_key.as_str()) {
+                    match SecretKey::from_hex(self.ant_tp_config.app_private_seed.as_str()) {
                         Ok(app_secret_key) => {
                             let scratchpad_key = Client::register_key_from_name(&app_secret_key, name.as_str());
                             if *address == scratchpad_key.public_key().to_hex() {
@@ -164,7 +164,7 @@ mod tests {
         use clap::Parser;
         let ant_tp_config = AntTpConfig::parse_from(&[
             "anttp",
-            "--app-private-key",
+            "--app-private-seed",
             "0000000000000000000000000000000000000000000000000000000000000001"
         ]);
 

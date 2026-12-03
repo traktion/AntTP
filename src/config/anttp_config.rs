@@ -1,16 +1,20 @@
 use std::env;
 use std::net::SocketAddr;
 use ant_core::data::EvmNetwork::ArbitrumOne;
-use log::info;
+use log::{info, warn};
 use clap::Parser;
 use crate::error::CreateError;
-use saorsa_pqc::api::sig::{MlDsaSecretKey, MlDsaVariant};
+use saorsa_pqc::api::sig::MlDsaSecretKey;
 use saorsa_pqc::ml_dsa_65;
 
 /// Default public passphrase for the shared PNR resolver key. Changing it moves the public namespace.
 pub const DEFAULT_RESOLVER_SEED: &'static str = "anttp.resolver.v1";
 /// BLAKE3 derive-key context for turning the resolver seed passphrase into the 32-byte ML-DSA-65 seed.
 const RESOLVER_SEED_CONTEXT: &'static str = "anttp.resolver.seed.v1";
+/// BLAKE3 derive-key context for turning the private app seed passphrase into the 32-byte ML-DSA-65 seed.
+const APP_SEED_CONTEXT: &'static str = "anttp.app.seed.v1";
+/// App seeds shorter than this are easy to guess, as owner public keys are visible on the network.
+const MIN_APP_SEED_LENGTH: usize = 16;
 
 #[derive(Clone, Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -33,8 +37,9 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value_t = 8)]
     pub download_threads: usize,
 
+    /// Private passphrase used to derive your personal (app) key. Keep it secret and hard to guess
     #[arg(short, long, default_value = "")]
-    pub app_private_key: String,
+    pub app_private_seed: String,
 
     /// Public, well-known passphrase used to derive the shared PNR resolver key
     #[arg(short, long, default_value = DEFAULT_RESOLVER_SEED)]
@@ -91,12 +96,13 @@ impl AntTpConfig {
         info!("Uploads disabled: [{}]", ant_tp_config.uploads_disabled);
         info!("MCP tools disabled: [{}]", ant_tp_config.mcp_tools_disabled);
         info!("gRPC disabled: [{}]", ant_tp_config.grpc_disabled);
-        if ant_tp_config.app_private_key.is_empty() {
-            let dsa = ml_dsa_65();
-            let (_, private_key) = dsa.generate_keypair().unwrap();
-            info!("No app/personal private key provided. Try this one: [{:?}]", hex::encode(private_key.to_bytes()));
+        if ant_tp_config.app_private_seed.is_empty() {
+            info!("No app/personal private seed provided. Try this one: [{}]", hex::encode(rand::random::<[u8; 32]>()));
         } else {
-            info!("App/personal private key: [*****]");
+            info!("App/personal private seed: [*****]");
+            if ant_tp_config.app_private_seed.chars().count() < MIN_APP_SEED_LENGTH {
+                warn!("App/personal private seed is shorter than {} characters and may be guessed", MIN_APP_SEED_LENGTH);
+            }
         }
         info!("Bookmarks address: {:?}", ant_tp_config.bookmarks_address);
         info!("Cached mutable TTL: {:?}", ant_tp_config.cached_mutable_ttl);
@@ -120,14 +126,18 @@ impl AntTpConfig {
         ArbitrumOne.to_string()
     }
 
+    /// Derives the personal (app) key from the private app seed passphrase.
     pub fn get_app_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
-        match MlDsaSecretKey::from_bytes(
-            MlDsaVariant::MlDsa65,
-            hex::decode(self.app_private_key.clone().as_str()).unwrap_or(vec![]).as_slice())
-        {
-            Ok(app_secret_key) => Ok(app_secret_key),
-            Err(e) => Err(CreateError::DataKeyMissing(e.to_string()))
+        if self.app_private_seed.is_empty() {
+            return Err(CreateError::DataKeyMissing("app private seed is empty".to_string()));
         }
+        let (_, app_secret_key) = ml_dsa_65().generate_keypair_from_seed(&Self::derive_app_seed(&self.app_private_seed));
+        Ok(app_secret_key)
+    }
+
+    /// The 32-byte ML-DSA-65 seed (FIPS 204 xi) derived from an app seed passphrase.
+    pub fn derive_app_seed(app_private_seed: &str) -> [u8; 32] {
+        blake3::derive_key(APP_SEED_CONTEXT, app_private_seed.as_bytes())
     }
 
     /// Derives the shared resolver key from the public resolver seed passphrase.
@@ -169,6 +179,28 @@ mod tests {
         assert_ne!(custom.get_resolver_private_key().unwrap().to_bytes(), default_key.to_bytes());
         let empty = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", ""]).unwrap();
         assert!(empty.get_resolver_private_key().is_err());
+    }
+
+    #[test]
+    fn test_app_private_seed_derives_stable_distinct_key() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--app-private-seed", "my long private app seed"]).unwrap();
+        let key_a = config.get_app_private_key().unwrap();
+        let key_b = config.get_app_private_key().unwrap();
+        assert_eq!(key_a.to_bytes(), key_b.to_bytes());
+        let (_, from_seed) = ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_app_seed("my long private app seed"));
+        assert_eq!(key_a.to_bytes(), from_seed.to_bytes());
+        // same passphrase as a resolver seed must not give the same key (separate contexts)
+        let as_resolver = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "my long private app seed"]).unwrap();
+        assert_ne!(as_resolver.get_resolver_private_key().unwrap().to_bytes(), key_a.to_bytes());
+        let other = AntTpConfig::try_parse_from(&["anttp", "--app-private-seed", "another private app seed"]).unwrap();
+        assert_ne!(other.get_app_private_key().unwrap().to_bytes(), key_a.to_bytes());
+    }
+
+    #[test]
+    fn test_app_private_seed_empty_is_missing() {
+        let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
+        assert!(config.app_private_seed.is_empty());
+        assert!(config.get_app_private_key().is_err());
     }
 
     #[test]

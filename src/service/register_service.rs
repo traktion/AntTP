@@ -125,7 +125,7 @@ mod tests {
     fn create_test_service(mock_client: MockRegisterCachingClient, mock_resolver: MockResolverService) -> RegisterService {
         let ant_tp_config = AntTpConfig::try_parse_from(&[
             "anttp",
-            "--app-private-key",
+            "--app-private-seed",
             "0000000000000000000000000000000000000000000000000000000000000001"
         ]).unwrap();
         

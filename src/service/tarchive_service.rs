@@ -314,7 +314,7 @@ mod tests {
             });
         let mock_tarchive_client = MockTArchiveCachingClient::default();
         let mut mock_resolver = MockResolverService::default();
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-key", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
+        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
 
         mock_resolver.expect_resolve_name()
             .returning(|address| Some(address.clone()));
@@ -383,7 +383,7 @@ mod tests {
         let mock_tarchive_client = MockTArchiveCachingClient::default();
         let mut file_service = MockFileService::default();
         file_service.expect_clone().returning(MockFileService::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-key", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
+        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
 
         let service = TarchiveService::new(public_data_service, mock_tarchive_client, file_service, mock_resolver, config);
 
@@ -630,7 +630,7 @@ mod tests {
         file_service.expect_clone().returning(MockFileService::default);
         let mut mock_tarchive_client = MockTArchiveCachingClient::default();
         mock_tarchive_client.expect_clone().returning(MockTArchiveCachingClient::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-key", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
+        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
         let service = TarchiveService::new(public_data_service, mock_tarchive_client, file_service, mock_resolver, config);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -740,7 +740,7 @@ mod tests {
         file_service.expect_clone().returning(MockFileService::default);
         let mut mock_tarchive_client = MockTArchiveCachingClient::default();
         mock_tarchive_client.expect_clone().returning(MockTArchiveCachingClient::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-key", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
+        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
         let service = TarchiveService::new(public_data_service, mock_tarchive_client, file_service, mock_resolver, config);
 
         let rt = tokio::runtime::Runtime::new().unwrap();

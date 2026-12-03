@@ -12,7 +12,7 @@ AntTP can be configured using command-line arguments.
 | `-s, --static-file-directory` | Local directory for hosting static files. | (empty) |
 | `-w, --wallet-private-key` | Hex-encoded secret key for network uploads. | (empty) |
 | `-d, --download-threads` | Parallel threads for chunk downloads. | `8` |
-| `-a, --app-private-key` | Personal/App private key for mutable data. | (randomly generated if empty) |
+| `-a, --app-private-seed` | Private passphrase used to derive your personal (app) key for mutable data. Keep it secret and hard to guess (16+ characters; a random 64-character hex string is suggested at startup if empty). See [Pointers](data_types/pointers.md#private-keys-x-data-key). | (none) |
 | `-r, --resolver-seed` | Public passphrase for the shared PNR resolver namespace. See [PNR](pnr.md#resolver-seed). | `anttp.resolver.v1` |
 | `-b, --bookmarks-address` | XOR address of the bookmarks archive. | (predefined address) |
 | `-u, --uploads-disabled` | Disable all upload functionality. | `false` |

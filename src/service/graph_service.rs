@@ -156,7 +156,7 @@ mod tests {
         use clap::Parser;
         let ant_tp_config = AntTpConfig::parse_from(&[
             "anttp",
-            "--app-private-key",
+            "--app-private-seed",
             "0000000000000000000000000000000000000000000000000000000000000001"
         ]);
 

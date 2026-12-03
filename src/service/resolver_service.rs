@@ -7,8 +7,6 @@ use mockall::mock;
 use crate::client::ArchiveCachingClient;
 /*#[double]
 use crate::client::PointerCachingClient;*/
-/*#[double]
-use crate::client::RegisterCachingClient;*/
 use crate::model::archive::Archive;
 use crate::model::resolve::Resolve;
 /*#[double]
@@ -41,8 +39,7 @@ impl ResolvedAddress {
 #[derive(Clone)]
 pub struct ResolverService {
     archive_caching_client: ArchiveCachingClient,
-    /*pointer_caching_client: PointerCachingClient,
-    register_caching_client: RegisterCachingClient,*/
+    /*pointer_caching_client: PointerCachingClient,*/
     /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
     bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
     pointer_name_resolver: Data<PointerNameResolver>,
@@ -51,22 +48,20 @@ pub struct ResolverService {
 
 impl ResolverService {
     pub fn new(archive_caching_client: ArchiveCachingClient,
-               /*pointer_caching_client: PointerCachingClient,
-               register_caching_client: RegisterCachingClient,*/
+               /*pointer_caching_client: PointerCachingClient,*/
                /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
                bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
                pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
     ) -> ResolverService {
-        ResolverService { archive_caching_client, /*pointer_caching_client, register_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default }
+        ResolverService { archive_caching_client, /*pointer_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default }
     }
 }
 
 mock! {
     pub ResolverService {
         pub fn new(archive_caching_client: ArchiveCachingClient,
-               /*pointer_caching_client: PointerCachingClient,
-               register_caching_client: RegisterCachingClient,*/
+               /*pointer_caching_client: PointerCachingClient,*/
                /*access_checker: Data<tokio::sync::Mutex<AccessChecker>>,
                bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
                pointer_name_resolver: Data<PointerNameResolver>,
@@ -199,23 +194,13 @@ impl ResolverService {
     }
 
     /*async fn analyze_simple(&self, address: &String) -> Option<DataAddress> {
-        // todo: analyze other types in a performant way - assume only pointers/registers for now
-        // todo: could do both + join, but it may slow get pointer response
         match PointerAddress::from_hex(address) {
             Ok(pointer_address) => match self.pointer_caching_client.pointer_get(&pointer_address).await.ok() {
                 Some(pointer) => {
                     info!("Analyze found pointer at address [{}] with target [{}]", address, pointer.clone().target().to_hex());
                     Some(DataAddress::from_hex(pointer.clone().target().to_hex().as_str()).unwrap())
                 }
-                None => {
-                    match self.register_caching_client.register_get(&RegisterAddress::from_hex(address).unwrap()).await.ok() {
-                        Some(register_value) => {
-                            info!("Analyze found register at address [{}] with value [{}]", address, hex::encode(register_value.clone()));
-                            Some(DataAddress::from_hex(hex::encode(register_value.clone()).as_str()).unwrap())
-                        }
-                        None => None
-                    }
-                }
+                None => None
             }
             Err(_) => None
         }

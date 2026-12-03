@@ -16,7 +16,6 @@ Access the Swagger UI at:
 The REST API supports all primary Autonomi data types:
 *   **Chunks:** `/chunk`
 *   **Files:** `/file`
-*   **Registers:** `/register`
 *   **Pointers:** `/pointer`
 *   **Archives:** `/archive`
 

@@ -18,7 +18,7 @@ AntTP can be configured using command-line arguments.
 | `-u, --uploads-disabled` | Disable all upload functionality. | `false` |
 | `--mcp-tools-disabled` | Disable the MCP Tools API. | `false` |
 | `--grpc-disabled` | Disable the gRPC API server. | `false` |
-| `-c, --cached-mutable-ttl` | TTL in seconds for cached mutable data (pointers/registers). | `5` |
+| `-c, --cached-mutable-ttl` | TTL in seconds for cached mutable data (pointers). | `5` |
 | `-p, --peers` | Multiaddresses for initial network peers (comma-separated). | (empty) |
 | `-m, --map-cache-directory` | Directory for storing cache files. | `/tmp/anttp/cache/` (or OS temp dir) |
 | `-e, --evm-network` | EVM network to use (e.g., `evm-arbitrum-one`). | `evm-arbitrum-one` |

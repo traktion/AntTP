@@ -112,4 +112,4 @@ The personal key is derived from the app seed in the same way as the resolver ke
 Unlike the resolver seed, the app seed must stay private: anyone who knows it can update your pointers. Owner public keys are visible on the network, so a short or common passphrase could be guessed offline. Use a long, random seed (AntTP suggests one at startup if none is given).
 
 ---
-[<< Previous](registers.md) | [Up](../../README.md) | [Next >>](archives.md)
+[<< Previous](files.md) | [Up](../../README.md) | [Next >>](archives.md)

@@ -15,8 +15,6 @@ use crate::client::CachingClient;
 use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
-#[double]
-use crate::client::RegisterCachingClient;
 use mockall_double::double;
 use crate::client::command::error::CommandError;
 use crate::client::command::Command;
@@ -66,7 +64,6 @@ impl Command for UpdateBookmarkResolverCommand {
         let resolver_service = ResolverService::new(
             ArchiveCachingClient::new(caching_client.clone(), streaming_client),
             PointerCachingClient::new(caching_client.clone()),
-            RegisterCachingClient::new(caching_client.clone()),
             self.access_checker.clone(),
             self.bookmark_resolver.clone(),
             self.pointer_name_resolver.clone(),

@@ -13,7 +13,6 @@ By default, the gRPC server listens on `0.0.0.0:18887`. This can be configured u
 The gRPC API supports CRUD operations for all primary Autonomi data types:
 
 *   **Pointers:** Create, retrieve, and update pointers.
-*   **Registers:** Manage mutable registers.
 *   **Chunks:** Upload and download data chunks.
 *   **Files:** Handle file uploads and downloads.
 *   **Archives:** Interact with public archives and tarchives.

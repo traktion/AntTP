@@ -14,8 +14,12 @@ use mockall_double::double;
 #[double]
 use crate::client::ChunkCachingClient;
 use crate::error::{GetError, GetStreamError};
+use crate::client::limited_stream::LimitedStream;
 use crate::error::chunk_error::ChunkError;
 use crate::service::resolver_service::ResolvedAddress;
+
+/// Stream of file data, capped at the length of the requested range.
+pub type DataStream = LimitedStream<ChunkReceiver>;
 
 #[derive(Debug, Clone)]
 pub struct RangeProps {
@@ -66,8 +70,8 @@ pub struct FileService {
 mock! {
     pub FileService {
         pub fn new(chunk_caching_client: ChunkCachingClient, download_threads: usize) -> Self;
-        pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(ChunkReceiver, RangeProps), ChunkError>;
-        pub async fn download_data_request(&self, request: &HttpRequest, path_str: String, xor_name: XorName, offset_modifier: u64, size_modifier: u64) -> Result<(ChunkReceiver, RangeProps), ChunkError>;
+        pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(DataStream, RangeProps), ChunkError>;
+        pub async fn download_data_request(&self, request: &HttpRequest, path_str: String, xor_name: XorName, offset_modifier: u64, size_modifier: u64) -> Result<(DataStream, RangeProps), ChunkError>;
         pub async fn download_data_bytes(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<BytesMut, ChunkError>;
     }
     impl Clone for FileService {
@@ -80,7 +84,7 @@ impl FileService {
         FileService { chunk_caching_client, download_threads }
     }
 
-    pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(ChunkReceiver, RangeProps), ChunkError> {
+    pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(DataStream, RangeProps), ChunkError> {
         self.download_data_request(request, resolved_address.file_path.clone(), resolved_address.xor_name, 0, 0).await
     }
 
@@ -91,7 +95,7 @@ impl FileService {
         xor_name: XorName,
         offset_modifier: u64,
         size_modifier: u64,
-    ) -> Result<(ChunkReceiver, RangeProps), ChunkError> {
+    ) -> Result<(DataStream, RangeProps), ChunkError> {
         let data_map_chunk: DataChunk = self.chunk_caching_client.chunk_get_internal(&xor_name).await?;
 
         let chunk_streamer = ChunkStreamer::new(xor_name.encode_hex(), data_map_chunk.content, self.chunk_caching_client.clone(), self.download_threads);
@@ -103,7 +107,7 @@ impl FileService {
         }
 
         let chunk_receiver = match chunk_streamer.open(range_from, range_to).await {
-            Ok(chunk_receiver) => chunk_receiver,
+            Ok(chunk_receiver) => LimitedStream::for_range(chunk_receiver, range_from, range_to),
             Err(e) => return Err(GetStreamError::BadReceiver(format!("failed to open chunk stream: {}", e)).into()),
         };
 
@@ -167,8 +171,7 @@ impl FileService {
     pub async fn download_data_bytes(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<BytesMut, ChunkError> {
         match self.download_data(xor_name, range_from, size_modifier).await {
             Ok(mut chunk_receiver) => {
-                // todo: optimise buffer sizes
-                let mut buf = BytesMut::new();
+                let mut buf = BytesMut::with_capacity(usize::try_from(chunk_receiver.remaining()).unwrap_or(0));
                 let mut has_data = true;
                 while has_data {
                     match chunk_receiver.next().await {
@@ -188,7 +191,7 @@ impl FileService {
     }
 
     // todo: refactor/merge with download_data_request above
-    async fn download_data(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<ChunkReceiver, ChunkError> {
+    async fn download_data(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<DataStream, ChunkError> {
         let xor_name_hex: String = xor_name.encode_hex();
         debug!("download data xor_name: [{}], offset: [{}], size: [{}]", xor_name_hex, range_from, size_modifier);
         let data_map_chunk: DataChunk = match self.chunk_caching_client.chunk_get_internal(&xor_name).await {
@@ -201,7 +204,7 @@ impl FileService {
         let (range_from, range_to, _, _) = self.get_range(None, range_from, content_length);
 
         match chunk_streamer.open(range_from, range_to).await {
-            Ok(chunk_receiver) => Ok(chunk_receiver),
+            Ok(chunk_receiver) => Ok(LimitedStream::for_range(chunk_receiver, range_from, range_to)),
             Err(e) => Err(GetStreamError::BadReceiver(format!("failed to open chunk stream: {}", e)).into()),
         }
     }
@@ -343,33 +346,9 @@ mod tests {
     
     #[actix_web::test]
     async fn test_get_data_success() {
-        let xor_name = XorName::default();
-        let data = vec![1, 2, 3, 4, 5];
-        let chunk = DataChunk::from_content(data.clone().into());
-
-        let mut mock_chunk_client = MockChunkCachingClient::default();
-        mock_chunk_client.expect_chunk_get_internal()
-            .with(mockall::predicate::eq(xor_name))
-            .times(1)
-            .returning(move |_| Ok(chunk.clone()));
-
-        let data_for_clone = data.clone();
-        mock_chunk_client.expect_clone()
-            .times(1..)
-            .returning(move || {
-                let mut mock = MockChunkCachingClient::default();
-                let data_cloned = data_for_clone.clone();
-                mock.expect_chunk_get()
-                    .returning(move |_| Ok(Some(DataChunk::from_content(data_cloned.clone().into()))));
-                mock.expect_clone()
-                    .returning(|| MockChunkCachingClient::default());
-                mock
-            });
-
-        let service = FileService {
-            chunk_caching_client: mock_chunk_client,
-            download_threads: 8,
-        };
+        let data = test_blob(5);
+        let xor_name = XorName::from([5u8; 32]);
+        let service = encrypted_service(&data, xor_name).await;
         let req = TestRequest::default().to_http_request();
         let resolved_address = ResolvedAddress {
             is_found: true,
@@ -384,14 +363,10 @@ mod tests {
 
         let result = service.get_data(&req, &resolved_address).await;
         assert!(result.is_ok());
-        let (mut receiver, props) = result.unwrap();
+        let (receiver, props) = result.unwrap();
         assert_eq!(props.extension(), "txt");
-        
-        let mut received_data = Vec::new();
-        while let Some(res) = receiver.next().await {
-            received_data.extend_from_slice(&res.unwrap());
-        }
-        assert_eq!(received_data, data);
+        assert_eq!(props.content_length(), 5);
+        assert_eq!(collect_stream(receiver).await, data.to_vec());
     }
 
     #[actix_web::test]
@@ -439,5 +414,95 @@ mod tests {
             received_data.extend_from_slice(&res.unwrap());
         }
         assert!(!received_data.is_empty());
+    }
+
+    // Self-encrypted blob, served via mocks, so the real ChunkStreamer is exercised.
+    const MIB: usize = 1024 * 1024;
+
+    fn chunk_client_for(chunks: std::sync::Arc<std::collections::HashMap<XorName, bytes::Bytes>>) -> MockChunkCachingClient {
+        let mut mock = MockChunkCachingClient::default();
+        let lookup = chunks.clone();
+        mock.expect_chunk_get()
+            .returning(move |addr| Ok(lookup.get(addr).map(|content| DataChunk::new(*addr, content.clone()))));
+        mock.expect_clone().returning(move || chunk_client_for(chunks.clone()));
+        mock
+    }
+
+    async fn encrypted_service(data: &bytes::Bytes, data_map_xor: XorName) -> FileService {
+        let (encrypted, data_map) = chunk_streamer::chunk_encrypter::ChunkEncrypter::new()
+            .encrypt(true, data.clone()).await.expect("encrypt");
+        // includes the chunks of any shrunk (child) data map, so key by content address
+        let chunks: std::collections::HashMap<XorName, bytes::Bytes> = encrypted.into_iter()
+            .map(|chunk| (ant_core::data::compute_address(&chunk.content), chunk.content))
+            .collect();
+        let data_map_chunk = DataChunk::new(data_map_xor, bytes::Bytes::from(rmp_serde::to_vec(&data_map).unwrap()));
+
+        let mut mock = chunk_client_for(std::sync::Arc::new(chunks));
+        mock.expect_chunk_get_internal()
+            .with(mockall::predicate::eq(data_map_xor))
+            .returning(move |_| Ok(data_map_chunk.clone()));
+        FileService { chunk_caching_client: mock, download_threads: 8 }
+    }
+
+    fn test_blob(size: usize) -> bytes::Bytes {
+        bytes::Bytes::from((0..size).map(|i| (i * 31 % 251) as u8).collect::<Vec<u8>>())
+    }
+
+    async fn collect_stream(mut stream: DataStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        out
+    }
+
+    // A file over 4 MiB, at an offset inside a larger (tarchive-like) blob, ending before the blob ends.
+    const FILE_OFFSET: usize = 1_000_000;
+    const FILE_SIZE: usize = 9 * MIB + 123;
+    const BLOB_SIZE: usize = 13 * MIB;
+
+    #[actix_web::test]
+    async fn test_download_data_request_large_archive_file_full() {
+        let blob = test_blob(BLOB_SIZE);
+        let xor_name = XorName::from([7u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+        let req = TestRequest::default().to_http_request();
+
+        let (stream, props) = service.download_data_request(&req, "big.bin".to_string(), xor_name, FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
+        assert!(!props.is_range());
+        assert_eq!(props.content_length(), FILE_SIZE as u64);
+        let received = collect_stream(stream).await;
+        assert_eq!(received.len(), FILE_SIZE);
+        assert!(received == blob[FILE_OFFSET..FILE_OFFSET + FILE_SIZE]);
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_large_archive_file_range() {
+        let blob = test_blob(BLOB_SIZE);
+        let xor_name = XorName::from([7u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+        // spans more than one 4 MiB window and ends before the end of the file
+        let (from, to) = (100usize, 5 * MIB + 7);
+        let req = TestRequest::default()
+            .insert_header((header::RANGE, format!("bytes={}-{}", from, to)))
+            .to_http_request();
+
+        let (stream, props) = service.download_data_request(&req, "big.bin".to_string(), xor_name, FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
+        assert_eq!(props.range_from(), Some(from as u64));
+        assert_eq!(props.range_to(), Some(to as u64));
+        let received = collect_stream(stream).await;
+        assert_eq!(received.len(), to - from + 1);
+        assert!(received == blob[FILE_OFFSET + from..=FILE_OFFSET + to]);
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_bytes_large_archive_file() {
+        let blob = test_blob(BLOB_SIZE);
+        let xor_name = XorName::from([7u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        let bytes = service.download_data_bytes(xor_name, FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
+        assert_eq!(bytes.len(), FILE_SIZE);
+        assert!(bytes.as_ref() == &blob[FILE_OFFSET..FILE_OFFSET + FILE_SIZE]);
     }
 }

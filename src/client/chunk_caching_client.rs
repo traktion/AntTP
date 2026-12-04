@@ -58,9 +58,11 @@ impl ChunkCachingClient {
 
     pub async fn chunk_get_internal(&self, address: &XorName) -> Result<DataChunk, ChunkError> {
         let local_address = address.clone();
+        // only connect to the network on a cache miss, so cached data can be served offline
+        let client_harness = self.caching_client.get_client_harness().clone();
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&hex::encode(local_address), {
-            let client = self.caching_client.get_client_harness().get_ref().lock().await.get_client().await?;
             || async move {
+                let client = client_harness.get_ref().lock().await.get_client().await?;
                 match client.chunk_get(&local_address).await {
                     Ok(Some(chunk)) => {
                         info!("retrieved chunk for [{}] from network - storing in hybrid cache", hex::encode(local_address));

@@ -17,7 +17,12 @@ pub struct Archive {
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct DataAddressOffset {
+    /// Address of the data holding the file: the tar, as files are read from within it.
     pub data_address: XorName,
+    /// Address of the file content, should it be stored in isolation (from the index). It
+    /// identifies the content, but the file is not retrieved from this address.
+    #[serde(default)]
+    pub content_address: Option<XorName>,
     pub path: String,
     pub offset: u64,
     pub size: u64,
@@ -53,14 +58,11 @@ impl Archive {
                     let xorname_hex = parts.get(3);
                     let signature = parts.get(4);
 
-                    let data_address = if let Some(hex) = xorname_hex {
-                        XorName::from_hex(hex).unwrap_or(*tar_data_addr)
-                    } else {
-                        *tar_data_addr
-                    };
+                    let content_address = xorname_hex.and_then(|hex| XorName::from_hex(hex).ok());
 
                     let data_address_offset = DataAddressOffset {
-                        data_address,
+                        data_address: *tar_data_addr,
+                        content_address,
                         path: path_string.clone(),
                         offset,
                         size,
@@ -244,6 +246,23 @@ mod tests {
         let file1 = archive.find_file(&"file1.txt".to_string()).unwrap();
         assert_eq!(file1.offset, 100);
         assert_eq!(file1.size, 50);
+        assert_eq!(file1.data_address, addr);
+        assert_eq!(file1.content_address, None);
+    }
+
+    #[test]
+    fn test_build_from_tar_with_content_address_reads_from_tar() {
+        let content_address_hex = "98a070b3e8cb491a52547084ee2b935a219df84101de9a0f8b69fafba293ff7c";
+        let tar_content = format!("file1.txt 100 50 {} abcdef\n", content_address_hex);
+        let addr = create_test_data_address();
+
+        let archive = Archive::build_from_tar(&addr, Bytes::from(tar_content));
+
+        let file1 = archive.find_file(&"file1.txt".to_string()).unwrap();
+        // the file is read from within the tar, not from its content address
+        assert_eq!(file1.data_address, addr);
+        assert_eq!(file1.content_address, Some(XorName::from_hex(content_address_hex).unwrap()));
+        assert_eq!(file1.signature, Some("abcdef".to_string()));
     }
 
     #[test]

@@ -32,9 +32,8 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 
 ## Testing
 
-Documentation for testing can be found in the `test/` directory:
+*   [Integration Testing](tests/README.md) - Rust tests for the HTTP endpoints, run against AntTP started as a library (`cargo test --test http`).
 *   [Performance Testing](test/performance/README.md) - k6 scripts for load testing.
-*   [Integration Testing](test/postman/README.md) - Postman/Newman collections for API verification.
 
 ## Contributing
 

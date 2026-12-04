@@ -120,7 +120,7 @@ mod tests {
 
     async fn create_mock_caching_client() -> (MockCachingClient, mpsc::Receiver<Box<dyn Command>>) {
         let (_tx, rx) = mpsc::channel(100);
-        let mut client = MockCachingClient::default();
+        let client = MockCachingClient::default();
         (client, rx)
     }
 

@@ -179,6 +179,7 @@ mod tests {
         
         // Root file
         map.insert("file1.txt".to_string(), DataAddressOffset {
+            content_address: None,
             path: "file1.txt".to_string(),
             data_address: addr,
             offset: 0,
@@ -189,6 +190,7 @@ mod tests {
         
         // Subdirectory file
         map.insert("dir1/file2.txt".to_string(), DataAddressOffset {
+            content_address: None,
             path: "dir1/file2.txt".to_string(),
             data_address: addr.clone(),
             offset: 0,

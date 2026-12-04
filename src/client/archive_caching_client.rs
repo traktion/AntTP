@@ -129,11 +129,10 @@ impl ArchiveCachingClient {
         let range_to = if range.end > 1 { range.end as i64 - 1 } else { 0 };
         let bytes = streaming_client.download_stream(addr, range.start as i64, range_to).await
             .map_err(|e| anyhow::anyhow!("Failed to download range [{:?}] for [{}] from network {:?}", range, addr_hex, e))?;
-        if bytes.len() < expected {
-            return Err(anyhow::anyhow!("Short read for range [{:?}] of [{}]: got [{}] bytes", range, addr_hex, bytes.len()));
+        if bytes.len() != expected {
+            return Err(anyhow::anyhow!("Wrong length read for range [{:?}] of [{}]: got [{}] bytes", range, addr_hex, bytes.len()));
         }
-        // guard against streams returning bytes past the range end (chunk-streamer#7)
-        Ok(bytes.slice(..expected))
+        Ok(bytes)
     }
 }
 
@@ -251,12 +250,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_find_tar_index_ignores_overshoot() {
-        let (tar, index) = build_archive(100);
+    async fn test_find_tar_index_wrong_length_read_errors() {
+        // a stream returning bytes past the range end would misplace the index, so it is an error
+        let (tar, _) = build_archive(100);
         let ranges = chunk_ranges(tar.len() as u64, 100_000);
         let (streaming_client, _) = mock_streaming_client(tar, ranges, 50_000);
-        let found = ArchiveCachingClient::find_tar_index(&streaming_client, &XorName::default()).await.unwrap();
-        assert_eq!(found, index.as_bytes());
+        assert!(ArchiveCachingClient::find_tar_index(&streaming_client, &XorName::default()).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

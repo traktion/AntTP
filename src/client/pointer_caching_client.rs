@@ -45,6 +45,7 @@ mock! {
             store_type: StoreType,
         ) -> Result<Pointer, PointerError>;
         pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError>;
+        pub async fn pointer_get_cached(&self, address: &XorName) -> Result<Option<Pointer>, PointerError>;
         pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError>;
     }
     impl Clone for PointerCachingClient {
@@ -185,6 +186,22 @@ impl PointerCachingClient {
         }
     }
 
+    /// Gets the pointer at `address` from the cache only, without looking it up on the network.
+    /// Returns `None` if the pointer is not cached or is cached as not found.
+    pub async fn pointer_get_cached(&self, address: &XorName) -> Result<Option<Pointer>, PointerError> {
+        let cache_entry = match self.caching_client.get_hybrid_cache().get_ref().get(&Self::cache_key(address)).await? {
+            Some(cache_entry) => cache_entry,
+            None => return Ok(None),
+        };
+        let cache_item: CacheItem<Vec<u8>> = rmp_serde::from_slice(cache_entry.value())?;
+        match cache_item.item {
+            Some(pointer_bytes) => Ok(Some(Pointer::from_bytes(&pointer_bytes).map_err(|e| PointerError::GetError(
+                GetError::Decode(format!("Failed to decode pointer for [{}]: {}", hex::encode(address), e))
+            ))?)),
+            None => Ok(None),
+        }
+    }
+
     /// Re-caches the pointer at `address` with `ttl_override` (e.g. the TTL of a PNR record).
     pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError> {
         let pointer = self.pointer_get(address).await?;
@@ -205,9 +222,11 @@ impl PointerCachingClient {
     async fn get_cache_item(&self, address: &XorName) -> Result<CacheItem<Vec<u8>>, PointerError> {
         let local_address = address.clone();
         let local_ttl = self.caching_client.get_ant_tp_config().cached_mutable_ttl;
+        // only connect to the network on a cache miss, so cached pointers can be served offline
+        let client_harness = self.caching_client.get_client_harness().clone();
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&Self::cache_key(address), {
-            let client = self.caching_client.get_client_harness().get_ref().lock().await.get_client().await?;
             || async move {
+                let client = client_harness.get_ref().lock().await.get_client().await?;
                 let address_hex = hex::encode(local_address);
                 let cache_item = match client.pointer_get(&local_address).await {
                     Ok(Some(pointer)) => {

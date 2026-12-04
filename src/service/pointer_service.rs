@@ -136,6 +136,13 @@ impl PointerService {
         Ok(pointer)
     }
 
+    /// Gets a pointer from the cache only, without looking it up on the network.
+    pub async fn get_cached_pointer(&self, address: String, data_key: DataKey) -> Result<Option<Pointer>, PointerError> {
+        let pointer_address = self.resolve_address(address, data_key).await?;
+        Ok(self.pointer_caching_client.pointer_get_cached(&pointer_address).await?
+            .map(|record| Pointer::from_record(None, &record)))
+    }
+
     /// Address of the pointer named `name` in the shared (public) resolver namespace.
     pub fn get_resolver_address(&self, name: &str) -> Result<String, CreateError> {
         let (owner, _) = self.pointer_key(name, DataKey::Resolver)?;

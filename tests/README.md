@@ -1,0 +1,50 @@
+# AntTP HTTP Integration Tests
+
+These tests start AntTP as a library in the background, on free local ports, and test the REST
+endpoints at the HTTP protocol level. They replace the former Postman/Newman collection.
+
+## Layout
+
+- `common/mod.rs`: the test harness. It starts one AntTP server per test binary (shared by all
+  of its tests), on its own thread, with:
+  - free local ports for HTTP and HTTPS, and gRPC disabled
+  - no wallet private key
+  - a cache directory under `target/tmp`, wiped before each run
+  - a random app private seed, so pointer and PNR names never clash with earlier runs
+
+  It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request.
+- `http/`: free tests, one module per controller. Data is only stored in the local cache
+  (`x-store-type: memory`, or `disk` where that is what's being tested), so no tokens are spent.
+- `http_paid/`: paid tests, which publish to the network (`x-store-type: network`). They are
+  ignored by default.
+
+## Running
+
+Free tests (run locally and in the GitHub build):
+
+```bash
+cargo test --test http
+```
+
+They do not need the network: cached data is served without connecting. If a bootstrap peers
+config is present, some name lookups that miss the cache are also tried on the network (these
+reads are free).
+
+Paid tests spend tokens, so they only run when asked for, with a funded wallet key given through
+the environment. **Never commit a wallet key.**
+
+```bash
+ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --test-threads 1
+```
+
+Set `ANTTP_TEST_EVM_NETWORK` (e.g. `arbitrumsepoliatest`) to choose the EVM network. Each paid
+test waits until its network commands have completed (`GET /anttp-0/command`).
+
+Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing tests.
+
+## Adding tests
+
+- Add a test to the module for the controller, using `crate::api()` for a memory-only client.
+- Write multi-step scenarios (create, then read back, update and read again).
+- Use `common::unique_name` for names, as tests run in parallel against the same server.
+- Only read back data the test created: anything else misses the cache and goes to the network.

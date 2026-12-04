@@ -194,6 +194,7 @@ mod tests {
         let mut vec = Vec::new();
 
         let file1 = DataAddressOffset {
+            content_address: None,
             data_address: XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
             path: "index.html".to_string(),
             offset: 0,
@@ -205,6 +206,7 @@ mod tests {
         vec.push(file1);
 
         let file2 = DataAddressOffset {
+            content_address: None,
             data_address: XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
             path: "style.css".to_string(),
             offset: 100,
@@ -216,6 +218,7 @@ mod tests {
         vec.push(file2);
 
         let file3 = DataAddressOffset {
+            content_address: None,
             data_address: XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
             path: "sub/test.txt".to_string(),
             offset: 150,

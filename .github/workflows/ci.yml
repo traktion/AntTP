@@ -58,9 +58,13 @@ jobs:
           else
             cargo build --release --target ${{ matrix.target }}
           fi
-      - name: Run tests
+      - name: Run unit tests
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: cargo test --release --target ${{ matrix.target }}
+        run: cargo test --release --target ${{ matrix.target }} --lib --bins
+      - name: Run HTTP integration tests
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
+        run: cargo test --release --target ${{ matrix.target }} --test http --test http_paid
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

@@ -44,7 +44,7 @@ impl PnrService {
 
     pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        self.ensure_name_available(&pnr_zone.name).await?;
+        self.ensure_name_available(&pnr_zone.name, &store_type).await?;
 
         // 1. zone chunk, 2. mutable personal pointer to it, 3. public resolver pointer transferred to it
         let zone_address = self.put_zone(&pnr_zone, store_type.clone()).await?;
@@ -68,7 +68,7 @@ impl PnrService {
     pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
         validate_immutable_addresses(&pnr_zone.records)?;
-        self.ensure_name_available(&pnr_zone.name).await?;
+        self.ensure_name_available(&pnr_zone.name, &store_type).await?;
 
         // 1. zone chunk, 2. public resolver pointer frozen on it
         let zone_address = self.put_zone(&pnr_zone, store_type.clone()).await?;
@@ -157,8 +157,15 @@ impl PnrService {
     }
 
     /// Names are first-come, first-served: refuse before paying if the resolver pointer exists.
-    async fn ensure_name_available(&self, name: &String) -> Result<(), PointerError> {
+    /// Zones only kept locally (memory/disk) are not published, so only the cache is checked.
+    async fn ensure_name_available(&self, name: &String, store_type: &StoreType) -> Result<(), PointerError> {
         let resolver_address = self.pointer_service.get_resolver_address(name)?;
+        if *store_type != StoreType::Network {
+            return match self.pointer_service.get_cached_pointer(resolver_address.clone(), DataKey::Resolver).await? {
+                Some(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
+                None => Ok(()),
+            };
+        }
         match self.pointer_service.get_pointer(resolver_address.clone(), DataKey::Resolver).await {
             Ok(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
             Err(PointerError::GetError(GetError::RecordNotFound(_))) => Ok(()),

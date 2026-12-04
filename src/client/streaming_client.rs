@@ -9,6 +9,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::ChunkCachingClient;
+use crate::client::limited_stream::LimitedStream;
 use crate::config::anttp_config::AntTpConfig;
 use crate::error::chunk_error::ChunkError;
 use crate::error::GetStreamError;
@@ -64,14 +65,14 @@ impl StreamingClient {
 
                         let (derived_range_from, derived_range_to) = self.get_derived_ranges(range_from, range_to, length);
 
-                        let mut chunk_receiver: chunk_streamer::chunk_receiver::ChunkReceiver = match chunk_streamer.open(derived_range_from, derived_range_to).await {
-                            Ok(chunk_receiver) => chunk_receiver,
+                        let mut chunk_receiver = match chunk_streamer.open(derived_range_from, derived_range_to).await {
+                            Ok(chunk_receiver) => LimitedStream::for_range(chunk_receiver, derived_range_from, derived_range_to),
                             Err(e) => return Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to open chunk stream: {}", e)))),
                         };
 
                         debug!("streaming from addr [{}], range_from: [{}], range_to: [{}], derived_range_from: [{}], derived_range_to: [{}]",
                             addr_hex, range_from, range_to, derived_range_from, derived_range_to);
-                        let mut buf = BytesMut::with_capacity(usize::try_from(derived_range_to - derived_range_from).expect("Failed to convert range from u64 to usize"));
+                        let mut buf = BytesMut::with_capacity(usize::try_from(chunk_receiver.remaining()).expect("Failed to convert range from u64 to usize"));
                         let mut has_data = true;
                         while has_data {
                             match chunk_receiver.next().await {

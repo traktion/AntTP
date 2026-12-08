@@ -180,13 +180,22 @@ impl From<FromHexError> for GetError {
 
 #[derive(Error, Debug, Serialize)]
 pub enum GetStreamError {
-    #[error("bad range: {0}")]
-    BadRange(String),
+    /// The requested range does not overlap the content. Holds the content length, for the
+    /// `Content-Range: bytes */<length>` header that RFC 9110 asks for on a 416 response.
+    #[error("range not satisfiable for content length: {0}")]
+    RangeNotSatisfiable(u64),
     #[error("bad receiver: {0}")]
     BadReceiver(String),
 }
 
-impl error::ResponseError for GetStreamError {}
+impl error::ResponseError for GetStreamError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            GetStreamError::RangeNotSatisfiable(_) => StatusCode::RANGE_NOT_SATISFIABLE,
+            GetStreamError::BadReceiver(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
 
 #[derive(Error, Debug, Serialize)]
 pub enum CheckError {

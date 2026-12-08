@@ -24,11 +24,45 @@ async fn head_file_from_archive() {
 }
 
 #[tokio::test]
+async fn head_file_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.head(&format!("/{}/data.txt", address)).header("range", "bytes=10-19"), 206).await;
+    assert_eq!(response.headers()["content-length"], "10");
+    assert_eq!(response.headers()["content-range"], format!("bytes 10-19/{}", CONTENT.len()).as_str());
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn head_file_single_byte_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.head(&format!("/{}/data.txt", address)).header("range", "bytes=5-5"), 206).await;
+    assert_eq!(response.headers()["content-length"], "1");
+    assert_eq!(response.headers()["content-range"], format!("bytes 5-5/{}", CONTENT.len()).as_str());
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn head_file_suffix_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.head(&format!("/{}/data.txt", address)).header("range", "bytes=-6"), 206).await;
+    assert_eq!(response.headers()["content-length"], "6");
+    assert_eq!(response.headers()["content-range"], format!("bytes {}-{}/{}", CONTENT.len() - 6, CONTENT.len() - 1, CONTENT.len()).as_str());
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn get_file_range_from_archive() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
 
     let response = send(api.get(&format!("/{}/data.txt", address)).header("range", "bytes=10-19"), 206).await;
+    assert_eq!(response.headers()["content-length"], "10");
     assert_eq!(response.headers()["content-range"], format!("bytes 10-19/{}", CONTENT.len()).as_str());
     assert_eq!(response.bytes().await.unwrap().as_ref(), &CONTENT.as_bytes()[10..20]);
 
@@ -86,6 +120,29 @@ async fn get_public_data_directly() {
 
     let response = send(api.get(&format!("/{}", address)), 200).await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), CONTENT.as_bytes());
+}
+
+#[tokio::test]
+async fn head_public_data_directly() {
+    let api = api();
+    let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;
+    let address = str_field(&created, "address");
+
+    let response = send(api.head(&format!("/{}", address)), 200).await;
+    assert_eq!(response.headers()["content-length"], CONTENT.len().to_string().as_str());
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn head_public_data_range_directly() {
+    let api = api();
+    let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;
+    let address = str_field(&created, "address");
+
+    let response = send(api.head(&format!("/{}", address)).header("range", "bytes=10-19"), 206).await;
+    assert_eq!(response.headers()["content-length"], "10");
+    assert_eq!(response.headers()["content-range"], format!("bytes 10-19/{}", CONTENT.len()).as_str());
+    assert!(response.bytes().await.unwrap().is_empty());
 }
 
 #[tokio::test]

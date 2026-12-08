@@ -22,7 +22,7 @@ use crate::service::archive_helper::{ArchiveAction, ArchiveHelper, ArchiveInfo};
 use crate::service::archive_service::ArchiveService;
 #[double]
 use crate::service::file_service::FileService;
-use crate::service::file_service::{RangeProps};
+use crate::service::file_service::{DataStream, RangeProps};
 use crate::service::header_builder::HeaderBuilder;
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -98,7 +98,7 @@ async fn fetch_public_data(
                 match archive_info.action {
                     ArchiveAction::Data => {
                         let signature_verified = verify_signature(&request, &resolved_address, &crypto_service);
-                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature_verified, has_body).await
+                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature_verified).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
                     ArchiveAction::Listing  => Ok(build_list_files_response(&request, &resolved_address, &header_builder, has_body)),
@@ -109,7 +109,7 @@ async fn fetch_public_data(
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
                 let signature_verified = verify_signature(&request, &resolved_address, &crypto_service);
-                get_data_xor(&request, &resolved_address, &header_builder, file_service, signature_verified, has_body).await
+                get_data_xor(&request, &resolved_address, &header_builder, file_service, signature_verified).await
             }
         },
         None => Err(GetError::RecordNotFound(format!("File not found: {}", request.full_url())).into())
@@ -230,26 +230,25 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
     }
 }
 
-async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo, signature_verified: Option<bool>, has_body: bool) -> Result<HttpResponse, ChunkError> {
+async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo, signature_verified: Option<bool>) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.download_data_request(request, archive_info.path_string, archive_info.resolved_xor_addr, archive_info.offset, archive_info.size).await?;
+    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature_verified))
+}
 
-    if range_props.is_range() {
+/// Builds a 206 response for a range request, or a 200 response otherwise, with Content-Length set to
+/// the length of the body (the range length for a 206). A HEAD request gets the same headers as GET.
+fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature_verified: Option<bool>) -> HttpResponse {
+    let mut builder = if range_props.is_range() {
         let mut builder = HttpResponse::PartialContent();
-        update_partial_content_response(&mut builder, &resolved_address, &header_builder, &range_props, Some(archive_info.modified_time), signature_verified);
-        if has_body {
-            Ok(builder.streaming(chunk_receiver))
-        } else {
-            Ok(builder.no_chunking(range_props.content_length()).streaming(chunk_receiver))
-        }
+        update_partial_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time, signature_verified);
+        builder
     } else {
         let mut builder = HttpResponse::Ok();
-        update_full_content_response(&mut builder, &resolved_address, &header_builder, &range_props, Some(archive_info.modified_time), signature_verified);
-        if has_body {
-            Ok(builder.streaming(chunk_receiver))
-        } else {
-            Ok(builder.no_chunking(range_props.content_length()).streaming(chunk_receiver))
-        }
-    }
+        update_full_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time, signature_verified);
+        builder
+    };
+    // Content-Length is known for both GET and HEAD; the stream is capped at the same length.
+    builder.no_chunking(range_props.response_length()).streaming(chunk_receiver)
 }
 
 fn get_accept_header_value(header_map: &HeaderMap) -> Mime {
@@ -261,25 +260,9 @@ fn get_accept_header_value(header_map: &HeaderMap) -> Mime {
     }
 }
 
-async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, signature_verified: Option<bool>, has_body: bool) -> Result<HttpResponse, ChunkError> {
+async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, signature_verified: Option<bool>) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.get_data(&request, &resolved_address).await?;
-    if range_props.is_range() {
-        let mut builder = HttpResponse::PartialContent();
-        update_partial_content_response(&mut builder, &resolved_address, &header_builder, &range_props, None, signature_verified);
-        if has_body {
-            Ok(builder.streaming(chunk_receiver))
-        } else {
-            Ok(builder.no_chunking(range_props.content_length()).streaming(chunk_receiver))
-        }
-    } else {
-        let mut builder = HttpResponse::Ok();
-        update_full_content_response(&mut builder, &resolved_address, &header_builder, &range_props, None, signature_verified);
-        if has_body {
-            Ok(builder.streaming(chunk_receiver))
-        } else {
-            Ok(builder.no_chunking(range_props.content_length()).streaming(chunk_receiver))
-        }
-    }
+    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, None, signature_verified))
 }
 
 /*#[cfg(test)]

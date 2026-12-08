@@ -4,7 +4,6 @@ use actix_web::http::header::ContentType;
 use actix_web::HttpResponse;
 use serde::Serialize;
 use thiserror::Error;
-use tonic::ConnectError;
 
 #[derive(Error, Debug, Serialize)]
 pub enum PointerError {
@@ -45,12 +44,6 @@ impl From<CheckError> for PointerError {
 impl From<foyer::Error> for PointerError {
     fn from(value: foyer::Error) -> Self {
         Self::GetError(value.into())
-    }
-}
-
-impl From<ConnectError> for PointerError {
-    fn from(value: ConnectError) -> Self {
-        Self::GetError(GetError::NetworkOffline(value.to_string()))
     }
 }
 

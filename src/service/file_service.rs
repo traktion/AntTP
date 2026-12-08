@@ -18,6 +18,17 @@ use crate::client::limited_stream::LimitedStream;
 use crate::error::chunk_error::ChunkError;
 use crate::service::resolver_service::ResolvedAddress;
 
+/// A single byte range from a `Range` header, relative to the start of the file.
+#[derive(Debug, PartialEq)]
+enum RangeSpec {
+    /// Inclusive start and end of the range, within the file
+    Satisfiable(u64, u64),
+    /// Valid syntax, but the range does not overlap the file (416)
+    Unsatisfiable,
+    /// Not a single, well-formed `bytes` range, so the header is ignored (200)
+    Invalid,
+}
+
 /// Stream of file data, capped at the length of the requested range.
 pub type DataStream = LimitedStream<ChunkReceiver>;
 
@@ -99,12 +110,9 @@ impl FileService {
         let data_map_chunk: DataChunk = self.chunk_caching_client.chunk_get_internal(&xor_name).await?;
 
         let chunk_streamer = ChunkStreamer::new(xor_name.encode_hex(), data_map_chunk.content, self.chunk_caching_client.clone(), self.download_threads);
-        let content_length = self.get_content_length(&chunk_streamer, size_modifier).await;
+        let content_length = self.get_content_length(&chunk_streamer, size_modifier).await?;
 
-        let (range_from, range_to, range_length, is_range_request) = self.get_range(Some(&request), offset_modifier, content_length);
-        if is_range_request && range_length == 0 {
-            return Err(GetStreamError::BadRange(format!("bad range length: [{}]", range_length)).into());
-        }
+        let (range_from, range_to, range_length, is_range_request) = self.get_range(Some(&request), offset_modifier, content_length)?;
 
         let chunk_receiver = match chunk_streamer.open(range_from, range_to).await {
             Ok(chunk_receiver) => LimitedStream::for_range(chunk_receiver, range_from, range_to),
@@ -120,43 +128,88 @@ impl FileService {
         Ok((chunk_receiver, RangeProps::new(maybe_response_range_from, maybe_response_range_to, content_length, extension)))
     }
 
-    async fn get_content_length(&self, chunk_streamer: &ChunkStreamer<ChunkCachingClient>, size_modifier: u64) -> u64 {
+    async fn get_content_length(&self, chunk_streamer: &ChunkStreamer<ChunkCachingClient>, size_modifier: u64) -> Result<u64, GetStreamError> {
         if size_modifier > 0 {
             // file is in an archive (so, we already have the size)
-            size_modifier
+            Ok(size_modifier)
         } else {
-            // file is standalone (so, need to calculate the size)
-            let total_size = chunk_streamer.get_stream_size().await;
-            u64::try_from(total_size).unwrap_or(0)
+            // file is standalone (so, need to calculate the size). Self-encrypted data is at least
+            // 3 bytes, so a size of 0 means the data map could not be resolved, not an empty file.
+            match u64::try_from(chunk_streamer.get_stream_size().await) {
+                Ok(total_size) if total_size > 0 => Ok(total_size),
+                _ => Err(GetStreamError::BadReceiver("failed to get stream size".to_string())),
+            }
         }
     }
 
-    pub fn get_range(&self, request: Option<&HttpRequest>, offset_modifier: u64, size_modifier: u64) -> (u64, u64, u64, bool) {
+    /// Works out the absolute byte range to stream, for a file of `size_modifier` bytes starting at
+    /// `offset_modifier`. Returns `(range_from, range_to, range_length, is_range_request)`, where
+    /// `range_from` and `range_to` are inclusive and `range_length` is the number of bytes.
+    ///
+    /// A `Range` header that can't be parsed (or is a multi-range request) is ignored, as RFC 9110
+    /// allows, so the whole file is returned. A valid range that doesn't overlap the file is an error.
+    pub fn get_range(&self, request: Option<&HttpRequest>, offset_modifier: u64, size_modifier: u64) -> Result<(u64, u64, u64, bool), GetStreamError> {
         debug!("get_range - offset_modifier [{}], size_modifier [{}]", offset_modifier, size_modifier);
-        let length = if size_modifier > 0 { size_modifier - 1 } else { 0 }; // ranges are zero indexed
-        let range_to= offset_modifier + length;
-        if request.is_some() && let Some(range) = request.unwrap().headers().get(header::RANGE) {
-            // e.g. bytes=100-200/201
-            let range_value = range.to_str()
-                .unwrap_or("")
-                .split_once("=")
-                .unwrap_or(("", "")).1;
-            // todo: cover comma separated too: https://docs.rs/actix-web/latest/actix_web/http/header/enum.Range.html
-            if let Some((range_from_str, range_to_str)) = range_value.split_once("-") {
-                // range_to_override
-                let range_to_header = min(range_to_str.parse::<u64>().unwrap_or(length), length);
-                // range_to must not exceed length
-                let range_to_override = offset_modifier + range_to_header;
-                // range_from must not exceed range_to_header
-                let range_from_header = min(range_from_str.parse::<u64>().unwrap_or(0), range_to_header);
-                let range_from_override = offset_modifier + range_from_header;
-                let range_length =  range_to_override - range_from_override;
-                (range_from_override, range_to_override, range_length, true)
-            } else {
-                (offset_modifier, range_to, length, true)
+        let last_index = size_modifier.saturating_sub(1); // ranges are zero indexed and inclusive
+        let range_header = request.and_then(|request| request.headers().get(header::RANGE));
+        match range_header.map(|value| Self::parse_range_header(value.to_str().unwrap_or(""), size_modifier)) {
+            Some(RangeSpec::Satisfiable(from, to)) => Ok((offset_modifier + from, offset_modifier + to, to - from + 1, true)),
+            Some(RangeSpec::Unsatisfiable) => Err(GetStreamError::RangeNotSatisfiable(size_modifier)),
+            Some(RangeSpec::Invalid) | None => Ok((offset_modifier, offset_modifier + last_index, size_modifier, false)),
+        }
+    }
+
+    /// Parses a single `bytes` range (`bytes=from-to`, `bytes=from-` or `bytes=-suffix_length`)
+    /// against a file of `size` bytes, giving a range relative to the start of the file.
+    fn parse_range_header(value: &str, size: u64) -> RangeSpec {
+        let Some((unit, range)) = value.split_once('=') else {
+            return RangeSpec::Invalid;
+        };
+        // todo: support multi-range requests (comma separated): https://github.com/traktion/AntTP/issues/263
+        if !unit.trim().eq_ignore_ascii_case("bytes") || range.contains(',') {
+            return RangeSpec::Invalid;
+        }
+        let Some((from_str, to_str)) = range.trim().split_once('-') else {
+            return RangeSpec::Invalid;
+        };
+        let to = if to_str.is_empty() {
+            None
+        } else {
+            match Self::parse_digits(to_str) {
+                Some(to) => Some(to),
+                None => return RangeSpec::Invalid,
+            }
+        };
+        if from_str.is_empty() {
+            // suffix range: the last `suffix_length` bytes
+            match to {
+                None => RangeSpec::Invalid,
+                Some(0) => RangeSpec::Unsatisfiable,
+                Some(_) if size == 0 => RangeSpec::Unsatisfiable,
+                Some(suffix_length) => RangeSpec::Satisfiable(size - min(suffix_length, size), size - 1),
             }
         } else {
-            (offset_modifier, range_to, length, false)
+            let Some(from) = Self::parse_digits(from_str) else {
+                return RangeSpec::Invalid;
+            };
+            if to.is_some_and(|to| to < from) {
+                RangeSpec::Invalid
+            } else if from >= size {
+                RangeSpec::Unsatisfiable
+            } else {
+                // range_to must not exceed the last byte of the file
+                RangeSpec::Satisfiable(from, min(to.unwrap_or(size - 1), size - 1))
+            }
+        }
+    }
+
+    /// Parses a range position, which RFC 9110 allows to be ASCII digits only (`u64::from_str`
+    /// would also accept a leading `+`).
+    fn parse_digits(value: &str) -> Option<u64> {
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            value.parse::<u64>().ok()
+        } else {
+            None
         }
     }
 
@@ -200,8 +253,8 @@ impl FileService {
         };
 
         let chunk_streamer = ChunkStreamer::new(xor_name_hex, data_map_chunk.content, self.chunk_caching_client.clone(), self.download_threads);
-        let content_length = self.get_content_length(&chunk_streamer, size_modifier).await;
-        let (range_from, range_to, _, _) = self.get_range(None, range_from, content_length);
+        let content_length = self.get_content_length(&chunk_streamer, size_modifier).await?;
+        let (range_from, range_to, _, _) = self.get_range(None, range_from, content_length)?;
 
         match chunk_streamer.open(range_from, range_to).await {
             Ok(chunk_receiver) => Ok(LimitedStream::for_range(chunk_receiver, range_from, range_to)),
@@ -244,50 +297,85 @@ mod tests {
         assert!(!props_no_range.is_range());
     }
 
+    fn get_range_for(range_header: Option<&str>, offset_modifier: u64, size_modifier: u64) -> Result<(u64, u64, u64, bool), GetStreamError> {
+        let service = create_test_service(MockChunkCachingClient::default());
+        let mut req = TestRequest::default();
+        if let Some(range_header) = range_header {
+            req = req.insert_header((header::RANGE, range_header));
+        }
+        service.get_range(Some(&req.to_http_request()), offset_modifier, size_modifier)
+    }
+
     #[actix_web::test]
     async fn test_get_range_no_header() {
         let service = create_test_service(MockChunkCachingClient::default());
-        let (start, end, length, is_range) = service.get_range(None, 0, 100);
-        assert_eq!(start, 0);
-        assert_eq!(end, 99);
-        assert_eq!(length, 99); // 100 - 1
-        assert!(!is_range);
+        assert_eq!(service.get_range(None, 0, 100).unwrap(), (0, 99, 100, false));
+        assert_eq!(get_range_for(None, 0, 100).unwrap(), (0, 99, 100, false));
     }
 
     #[actix_web::test]
     async fn test_get_range_with_header() {
-        let service = create_test_service(MockChunkCachingClient::default());
-        let req = TestRequest::default().insert_header((header::RANGE, "bytes=10-50")).to_http_request();
-        
-        let (start, end, length, is_range) = service.get_range(Some(&req), 0, 100);
-        assert_eq!(start, 10);
-        assert_eq!(end, 50);
-        assert_eq!(length, 40);
-        assert!(is_range);
+        assert_eq!(get_range_for(Some("bytes=10-50"), 0, 100).unwrap(), (10, 50, 41, true));
     }
 
     #[actix_web::test]
     async fn test_get_range_with_header_open_end() {
-        let service = create_test_service(MockChunkCachingClient::default());
-        let req = TestRequest::default().insert_header((header::RANGE, "bytes=10-")).to_http_request();
-        
-        let (start, end, length, is_range) = service.get_range(Some(&req), 0, 100);
-        assert_eq!(start, 10);
-        assert_eq!(end, 99);
-        assert_eq!(length, 89);
-        assert!(is_range);
+        assert_eq!(get_range_for(Some("bytes=10-"), 0, 100).unwrap(), (10, 99, 90, true));
     }
 
     #[actix_web::test]
     async fn test_get_range_with_header_end_over_length() {
-        let service = create_test_service(MockChunkCachingClient::default());
-        let req = TestRequest::default().insert_header((header::RANGE, "bytes=10-120")).to_http_request();
+        assert_eq!(get_range_for(Some("bytes=10-120"), 0, 100).unwrap(), (10, 99, 90, true));
+    }
 
-        let (start, end, length, is_range) = service.get_range(Some(&req), 0, 100);
-        assert_eq!(start, 10);
-        assert_eq!(end, 99);
-        assert_eq!(length, 89);
-        assert!(is_range);
+    #[actix_web::test]
+    async fn test_get_range_single_byte() {
+        assert_eq!(get_range_for(Some("bytes=0-0"), 0, 100).unwrap(), (0, 0, 1, true));
+        assert_eq!(get_range_for(Some("bytes=50-50"), 0, 100).unwrap(), (50, 50, 1, true));
+        assert_eq!(get_range_for(Some("bytes=99-99"), 0, 100).unwrap(), (99, 99, 1, true));
+        assert_eq!(get_range_for(Some("bytes=0-0"), 0, 1).unwrap(), (0, 0, 1, true));
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_single_byte_in_archive() {
+        assert_eq!(get_range_for(Some("bytes=0-0"), 1000, 100).unwrap(), (1000, 1000, 1, true));
+        assert_eq!(get_range_for(Some("bytes=50-50"), 1000, 100).unwrap(), (1050, 1050, 1, true));
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_suffix() {
+        assert_eq!(get_range_for(Some("bytes=-10"), 0, 100).unwrap(), (90, 99, 10, true));
+        assert_eq!(get_range_for(Some("bytes=-1"), 0, 100).unwrap(), (99, 99, 1, true));
+        assert_eq!(get_range_for(Some("bytes=-10"), 1000, 100).unwrap(), (1090, 1099, 10, true));
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_suffix_over_length() {
+        assert_eq!(get_range_for(Some("bytes=-500"), 0, 100).unwrap(), (0, 99, 100, true));
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_unsatisfiable() {
+        for range_header in ["bytes=100-", "bytes=100-200", "bytes=500-500", "bytes=-0"] {
+            assert!(matches!(get_range_for(Some(range_header), 0, 100), Err(GetStreamError::RangeNotSatisfiable(100))), "{}", range_header);
+        }
+        // nothing is satisfiable in an empty file
+        for range_header in ["bytes=0-0", "bytes=0-", "bytes=-10"] {
+            assert!(matches!(get_range_for(Some(range_header), 0, 0), Err(GetStreamError::RangeNotSatisfiable(0))), "{}", range_header);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_invalid_header_is_ignored() {
+        for range_header in ["bytes=50-10", "bytes=-", "bytes=a-b", "bytes=10", "items=0-10", "0-10", "bytes=0-9,20-29",
+                             "bytes=+0-+0", "bytes=-+10", "bytes=10 - 50", "bytes=10-5O", "bytes=99999999999999999999-"] {
+            assert_eq!(get_range_for(Some(range_header), 0, 100).unwrap(), (0, 99, 100, false), "{}", range_header);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_get_range_header_whitespace_and_case() {
+        assert_eq!(get_range_for(Some("Bytes= 10-50"), 0, 100).unwrap(), (10, 50, 41, true));
     }
 
     #[actix_web::test]
@@ -504,5 +592,91 @@ mod tests {
         let bytes = service.download_data_bytes(xor_name, FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
         assert_eq!(bytes.len(), FILE_SIZE);
         assert!(bytes.as_ref() == &blob[FILE_OFFSET..FILE_OFFSET + FILE_SIZE]);
+    }
+
+    const SMALL_FILE_SIZE: usize = 1000;
+
+    async fn download_range(service: &FileService, xor_name: XorName, range_header: &str, offset: u64, size: u64) -> Result<(Vec<u8>, RangeProps), ChunkError> {
+        let req = TestRequest::default().insert_header((header::RANGE, range_header)).to_http_request();
+        let (stream, props) = service.download_data_request(&req, "file.bin".to_string(), xor_name, offset, size).await?;
+        Ok((collect_stream(stream).await, props))
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_single_byte_range() {
+        let blob = test_blob(SMALL_FILE_SIZE);
+        let xor_name = XorName::from([8u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        for (range_header, from) in [("bytes=0-0", 0usize), ("bytes=500-500", 500), ("bytes=999-999", 999)] {
+            let (received, props) = download_range(&service, xor_name, range_header, 0, 0).await.unwrap();
+            assert_eq!((props.range_from(), props.range_to()), (Some(from as u64), Some(from as u64)), "{}", range_header);
+            assert_eq!(props.content_length(), SMALL_FILE_SIZE as u64);
+            assert_eq!(received, vec![blob[from]], "{}", range_header);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_single_byte_range_in_archive() {
+        let blob = test_blob(BLOB_SIZE);
+        let xor_name = XorName::from([7u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        for from in [0usize, 500, FILE_SIZE - 1] {
+            let (received, props) = download_range(&service, xor_name, &format!("bytes={}-{}", from, from), FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
+            assert_eq!((props.range_from(), props.range_to()), (Some(from as u64), Some(from as u64)));
+            assert_eq!(props.content_length(), FILE_SIZE as u64);
+            assert_eq!(received, vec![blob[FILE_OFFSET + from]]);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_suffix_range() {
+        let blob = test_blob(SMALL_FILE_SIZE);
+        let xor_name = XorName::from([8u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        let (received, props) = download_range(&service, xor_name, "bytes=-100", 0, 0).await.unwrap();
+        assert_eq!((props.range_from(), props.range_to()), (Some(900), Some(999)));
+        assert!(received == blob[900..]);
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_suffix_range_in_archive() {
+        let blob = test_blob(BLOB_SIZE);
+        let xor_name = XorName::from([7u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        let (received, props) = download_range(&service, xor_name, "bytes=-100", FILE_OFFSET as u64, FILE_SIZE as u64).await.unwrap();
+        assert_eq!((props.range_from(), props.range_to()), (Some(FILE_SIZE as u64 - 100), Some(FILE_SIZE as u64 - 1)));
+        assert!(received == blob[FILE_OFFSET + FILE_SIZE - 100..FILE_OFFSET + FILE_SIZE]);
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_unsatisfiable_range() {
+        let blob = test_blob(SMALL_FILE_SIZE);
+        let xor_name = XorName::from([8u8; 32]);
+        let service = encrypted_service(&blob, xor_name).await;
+
+        let error = download_range(&service, xor_name, "bytes=1000-", 0, 0).await.err().expect("range should not be satisfiable");
+        let response = actix_web::ResponseError::error_response(&error);
+        assert_eq!(response.status(), actix_http::StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */1000");
+        assert_eq!(response.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_unknown_size_is_not_unsatisfiable() {
+        // the data map chunk can't be resolved, so the stream size can't be found
+        let xor_name = XorName::from([9u8; 32]);
+        let mut mock = chunk_client_for(std::sync::Arc::new(std::collections::HashMap::new()));
+        mock.expect_chunk_get_internal()
+            .returning(move |_| Ok(DataChunk::new(xor_name, bytes::Bytes::from_static(b"not a data map"))));
+        let service = FileService { chunk_caching_client: mock, download_threads: 8 };
+
+        let error = download_range(&service, xor_name, "bytes=0-", 0, 0).await.err().expect("size should be unknown");
+        assert!(matches!(error, ChunkError::GetStreamError(GetStreamError::BadReceiver(_))), "{:?}", error);
+        assert_eq!(actix_web::ResponseError::status_code(&error), actix_http::StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

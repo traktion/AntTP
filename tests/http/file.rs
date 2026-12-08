@@ -37,6 +37,48 @@ async fn get_file_range_from_archive() {
 }
 
 #[tokio::test]
+async fn get_file_single_byte_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    for index in [0, 20, CONTENT.len() - 1] {
+        let response = send(api.get(&format!("/{}/data.txt", address)).header("range", format!("bytes={}-{}", index, index)), 206).await;
+        assert_eq!(response.headers()["content-range"], format!("bytes {}-{}/{}", index, index, CONTENT.len()).as_str());
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &CONTENT.as_bytes()[index..=index]);
+    }
+}
+
+#[tokio::test]
+async fn get_file_suffix_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.get(&format!("/{}/data.txt", address)).header("range", "bytes=-6"), 206).await;
+    assert_eq!(response.headers()["content-range"], format!("bytes {}-{}/{}", CONTENT.len() - 6, CONTENT.len() - 1, CONTENT.len()).as_str());
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &CONTENT.as_bytes()[CONTENT.len() - 6..]);
+}
+
+#[tokio::test]
+async fn get_file_unsatisfiable_range_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.get(&format!("/{}/data.txt", address)).header("range", format!("bytes={}-", CONTENT.len())), 416).await;
+    assert_eq!(response.headers()["content-range"], format!("bytes */{}", CONTENT.len()).as_str());
+    assert_eq!(response.headers()["accept-ranges"], "bytes");
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+}
+
+#[tokio::test]
+async fn get_file_invalid_range_from_archive_returns_full_file() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+
+    let response = send(api.get(&format!("/{}/data.txt", address)).header("range", "bytes=20-10"), 200).await;
+    assert_eq!(response.bytes().await.unwrap().as_ref(), CONTENT.as_bytes());
+}
+
+#[tokio::test]
 async fn get_public_data_directly() {
     let api = api();
     let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;

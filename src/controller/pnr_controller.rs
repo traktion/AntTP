@@ -17,7 +17,7 @@ use crate::service::pnr_service::PnrService;
         (status = BAD_REQUEST, description = "PNR zone body was invalid")
     ),
     params(
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
 )]
@@ -43,7 +43,7 @@ pub async fn post_mutable_pnr(
         (status = BAD_REQUEST, description = "PNR zone body was invalid")
     ),
     params(
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
 )]
@@ -63,7 +63,7 @@ pub async fn post_immutable_pnr(
     path = "/anttp-0/pnr/{name}",
     params(
         ("name", description = "PNR name"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
     request_body(
@@ -93,7 +93,7 @@ pub async fn put_pnr(
     path = "/anttp-0/pnr/{name}",
     params(
         ("name", description = "PNR name"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
     request_body(
@@ -147,7 +147,7 @@ pub async fn get_pnr(
     params(
         ("name", description = "PNR zone name"),
         ("record", description = "PNR record key"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
     request_body(

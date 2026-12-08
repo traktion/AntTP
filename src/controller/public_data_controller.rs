@@ -17,7 +17,7 @@ use crate::service::chunk_service::Chunk;
     ),
     params(
         ("address" = String, Path, description = "Public data address"),
-        ("x-store-type", Header, description = "Target store type (memory|disk|network)", example = "network"),
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish", example = "network"),
     ),
 )]
 pub async fn push_public_data(
@@ -44,7 +44,7 @@ pub async fn push_public_data(
         (status = CREATED, description = "Public data uploaded successfully", body = PublicData),
     ),
     params(
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
 )]

@@ -57,7 +57,7 @@ pub async fn get_archive(
         (status = CREATED, description = "Archive created successfully", body = Upload)
     ),
     params(
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn post_archive_root(
@@ -80,7 +80,7 @@ pub async fn post_archive_root(
     ),
     params(
         ("path" = String, Path, description = "Target path (directory) for all uploads"),
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn post_archive(
@@ -105,7 +105,7 @@ pub async fn post_archive(
     ),
     params(
         ("address" = String, Path, description = "Archive address"),
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn put_archive_root(
@@ -138,7 +138,7 @@ pub async fn put_archive_root(
     params(
         ("address" = String, Path, description = "Archive address"),
         ("path" = String, Path, description = "Target path within the archive"),
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn put_archive(
@@ -170,7 +170,7 @@ pub async fn put_archive(
     params(
         ("address" = String, Path, description = "Archive address"),
         ("path" = String, Path, description = "Path to truncate"),
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn delete_archive(
@@ -199,7 +199,7 @@ pub async fn delete_archive(
     ),
     params(
         ("address" = String, Path, description = "Archive address"),
-        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network")
+        ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
     )
 )]
 pub async fn push_archive(

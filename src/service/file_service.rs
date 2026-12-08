@@ -58,8 +58,17 @@ impl RangeProps {
         self.range_to
     }
 
+    /// Length of the whole file, as reported after the `/` in `Content-Range`.
     pub fn content_length(&self) -> u64 {
         self.content_length
+    }
+
+    /// Length of the response body: the range length for a range request, else the full length.
+    pub fn response_length(&self) -> u64 {
+        match (self.range_from, self.range_to) {
+            (Some(range_from), Some(range_to)) => range_to.saturating_sub(range_from).saturating_add(1),
+            _ => self.content_length,
+        }
     }
 
     pub fn extension(&self) -> &str {
@@ -295,6 +304,14 @@ mod tests {
 
         let props_no_range = RangeProps::new(None, None, 200, "txt".to_string());
         assert!(!props_no_range.is_range());
+    }
+
+    #[test]
+    fn test_range_props_response_length() {
+        assert_eq!(RangeProps::new(Some(0), Some(99), 1000, "txt".to_string()).response_length(), 100);
+        assert_eq!(RangeProps::new(Some(5), Some(5), 1000, "txt".to_string()).response_length(), 1);
+        assert_eq!(RangeProps::new(Some(994), Some(999), 1000, "txt".to_string()).response_length(), 6);
+        assert_eq!(RangeProps::new(None, None, 1000, "txt".to_string()).response_length(), 1000);
     }
 
     fn get_range_for(range_header: Option<&str>, offset_modifier: u64, size_modifier: u64) -> Result<(u64, u64, u64, bool), GetStreamError> {

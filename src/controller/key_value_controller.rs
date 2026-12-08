@@ -15,7 +15,7 @@ use crate::service::key_value_service::KeyValueService;
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
     request_body(
@@ -48,7 +48,7 @@ pub async fn post_key_value(
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
     ),
     request_body(

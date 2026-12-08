@@ -16,7 +16,7 @@ use crate::service::pointer_service::{Pointer, PointerService};
         (status = BAD_REQUEST, description = "Pointer body was invalid")
     ),
     params(
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
         ("x-data-key", Header, description = "Private key used to create mutable data (personal|resolver|'custom')",
         example = "personal"),
@@ -38,7 +38,7 @@ pub async fn post_pointer(
     path = "/anttp-0/pointer/{address}",
     params(
         ("address", description = "Address or name of pointer"),
-        ("x-store-type", Header, description = "Only persist to cache and do not publish (memory|disk|none)",
+        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
         ("x-data-key", Header, description = "Private key used to create mutable data (personal|resolver|'custom')",
         example = "personal"),

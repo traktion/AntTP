@@ -8,20 +8,23 @@ use hex::ToHex;
 use mime::Mime;
 
 pub struct HeaderBuilder {
-    cached_mutable_ttl: u64
+    cached_mutable_ttl: u32
 }
 
 impl HeaderBuilder {
     
+    /// The TTL is clamped to `u32::MAX` seconds (~136 years), the same ceiling used for
+    /// immutable content. TTLs come from published records, so may be arbitrarily large, and
+    /// an `Expires` date beyond year 9999 cannot be represented (httpdate panics).
     pub fn new(cached_mutable_ttl: u64) -> Self {
-        Self { cached_mutable_ttl }
+        Self { cached_mutable_ttl: u32::try_from(cached_mutable_ttl).unwrap_or(u32::MAX) }
     }
     
     pub fn build_cache_control_header(&self, is_resolved_from_mutable: bool) -> CacheControl {
         if !is_resolved_from_mutable {
             CacheControl(vec![CacheDirective::MaxAge(u32::MAX), CacheDirective::Public]) // immutable
         } else {
-            CacheControl(vec![CacheDirective::MaxAge(u32::try_from(self.cached_mutable_ttl).unwrap_or(0)), CacheDirective::Public]) // mutable
+            CacheControl(vec![CacheDirective::MaxAge(self.cached_mutable_ttl), CacheDirective::Public]) // mutable
         }
     }
 
@@ -29,7 +32,7 @@ impl HeaderBuilder {
         if !is_resolved_from_mutable {
             Expires((SystemTime::now() + Duration::from_secs(u64::from(u32::MAX))).into()) // immutable
         } else {
-            Expires((SystemTime::now() + Duration::from_secs(self.cached_mutable_ttl)).into()) // mutable
+            Expires((SystemTime::now() + Duration::from_secs(u64::from(self.cached_mutable_ttl))).into()) // mutable
         }
     }
 
@@ -79,5 +82,30 @@ impl HeaderBuilder {
     
     pub fn build_location_header(&self, path: String) -> (HeaderName, String) {
         (header::LOCATION, path.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expires_header_with_max_ttl_does_not_panic() {
+        let header_builder = HeaderBuilder::new(u64::MAX);
+        let _ = header_builder.build_expires_header(true);
+    }
+
+    #[test]
+    fn test_cache_control_header_clamps_large_ttl() {
+        let header_builder = HeaderBuilder::new(u64::MAX);
+        let cache_control = header_builder.build_cache_control_header(true);
+        assert_eq!(cache_control, CacheControl(vec![CacheDirective::MaxAge(u32::MAX), CacheDirective::Public]));
+    }
+
+    #[test]
+    fn test_cache_control_header_uses_ttl() {
+        let header_builder = HeaderBuilder::new(60);
+        let cache_control = header_builder.build_cache_control_header(true);
+        assert_eq!(cache_control, CacheControl(vec![CacheDirective::MaxAge(60), CacheDirective::Public]));
     }
 }

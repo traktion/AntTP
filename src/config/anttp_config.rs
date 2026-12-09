@@ -1,5 +1,5 @@
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
@@ -125,6 +125,18 @@ impl AntTpConfig {
         ant_tp_config
     }
 
+    /// Whether a request's `Host` header (`host[:port]`) addresses AntTP itself by IP address
+    /// (e.g. `127.0.0.1:18888`), with an explicit port matching AntTP's HTTP or HTTPS listen
+    /// port. Such a host has no name to resolve: its first label (e.g. `127`) is not a
+    /// subdomain. Names, including `<name>.localhost:<port>`, are still resolved.
+    pub fn is_own_host(&self, host: &str) -> bool {
+        let Some((name, port)) = host.rsplit_once(':') else { return false };
+        let Ok(port) = port.parse::<u16>() else { return false };
+        let ip = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
+        ip.parse::<IpAddr>().is_ok()
+            && (port == self.listen_address.port() || port == self.https_listen_address.port())
+    }
+
     pub fn get_default_map_cache_directory() -> String {
         env::temp_dir().to_str().unwrap().to_owned() + "/anttp/cache/"
     }
@@ -236,5 +248,28 @@ mod tests {
     fn test_anttp_config_grpc_disabled_long_arg() {
         let config = AntTpConfig::try_parse_from(&["anttp", "--grpc-disabled"]).unwrap();
         assert!(config.grpc_disabled);
+    }
+
+    #[test]
+    fn test_is_own_host_matches_listen_ports() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--listen-address", "0.0.0.0:28888", "--https-listen-address", "0.0.0.0:28889"]).unwrap();
+        assert!(config.is_own_host("127.0.0.1:28888"));
+        assert!(config.is_own_host("192.168.1.10:28889"));
+        assert!(config.is_own_host("[::1]:28888"));
+    }
+
+    #[test]
+    fn test_is_own_host_ignores_names_and_other_ports() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--listen-address", "0.0.0.0:28888", "--https-listen-address", "0.0.0.0:28889"]).unwrap();
+        assert!(!config.is_own_host("127.0.0.1"));
+        assert!(!config.is_own_host("127.0.0.1:8080"));
+        assert!(!config.is_own_host("localhost"));
+        assert!(!config.is_own_host("localhost:28888"));
+        assert!(!config.is_own_host("my-site.localhost:28888"));
+        assert!(!config.is_own_host("my-site"));
+        assert!(!config.is_own_host("my-site:8080"));
+        assert!(!config.is_own_host("[::1]"));
+        assert!(!config.is_own_host("::1"));
+        assert!(!config.is_own_host(""));
     }
 }

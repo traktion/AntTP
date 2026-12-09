@@ -542,6 +542,17 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     bookmark_resolver_data
 }*/
 
+/// Minimum memory cache slots per foyer shard.
+const MIN_SLOTS_PER_SHARD: usize = 8;
+
+/// foyer splits the memory cache evenly between shards, so with one shard per download thread a
+/// small cache leaves each shard only a slot or two (e.g. 32 slots / 16 threads), and a file's
+/// chunks evict each other when they hash to the same shard. Use up to one shard per download
+/// thread, but keep at least MIN_SLOTS_PER_SHARD slots in each.
+fn memory_cache_shards(memory_cache_size: usize, download_threads: usize) -> usize {
+    (memory_cache_size / MIN_SLOTS_PER_SHARD).clamp(1, download_threads.max(1))
+}
+
 async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<u8>> {
     let cache_dir = if app_config.map_cache_directory.is_empty() {
         env::temp_dir().to_str().unwrap().to_owned() + "/anttp/cache/"
@@ -555,7 +566,7 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
         .with_flush_on_close(true)
         .with_policy(HybridCachePolicy::WriteOnInsertion)
         .memory(memory_cache_size)
-        .with_shards(app_config.download_threads)
+        .with_shards(memory_cache_shards(memory_cache_size, app_config.download_threads))
         .with_eviction_config(LfuConfig::default())
         .storage();
 
@@ -640,4 +651,23 @@ fn rustls_config() -> rustls::ServerConfig {
     config.alpn_protocols.push(H1_ALPN.to_vec());
 
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memory_cache_shards;
+
+    #[test]
+    fn test_memory_cache_shards_keeps_min_slots_per_shard() {
+        assert_eq!(memory_cache_shards(32, 16), 4);
+        assert_eq!(memory_cache_shards(16, 16), 2);
+        assert_eq!(memory_cache_shards(1, 16), 1);
+    }
+
+    #[test]
+    fn test_memory_cache_shards_limited_by_download_threads() {
+        assert_eq!(memory_cache_shards(4096, 16), 16);
+        assert_eq!(memory_cache_shards(4096, 8), 8);
+        assert_eq!(memory_cache_shards(4096, 0), 1);
+    }
 }

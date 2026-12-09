@@ -75,6 +75,12 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 32)]
     pub immutable_memory_cache_size: usize,
 
+    /// Size of ant-core's internal in-memory chunk cache, in chunks (up to 4 MB each).
+    /// AntTP's hybrid cache already caches chunks, so this defaults to the minimum of 1.
+    /// 0 means ant-core's default of 1024, not disabled.
+    #[arg(long, default_value_t = 1)]
+    pub ant_core_chunk_cache_size: usize,
+
     #[arg(short, long, default_value_t = 30)]
     pub idle_disconnect: u64,
 
@@ -111,6 +117,7 @@ impl AntTpConfig {
         info!("EVM network: {:?}", ant_tp_config.evm_network);
         info!("Immutable disk cache size (MB): {:?}", ant_tp_config.immutable_disk_cache_size);
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);
+        info!("ant-core chunk cache size (chunks): {:?}", ant_tp_config.ant_core_chunk_cache_size);
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);

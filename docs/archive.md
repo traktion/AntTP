@@ -72,4 +72,4 @@ If you access the archive address directly (with a trailing slash), AntTP will g
 - If the last entry is not an `archive.tar.idx`, the data is served as a plain tar file.
 
 ---
-[<< Previous](configuration.md) | [Up](../README.md) | [Next >>](web_app.md)
+[<< Previous](performance.md) | [Up](../README.md) | [Next >>](web_app.md)

@@ -52,4 +52,6 @@ brave --proxy-server="127.0.0.1:18888" http://[XOR_ADDRESS]/
 ```
 
 ---
-[<< Previous](build_run.md) | [Up](../README.md) | [Next >>](archive.md)
+For how the caches work and how to size them, see [Performance & Caching](performance.md).
+
+[<< Previous](build_run.md) | [Up](../README.md) | [Next >>](performance.md)

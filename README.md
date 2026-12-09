@@ -9,6 +9,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 *   **[Background & Overview](docs/background.md)** - What is AntTP and how it works.
 *   **[Build & Run](docs/build_run.md)** - How to compile and start the server.
 *   **[Configuration](docs/configuration.md)** - CLI arguments and browser proxy setup.
+*   **[Performance & Caching](docs/performance.md)** - How caching works, tuning, and benchmark results.
 *   **[Roadmap](docs/roadmap.md)** - Current status and future plans.
 
 ## User Guides
@@ -34,6 +35,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 
 *   [Integration Testing](tests/README.md) - Rust tests for the HTTP endpoints, run against AntTP started as a library (`cargo test --test http`).
 *   [Performance Testing](test/performance/README.md) - k6 scripts for load testing.
+*   [Performance & Caching](docs/performance.md) - Cache benchmark results and how they were measured.
 
 ## Contributing
 

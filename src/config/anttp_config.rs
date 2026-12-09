@@ -1,5 +1,5 @@
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
@@ -75,6 +75,12 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 32)]
     pub immutable_memory_cache_size: usize,
 
+    /// Size of ant-core's internal in-memory chunk cache, in chunks (up to 4 MB each).
+    /// AntTP's hybrid cache already caches chunks, so this defaults to the minimum of 1.
+    /// 0 means ant-core's default of 1024, not disabled.
+    #[arg(long, default_value_t = 1)]
+    pub ant_core_chunk_cache_size: usize,
+
     #[arg(short, long, default_value_t = 30)]
     pub idle_disconnect: u64,
 
@@ -111,11 +117,24 @@ impl AntTpConfig {
         info!("EVM network: {:?}", ant_tp_config.evm_network);
         info!("Immutable disk cache size (MB): {:?}", ant_tp_config.immutable_disk_cache_size);
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);
+        info!("ant-core chunk cache size (chunks): {:?}", ant_tp_config.ant_core_chunk_cache_size);
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         ant_tp_config
+    }
+
+    /// Whether a request's `Host` header (`host[:port]`) addresses AntTP itself by IP address
+    /// (e.g. `127.0.0.1:18888`), with an explicit port matching AntTP's HTTP or HTTPS listen
+    /// port. Such a host has no name to resolve: its first label (e.g. `127`) is not a
+    /// subdomain. Names, including `<name>.localhost:<port>`, are still resolved.
+    pub fn is_own_host(&self, host: &str) -> bool {
+        let Some((name, port)) = host.rsplit_once(':') else { return false };
+        let Ok(port) = port.parse::<u16>() else { return false };
+        let ip = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
+        ip.parse::<IpAddr>().is_ok()
+            && (port == self.listen_address.port() || port == self.https_listen_address.port())
     }
 
     pub fn get_default_map_cache_directory() -> String {
@@ -229,5 +248,28 @@ mod tests {
     fn test_anttp_config_grpc_disabled_long_arg() {
         let config = AntTpConfig::try_parse_from(&["anttp", "--grpc-disabled"]).unwrap();
         assert!(config.grpc_disabled);
+    }
+
+    #[test]
+    fn test_is_own_host_matches_listen_ports() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--listen-address", "0.0.0.0:28888", "--https-listen-address", "0.0.0.0:28889"]).unwrap();
+        assert!(config.is_own_host("127.0.0.1:28888"));
+        assert!(config.is_own_host("192.168.1.10:28889"));
+        assert!(config.is_own_host("[::1]:28888"));
+    }
+
+    #[test]
+    fn test_is_own_host_ignores_names_and_other_ports() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--listen-address", "0.0.0.0:28888", "--https-listen-address", "0.0.0.0:28889"]).unwrap();
+        assert!(!config.is_own_host("127.0.0.1"));
+        assert!(!config.is_own_host("127.0.0.1:8080"));
+        assert!(!config.is_own_host("localhost"));
+        assert!(!config.is_own_host("localhost:28888"));
+        assert!(!config.is_own_host("my-site.localhost:28888"));
+        assert!(!config.is_own_host("my-site"));
+        assert!(!config.is_own_host("my-site:8080"));
+        assert!(!config.is_own_host("[::1]"));
+        assert!(!config.is_own_host("::1"));
+        assert!(!config.is_own_host(""));
     }
 }

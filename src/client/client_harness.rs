@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 use actix_web::web::Data;
-use ant_core::data::{Client, ClientConfig, Error};
+use ant_core::data::{ChunkCache, Client, ClientConfig, Error};
 use evmlib::Network;
 use evmlib::wallet::Wallet;
 use log::{debug, info};
@@ -50,11 +50,11 @@ impl ClientHarness {
             Err(e) => return Err(Error::Network(format!("failed to load bootstrap peers: {}", e))),
         };
 
-        //todo: disable chunk cache, as foyer provides this (and with more control)
         let client = Client::connect(
             bootstrap_peers.as_slice(),
             ClientConfig::default(),
         ).await?
+            .with_chunk_cache(self.chunk_cache())
             .with_evm_network(self.network.clone());
 
         // wallet is only needed for paid (write) operations; allow read-only use without a key
@@ -67,5 +67,43 @@ impl ClientHarness {
             Ok(wallet) => Ok(client.with_wallet(wallet)),
             Err(e) => Err(Error::Network(format!("failed to load wallet: {}", e))),
         }
+    }
+
+    /// ant-core's own chunk cache, sized by `--ant-core-chunk-cache-size`. The hybrid cache
+    /// already caches chunks, so this is kept small to avoid holding chunks in memory twice.
+    fn chunk_cache(&self) -> ChunkCache {
+        ChunkCache::new(self.ant_tp_config.ant_core_chunk_cache_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use clap::Parser;
+
+    fn harness(args: &[&str]) -> ClientHarness {
+        let config = AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap();
+        ClientHarness::new(Network::ArbitrumOne, config)
+    }
+
+    fn fill(cache: &ChunkCache, count: u8) {
+        for i in 0..count {
+            cache.put([i; 32], Bytes::from_static(b"chunk"));
+        }
+    }
+
+    #[test]
+    fn test_chunk_cache_defaults_to_one_chunk() {
+        let cache = harness(&[]).chunk_cache();
+        fill(&cache, 3);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_chunk_cache_uses_configured_size() {
+        let cache = harness(&["--ant-core-chunk-cache-size", "2"]).chunk_cache();
+        fill(&cache, 3);
+        assert_eq!(cache.len(), 2);
     }
 }

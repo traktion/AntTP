@@ -560,15 +560,22 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
         app_config.map_cache_directory.clone()
     };
 
-    let memory_cache_size = if app_config.immutable_memory_cache_size > 0 { app_config.immutable_memory_cache_size } else { 1 };
-    let builder = HybridCacheBuilder::new()
+    // foyer always keeps the newest entry, even at capacity 0, so a memory cache size of 0
+    // uses an admission filter that rejects every entry instead. Entries are still returned
+    // to the caller and written to the disk cache (if any), but are not kept in memory.
+    let memory_cache_disabled = app_config.immutable_memory_cache_size == 0;
+    let memory_cache_size = app_config.immutable_memory_cache_size.max(1);
+    let mut memory_builder = HybridCacheBuilder::new()
         .with_name("anttp-hybrid-cache")
         .with_flush_on_close(true)
         .with_policy(HybridCachePolicy::WriteOnInsertion)
         .memory(memory_cache_size)
         .with_shards(memory_cache_shards(memory_cache_size, app_config.download_threads))
-        .with_eviction_config(LfuConfig::default())
-        .storage();
+        .with_eviction_config(LfuConfig::default());
+    if memory_cache_disabled {
+        memory_builder = memory_builder.with_filter(|_: &String, _: &Vec<u8>| false);
+    }
+    let builder = memory_builder.storage();
 
     if app_config.immutable_disk_cache_size > 0 {
         let device = FsDeviceBuilder::new(Path::new(cache_dir.as_str()))
@@ -655,7 +662,52 @@ fn rustls_config() -> rustls::ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::memory_cache_shards;
+    use super::{build_foyer_cache, memory_cache_shards};
+    use crate::config::anttp_config::AntTpConfig;
+    use clap::Parser;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Reads the same key `reads` times through a cache built from `args`, returning how many
+    /// reads had to fetch (i.e. missed the cache).
+    async fn fetches_for_repeated_reads(args: &[&str], reads: usize) -> usize {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_dir_arg = cache_dir.path().to_str().unwrap().to_string();
+        let mut all_args = vec!["anttp", "--map-cache-directory", cache_dir_arg.as_str()];
+        all_args.extend_from_slice(args);
+        let cache = build_foyer_cache(&AntTpConfig::try_parse_from(all_args).unwrap()).await;
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        for _ in 0..reads {
+            let fetches = fetches.clone();
+            let entry = cache.get_or_fetch(&"chunk".to_string(), || async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(vec![1u8; 4 * 1024 * 1024])
+            }).await.unwrap();
+            assert_eq!(entry.value().len(), 4 * 1024 * 1024);
+            // let the disk cache flush the entry before the next read
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        fetches.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_with_memory_and_disk_disabled_caches_nothing() {
+        let fetches = fetches_for_repeated_reads(&["--immutable-memory-cache-size", "0", "--immutable-disk-cache-size", "0"], 3).await;
+        assert_eq!(fetches, 3);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_with_memory_disabled_caches_on_disk() {
+        let fetches = fetches_for_repeated_reads(&["--immutable-memory-cache-size", "0", "--immutable-disk-cache-size", "64"], 3).await;
+        assert_eq!(fetches, 1);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_with_memory_enabled_caches_in_memory() {
+        let fetches = fetches_for_repeated_reads(&["--immutable-memory-cache-size", "1", "--immutable-disk-cache-size", "0"], 3).await;
+        assert_eq!(fetches, 1);
+    }
 
     #[test]
     fn test_memory_cache_shards_keeps_min_slots_per_shard() {

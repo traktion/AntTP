@@ -22,8 +22,8 @@ AntTP can be configured using command-line arguments.
 | `-p, --peers` | Multiaddresses for initial network peers (comma-separated). | (empty) |
 | `-m, --map-cache-directory` | Directory for storing cache files. | `/tmp/anttp/cache/` (or OS temp dir) |
 | `-e, --evm-network` | EVM network to use (e.g., `evm-arbitrum-one`). | `evm-arbitrum-one` |
-| `--immutable-disk-cache-size` | Size of the immutable disk cache in MB. | `1024` |
-| `--immutable-memory-cache-size` | Size of the immutable memory cache in slots. | `32` |
+| `--immutable-disk-cache-size` | Size of the immutable disk cache in MB. `0` disables the disk cache. | `1024` |
+| `--immutable-memory-cache-size` | Size of the immutable memory cache in slots (one chunk, up to 4 MB, per slot). `0` disables the memory cache; with both cache sizes at `0`, nothing is cached and data stored with `x-store-type: memory` is not kept. | `32` |
 | `--ant-core-chunk-cache-size` | Size of ant-core's internal in-memory chunk cache, in chunks (up to 4 MB each). The hybrid cache above already caches chunks, so this is kept to the minimum by default. `0` means ant-core's default of 1024, not disabled. | `1` |
 | `-i, --idle-disconnect` | Seconds of inactivity before disconnecting from Autonomi. | `30` |
 | `--command-buffer-size` | Size of the async command buffer in slots. | `128` |

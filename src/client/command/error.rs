@@ -1,6 +1,5 @@
 use std::fmt::Debug;
 use thiserror::Error;
-use tonic::ConnectError;
 
 #[derive(Error, Debug)]
 pub enum CommandError {
@@ -8,12 +7,6 @@ pub enum CommandError {
     Unrecoverable(String),
     #[error("recoverable error: {0}")]
     Recoverable(String),
-}
-
-impl From<ConnectError> for CommandError {
-    fn from(value: ConnectError) -> Self {
-        Self::Recoverable(value.to_string())
-    }
 }
 
 impl From<ant_core::data::error::Error> for CommandError {

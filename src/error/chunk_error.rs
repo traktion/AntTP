@@ -3,7 +3,6 @@ use actix_web::HttpResponse;
 use actix_web::http::header::{self, ContentRange, ContentRangeSpec, ContentType};
 use thiserror::Error;
 use serde::Serialize;
-use tonic::ConnectError;
 use crate::error::{CreateError, GetError, GetStreamError};
 
 #[derive(Error, Debug, Serialize)]
@@ -61,12 +60,6 @@ impl actix_web::ResponseError for ChunkError {
 impl From<GetStreamError> for ChunkError {
     fn from(value: GetStreamError) -> Self {
         Self::GetStreamError(value)
-    }
-}
-
-impl From<ConnectError> for ChunkError {
-    fn from(value: ConnectError) -> Self {
-        Self::GetError(GetError::NetworkOffline(value.to_string()))
     }
 }
 

@@ -65,6 +65,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
         run: cargo test --release --target ${{ matrix.target }} --test http --test http_paid
+      - name: Build and test without gRPC feature
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        # guards against tonic/prost usage leaking outside the grpc feature gate
+        run: cargo test --release --target ${{ matrix.target }} --no-default-features --lib --bins
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

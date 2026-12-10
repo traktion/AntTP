@@ -7,7 +7,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::Command;
+use crate::client::command::{lock_wallet, Command, CommandLane};
 
 /// Publishes the final state of a pointer, after which it can never change.
 ///
@@ -50,7 +50,8 @@ const STRUCT_NAME: &'static str = "FinalizePointerCommand";
 #[async_trait]
 impl Command for FinalizePointerCommand {
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await?;
+        let client = self.client_harness.get_ref().lock().await.get_client().await
+            .map_err(CommandError::before_payment)?;
         let pointer_address_hex = self.address_hex();
         debug!("finalizing pointer at [{}] async", pointer_address_hex);
 
@@ -69,6 +70,7 @@ impl Command for FinalizePointerCommand {
         };
 
         // payment happens here: never retried
+        let _wallet_lock = lock_wallet(&client).await;
         client.pointer_put(&record).await?;
         info!("pointer at address [{}] finalized successfully to target [{}]", pointer_address_hex, hex::encode(self.target.address));
         Ok(())
@@ -84,6 +86,20 @@ impl Command for FinalizePointerCommand {
 
     fn id(&self) -> u128 {
         self.id
+    }
+
+    fn lane(&self) -> CommandLane {
+        CommandLane::Keyed(pointer_address(&self.owner).to_vec())
+    }
+
+    /// A transfer needs the recipient pointer on the network, so it waits for any write to
+    /// the recipient sent before it (e.g. a PNR personal pointer created with its resolver).
+    fn depends_on(&self) -> Vec<Vec<u8>> {
+        if self.target.kind() == Some(PointerTargetKind::Pointer) {
+            vec![self.target.address.to_vec()]
+        } else {
+            vec![]
+        }
     }
 
     fn name(&self) -> String {

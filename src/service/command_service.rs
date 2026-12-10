@@ -65,3 +65,65 @@ impl CommandService {
         Ok(CommandList(commands))
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use crate::client::command::Command as ClientCommand;
+    use crate::client::command::command_details::CommandState;
+    use crate::client::command::error::CommandError;
+
+    struct TestCommand(u128);
+
+    #[async_trait]
+    impl ClientCommand for TestCommand {
+        async fn execute(&self) -> Result<(), CommandError> { Ok(()) }
+        fn action_hash(&self) -> Vec<u8> { vec![] }
+        fn id(&self) -> u128 { self.0 }
+        fn name(&self) -> String { "TestCommand".to_string() }
+        fn properties(&self) -> IndexMap<String, String> {
+            IndexMap::from([("address".to_string(), "abc".to_string())])
+        }
+    }
+
+    fn details(id: u128, state: Option<CommandState>, error: Option<&str>) -> CommandDetails {
+        let command: Box<dyn ClientCommand> = Box::new(TestCommand(id));
+        let mut details = CommandDetails::new(&command);
+        if let Some(state) = state {
+            details.set_state(state);
+        }
+        if let Some(error) = error {
+            details.set_error(error.to_string());
+        }
+        details
+    }
+
+    #[tokio::test]
+    async fn test_get_commands_lists_every_state() {
+        let commands_map = Data::new(Mutex::new(IndexMap::new()));
+        {
+            let mut map = commands_map.lock().await;
+            map.insert(1, details(1, None, None));
+            map.insert(2, details(2, Some(CommandState::RUNNING), None));
+            map.insert(3, details(3, Some(CommandState::COMPLETED), None));
+            map.insert(4, details(4, Some(CommandState::ABORTED), None));
+            map.insert(5, details(5, Some(CommandState::FAILED), Some("unrecoverable error: no funds")));
+        }
+
+        let CommandList(commands) = CommandService::new(commands_map).get_commands().await.unwrap();
+
+        let states: Vec<&str> = commands.iter().map(|c| c.state.as_str()).collect();
+        assert_eq!(states, vec!["WAITING", "RUNNING", "COMPLETED", "ABORTED", "FAILED"]);
+        assert!(commands[0].running_at.is_none() && commands[0].terminated_at.is_none());
+        assert!(commands[1].running_at.is_some() && commands[1].terminated_at.is_none());
+        assert!(commands[4].terminated_at.is_some());
+
+        let failed = &commands[4];
+        assert_eq!(failed.id, "5");
+        assert_eq!(failed.name, "TestCommand");
+        let properties: Vec<(&str, &str)> = failed.properties.iter().map(|p| (p.name.as_str(), p.value.as_str())).collect();
+        assert_eq!(properties, vec![("address", "abc"), ("error", "unrecoverable error: no funds")]);
+        // commands that did not fail carry no error
+        assert!(commands[3].properties.iter().all(|p| p.name != "error"));
+    }
+}

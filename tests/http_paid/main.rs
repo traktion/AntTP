@@ -36,15 +36,16 @@ fn api() -> Api {
     Api::new(server(), "network")
 }
 
-/// Waits until every queued network command has finished, failing if any was aborted.
+/// Waits until every queued network command has finished, failing if any failed. Aborted
+/// commands were skipped as repeats of the command before them, so they count as finished.
 async fn wait_for_commands(api: &Api) {
     let started = Instant::now();
     loop {
         let commands = send_json(api.get("/anttp-0/command"), 200).await;
         let commands = commands.as_array().expect("expected a list of commands");
-        let aborted: Vec<&Value> = commands.iter().filter(|c| c["state"] == "ABORTED").collect();
-        assert!(aborted.is_empty(), "network commands were aborted: {:?}", aborted);
-        if commands.iter().all(|c| c["state"] == "COMPLETED") {
+        let failed: Vec<&Value> = commands.iter().filter(|c| c["state"] == "FAILED").collect();
+        assert!(failed.is_empty(), "network commands failed: {:?}", failed);
+        if commands.iter().all(|c| c["state"] == "COMPLETED" || c["state"] == "ABORTED") {
             return;
         }
         assert!(started.elapsed() < COMMAND_TIMEOUT, "network commands did not finish within {:?}: {:?}", COMMAND_TIMEOUT, commands);

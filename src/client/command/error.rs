@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use ant_core::data::error::Error;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -9,8 +10,26 @@ pub enum CommandError {
     Recoverable(String),
 }
 
-impl From<ant_core::data::error::Error> for CommandError {
-    fn from(value: ant_core::data::error::Error) -> Self {
+impl CommandError {
+    /// Classifies an error raised before anything is paid. Transient network conditions are
+    /// retried, as a retry cannot pay twice; anything else would fail the same way again.
+    ///
+    /// Errors raised once payment may have started must not use this: they stay
+    /// unrecoverable (see the `From` conversion), so a write is never paid for twice.
+    pub fn before_payment(error: Error) -> Self {
+        match error {
+            Error::Network(_)
+            | Error::Timeout(_)
+            | Error::InsufficientPeers(_)
+            | Error::CloseGroupShortfall(_)
+            | Error::StorerUpdateRequired(_) => Self::Recoverable(error.to_string()),
+            _ => Self::Unrecoverable(error.to_string()),
+        }
+    }
+}
+
+impl From<Error> for CommandError {
+    fn from(value: Error) -> Self {
         Self::Unrecoverable(value.to_string())
     }
 }
@@ -18,5 +37,40 @@ impl From<ant_core::data::error::Error> for CommandError {
 impl From<rmp_serde::encode::Error> for CommandError {
     fn from(value: rmp_serde::encode::Error) -> Self {
         Self::Unrecoverable(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_before_payment_retries_transient_errors() {
+        for error in [
+            Error::Network("down".to_string()),
+            Error::Timeout("slow".to_string()),
+            Error::InsufficientPeers("few".to_string()),
+            Error::CloseGroupShortfall("churn".to_string()),
+            Error::StorerUpdateRequired("old storer".to_string()),
+        ] {
+            assert!(matches!(CommandError::before_payment(error), CommandError::Recoverable(_)));
+        }
+    }
+
+    #[test]
+    fn test_before_payment_does_not_retry_permanent_errors() {
+        for error in [
+            Error::InvalidData("exists".to_string()),
+            Error::PointerFinal("final".to_string()),
+            Error::ClientUpdateRequired("upgrade".to_string()),
+            Error::Payment("no funds".to_string()),
+        ] {
+            assert!(matches!(CommandError::before_payment(error), CommandError::Unrecoverable(_)));
+        }
+    }
+
+    #[test]
+    fn test_from_error_is_unrecoverable() {
+        assert!(matches!(CommandError::from(Error::Network("down".to_string())), CommandError::Unrecoverable(_)));
     }
 }

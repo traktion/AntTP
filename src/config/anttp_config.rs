@@ -87,6 +87,12 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 128)]
     pub command_buffer_size: usize,
 
+    /// Number of lanes running network write commands. Writes to the same pointer or chunk
+    /// always share a lane and keep their order; with more than one lane, one is kept for
+    /// whole uploads. 1 runs every command one at a time.
+    #[arg(long, default_value_t = 4)]
+    pub command_threads: usize,
+
     #[arg(long, default_value = "")]
     pub access_list_address: String,
 }
@@ -120,6 +126,7 @@ impl AntTpConfig {
         info!("ant-core chunk cache size (chunks): {:?}", ant_tp_config.ant_core_chunk_cache_size);
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
+        info!("Command threads: [{}]", ant_tp_config.command_threads);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         ant_tp_config

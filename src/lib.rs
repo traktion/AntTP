@@ -175,7 +175,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
 
     let command_status_data = Data::new(Mutex::new(IndexMap::<u128, CommandDetails>::with_capacity(ant_tp_config.command_buffer_size * 2)));
-    let command_executor = Executor::start(ant_tp_config.command_buffer_size, command_status_data.clone()).await;
+    let command_executor = Executor::start(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone()).await;
     let command_executor_data = Data::new(command_executor.clone());
 
     let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone());

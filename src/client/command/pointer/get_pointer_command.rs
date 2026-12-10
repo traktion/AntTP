@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use crate::client::cache_item::CacheItem;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::Command;
+use crate::client::command::{Command, CommandLane};
 use crate::client::POINTER_CACHE_KEY;
 
 /// Refreshes the cached pointer record from the network. The record is cached in its
@@ -34,7 +34,8 @@ const STRUCT_NAME: &'static str = "GetPointerCommand";
 #[async_trait]
 impl Command for GetPointerCommand {
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await?;
+        let client = self.client_harness.get_ref().lock().await.get_client().await
+            .map_err(CommandError::before_payment)?;
         let pointer_address_hex = hex::encode(self.pointer_address);
         debug!("refreshing hybrid cache with pointer for [{}] from network", pointer_address_hex);
         let new_cache_item = match client.pointer_get(&self.pointer_address).await? {
@@ -64,6 +65,10 @@ impl Command for GetPointerCommand {
 
     fn id(&self) -> u128 {
         self.id
+    }
+
+    fn lane(&self) -> CommandLane {
+        CommandLane::Keyed(self.pointer_address.to_vec())
     }
 
     fn name(&self) -> String {

@@ -6,7 +6,7 @@ use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
-use crate::client::command::Command;
+use crate::client::command::{lock_wallet, Command, CommandLane};
 use crate::client::command::error::CommandError;
 
 pub struct CreateChunkCommand {
@@ -27,10 +27,14 @@ const STRUCT_NAME: &'static str = "CreateChunkCommand";
 #[async_trait]
 impl Command for CreateChunkCommand {    
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await?;
+        let client = self.client_harness.get_ref().lock().await.get_client().await
+            .map_err(CommandError::before_payment)?;
         let chunk = &self.chunk.clone();
         let chunk_address_hex = hex::encode(&chunk.address);
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
+        // chunk_put quotes, pays and stores in one call, so its errors cannot be told apart
+        // by phase: none are retried, so the chunk is never paid for twice
+        let _wallet_lock = lock_wallet(&client).await;
         client.chunk_put(chunk.content.clone()).await?;
         info!("chunk at address [{}] created successfully", chunk_address_hex);
         Ok(())
@@ -45,6 +49,10 @@ impl Command for CreateChunkCommand {
 
     fn id(&self) -> u128 {
         self.id
+    }
+
+    fn lane(&self) -> CommandLane {
+        CommandLane::Keyed(self.chunk.address.to_vec())
     }
 
     fn name(&self) -> String {

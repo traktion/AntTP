@@ -27,13 +27,18 @@ impl CommandError {
         }
     }
 
-    /// Classifies an error from a call that pays (e.g. `pointer_put`). Its errors cannot be told
-    /// apart by phase, so only a refusal ant-core states was raised before paying is retried:
-    /// too few close-group peers to take the write. Anything else is not retried, so a write is
-    /// never paid for twice; should ant-core's wording change, this falls back to not retrying.
+    /// Classifies an error from a call that pays (e.g. `pointer_put`, `chunk_put`). Its errors
+    /// cannot be told apart by phase, so only a transient error that ant-core states was raised
+    /// before paying is retried, e.g. too few close-group peers found to take the write. Anything
+    /// else is not retried, so a write is never paid for twice; should ant-core's wording change,
+    /// this falls back to not retrying.
     pub fn from_paid_call(error: Error) -> Self {
+        let before_payment = |message: &str| message.contains("nothing was paid") || message.contains("before payment");
         match &error {
-            Error::CloseGroupShortfall(message) if message.contains("nothing was paid") => Self::Recoverable(error.to_string()),
+            Error::Network(message)
+            | Error::Timeout(message)
+            | Error::InsufficientPeers(message)
+            | Error::CloseGroupShortfall(message) if before_payment(message) => Self::Recoverable(error.to_string()),
             _ => Self::Unrecoverable(error.to_string()),
         }
     }
@@ -82,13 +87,19 @@ mod tests {
 
     #[test]
     fn test_from_paid_call_retries_only_refusals_before_payment() {
-        let refused = Error::CloseGroupShortfall(
-            "found 3 close-group peers for pointer abc, and a write needs 5; nothing was paid".to_string());
-        assert!(matches!(CommandError::from_paid_call(refused), CommandError::Recoverable(_)));
+        for refused in [
+            Error::CloseGroupShortfall("found 3 close-group peers for pointer abc, and a write needs 5; nothing was paid".to_string()),
+            Error::InsufficientPeers("Witnessed close group lookup failed before payment for target abc: network error".to_string()),
+        ] {
+            assert!(matches!(CommandError::from_paid_call(refused), CommandError::Recoverable(_)));
+        }
         for error in [
             Error::CloseGroupShortfall("stored on 2 of 5 peers".to_string()),
             Error::Network("down".to_string()),
             Error::Payment("no funds".to_string()),
+            // permanent, even though raised before payment
+            Error::ClientUpdateRequired("Settlement refusal corroborated by 3 distinct peers; aborting before payment".to_string()),
+            Error::InvalidData("bound quote did not ship its commitment; the quote is dropped before payment".to_string()),
         ] {
             assert!(matches!(CommandError::from_paid_call(error), CommandError::Unrecoverable(_)));
         }

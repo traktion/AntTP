@@ -64,27 +64,25 @@ impl PublicDataCachingClient {
             Ok((chunks, data_map_chunk)) => {
                 let data_map_xor_name = self.cache_public_data_map(&store_type, &data_map_chunk)?;
 
-                for chunk_info in data_map_chunk.chunk_identifiers {
-                    match chunks.get(chunk_info.index) {
-                        Some(chunk) => {
-                            let chunk_address = hex::encode(chunk_info.dst_hash.0);
-                            let chunk_content = chunk.content.to_vec();
-                            if store_type == StoreType::Disk {
-                                info!("updating disk cache with chunk at address [{}]", chunk_address);
-                                self.caching_client.get_hybrid_cache().insert(format!("{}", chunk_address), chunk_content);
-                            } else {
-                                info!("updating cache with chunk at address [{}]", chunk_address);
-                                self.caching_client.get_hybrid_cache().memory().insert(format!("{}", chunk_address), chunk_content);
-                            }
-                        },
-                        None => {
-                            return Err(CreateError::Encryption("Failed to encrypt public data".to_string()).into())
-                        }
-                    }
+                // when the data map is shrunk (more than 3 chunks), its indexes refer to the child
+                // data map chunks, not to positions in `chunks`. `chunks` holds every content chunk
+                // and every child data map chunk, so cache each one under its own content address.
+                for chunk in &chunks {
+                    let chunk_address = hex::encode(compute_address(&chunk.content));
+                    info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
+                    self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
                 }
                 Ok(data_map_xor_name)
             },
             Err(e) => Err(CreateError::Encryption(e.to_string()).into())
+        }
+    }
+
+    fn cache_insert(&self, store_type: &StoreType, key: String, value: Vec<u8>) {
+        if *store_type == StoreType::Disk {
+            self.caching_client.get_hybrid_cache().insert(key, value);
+        } else {
+            self.caching_client.get_hybrid_cache().memory().insert(key, value);
         }
     }
 
@@ -96,13 +94,8 @@ impl PublicDataCachingClient {
         let data_map_xor_name = compute_address(&data_map_serialized_bytes);
         let data_map_address = hex::encode(data_map_xor_name);
 
-        if *store_type == StoreType::Disk {
-            info!("updating disk cache with data map chunk at address [{}]", &data_map_address);
-            self.caching_client.get_hybrid_cache().insert(format!("{}", &data_map_address), data_map_serialized);
-        } else {
-            info!("updating cache with data map chunk at address [{}]", data_map_address);
-            self.caching_client.get_hybrid_cache().memory().insert(format!("{}", &data_map_address), data_map_serialized);
-        }
+        info!("updating cache ({:?}) with data map chunk at address [{}]", store_type, data_map_address);
+        self.cache_insert(store_type, data_map_address, data_map_serialized);
         Ok(data_map_xor_name)
     }
 
@@ -127,5 +120,79 @@ impl PublicDataCachingClient {
             },
             Err(e) => Err(CreateError::TemporaryStorage(e.to_string()).into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::MockCachingClient;
+    use crate::client::MockStreamingClient;
+    use actix_web::web::Data;
+    use foyer::{HybridCache, HybridCacheBuilder};
+
+    const MB: usize = 1_000_000;
+
+    async fn test_client() -> (PublicDataCachingClient, Data<HybridCache<String, Vec<u8>>>) {
+        let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
+        let mut caching_client = MockCachingClient::default();
+        caching_client.expect_get_hybrid_cache().return_const(hybrid_cache.clone());
+        (PublicDataCachingClient::new(caching_client, MockStreamingClient::default()), hybrid_cache)
+    }
+
+    // deterministic, non-repeating data, so chunks do not de-duplicate
+    fn test_blob(size: usize) -> Bytes {
+        Bytes::from((0..size).map(|i| ((i * 31 + i / 251) % 256) as u8).collect::<Vec<u8>>())
+    }
+
+    async fn cached(hybrid_cache: &HybridCache<String, Vec<u8>>, address: &XorName) -> Vec<u8> {
+        let key = hex::encode(address);
+        let entry = hybrid_cache.get(&key).await.unwrap()
+            .unwrap_or_else(|| panic!("chunk [{}] not cached", key));
+        let value = entry.value().clone();
+        assert_eq!(compute_address(&Bytes::from(value.clone())), *address, "chunk [{}] cached with wrong content", key);
+        value
+    }
+
+    async fn assert_all_chunks_cached(size: usize, store_type: StoreType) -> DataMap {
+        let (client, hybrid_cache) = test_client().await;
+        let data = test_blob(size);
+
+        let address = client.data_put_public(data.clone(), store_type).await.unwrap();
+
+        // root data map is cached under its own address
+        let root_data_map: DataMap = rmp_serde::from_slice(&cached(&hybrid_cache, &address).await).unwrap();
+
+        // every chunk the root data map references is cached under its content address
+        for chunk_info in &root_data_map.chunk_identifiers {
+            cached(&hybrid_cache, &chunk_info.dst_hash.0).await;
+        }
+
+        // every chunk self-encryption produces (content and child data map chunks) is cached
+        let (chunks, data_map) = ChunkEncrypter::new().encrypt(true, data).await.unwrap();
+        assert_eq!(data_map, root_data_map);
+        for chunk in &chunks {
+            let cached_content = cached(&hybrid_cache, &compute_address(&chunk.content)).await;
+            assert_eq!(cached_content, chunk.content.to_vec());
+        }
+        root_data_map
+    }
+
+    #[tokio::test]
+    async fn test_data_put_public_caches_all_chunks_for_small_data() {
+        let data_map = assert_all_chunks_cached(3 * MB, StoreType::Memory).await;
+        assert!(!data_map.is_child());
+    }
+
+    #[tokio::test]
+    async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_in_memory() {
+        let data_map = assert_all_chunks_cached(13 * MB, StoreType::Memory).await;
+        assert!(data_map.is_child());
+    }
+
+    #[tokio::test]
+    async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_on_disk() {
+        let data_map = assert_all_chunks_cached(13 * MB, StoreType::Disk).await;
+        assert!(data_map.is_child());
     }
 }

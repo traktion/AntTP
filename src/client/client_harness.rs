@@ -33,7 +33,12 @@ impl ClientHarness {
     pub fn try_sleep(&mut self) {
         // if idle for a period, deallocate the client to save resources (CPU/memory)
         let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        if self.maybe_client.is_some() {
+        if let Some(client) = &self.maybe_client && in_use(client) {
+            // a command or download still holds the client (e.g. a long upload): dropping it here
+            // would make the next caller connect afresh, with too few peers known for writes
+            debug!("client in use... staying awake");
+            self.last_accessed_time = current_time;
+        } else if self.maybe_client.is_some() {
             if current_time - self.last_accessed_time > self.ant_tp_config.idle_disconnect {
                 info!("idle timeout exceeded... disconnecting from network");
                 self.maybe_client = None;
@@ -76,6 +81,11 @@ impl ClientHarness {
     }
 }
 
+/// Whether anything besides the harness holds the client, i.e. it is still being used.
+fn in_use<T>(client: &Data<T>) -> bool {
+    std::sync::Arc::strong_count(client) > 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +115,15 @@ mod tests {
         let cache = harness(&["--ant-core-chunk-cache-size", "2"]).chunk_cache();
         fill(&cache, 3);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn test_in_use_while_held_elsewhere() {
+        let client = Data::new(1u8);
+        assert!(!in_use(&client));
+        let held = client.clone();
+        assert!(in_use(&client));
+        drop(held);
+        assert!(!in_use(&client));
     }
 }

@@ -10,6 +10,7 @@ pub mod grpc;
 
 use crate::controller::*;
 use actix_files::Files;
+use actix_multipart::form::MultipartFormConfig;
 use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
 use actix_web::{middleware, middleware::Logger, web, App, HttpServer};
@@ -101,6 +102,8 @@ static ACTIX_SERVER_HANDLE: Lazy<Mutex<Option<ServerHandle>>> = Lazy::new(|| Mut
 static TONIC_SERVER_SHUTDOWN_TX: Lazy<Mutex<Option<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(None));
 
 const API_BASE: &'static str = "/anttp-0/";
+/// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
+const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
 
 // Wiring instances conflicts with mockall - ignore testing for this function
 #[cfg(not(test))]
@@ -389,7 +392,9 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(resolver_service_data.clone())
             .app_data(pnr_service_data.clone())
             //.app_data(key_value_service_data.clone())
-            .app_data(web::PayloadConfig::new(1024 * 1024 * 10));
+            .app_data(web::PayloadConfig::new(1024 * 1024 * 10))
+            // the form-wide limit defaults to 50 MiB, which would override the 1 GB file limit of ArchiveForm
+            .app_data(MultipartFormConfig::default().total_limit(MULTIPART_TOTAL_LIMIT));
 
         if !actix_config.uploads_disabled {
             if !actix_config.mcp_tools_disabled {

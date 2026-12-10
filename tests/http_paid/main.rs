@@ -47,19 +47,37 @@ fn api() -> Api {
 
 /// Waits until every queued network command has finished, failing if any failed. Aborted
 /// commands were skipped as repeats of the command before them, so they count as finished.
-async fn wait_for_commands(api: &Api) {
+///
+/// Progress is read from the command list endpoint (`GET /anttp-0/command`) and printed on
+/// every poll (shown with `--nocapture`). Returns every list polled, oldest first.
+async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let started = Instant::now();
+    let mut snapshots = Vec::new();
     loop {
         let commands = send_json(api.get("/anttp-0/command"), 200).await;
-        let commands = commands.as_array().expect("expected a list of commands");
+        let commands = commands.as_array().expect("expected a list of commands").clone();
+        println!("{}", progress(started.elapsed(), &commands));
         let failed: Vec<&Value> = commands.iter().filter(|c| c["state"] == "FAILED").collect();
         assert!(failed.is_empty(), "network commands failed: {:?}", failed);
-        if commands.iter().all(|c| c["state"] == "COMPLETED" || c["state"] == "ABORTED") {
-            return;
+        let finished = commands.iter().all(|c| c["state"] == "COMPLETED" || c["state"] == "ABORTED");
+        snapshots.push(commands);
+        if finished {
+            return snapshots;
         }
-        assert!(started.elapsed() < COMMAND_TIMEOUT, "network commands did not finish within {:?}: {:?}", COMMAND_TIMEOUT, commands);
+        assert!(started.elapsed() < COMMAND_TIMEOUT, "network commands did not finish within {:?}: {:?}", COMMAND_TIMEOUT, snapshots.last());
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+/// One line of progress: the number of commands in each state, and which are running.
+fn progress(elapsed: Duration, commands: &[Value]) -> String {
+    let count = |state: &str| commands.iter().filter(|c| c["state"] == state).count();
+    let running: Vec<&str> = commands.iter()
+        .filter(|c| c["state"] == "RUNNING")
+        .map(|c| c["name"].as_str().unwrap_or("?"))
+        .collect();
+    format!("[{:>4}s] commands: {} waiting, {} running {:?}, {} completed, {} aborted, {} failed",
+        elapsed.as_secs(), count("WAITING"), count("RUNNING"), running, count("COMPLETED"), count("ABORTED"), count("FAILED"))
 }
 
 #[tokio::test]
@@ -191,7 +209,22 @@ async fn publish_types_on_their_own_lanes() {
     let reuploaded = str_field(&send_json(api.post("/anttp-0/public_data/traktion-blog"), 200).await, "address").to_string();
     println!("blog re-uploaded at [{}] (originally [{}])", reuploaded, BLOG_ADDRESS);
 
-    wait_for_commands(&api).await;
+    let snapshots = wait_for_commands(&api).await;
+
+    // seen live through the command list: a smaller write sent after the large upload had
+    // completed while the large upload was still running
+    let id_of = |command: &Value| command["id"].as_str().unwrap().to_string();
+    let first_upload = snapshots.iter().flatten()
+        .filter(|c| c["name"] == "CreatePublicDataCommand" && millis(c, "waiting_at") >= started_at)
+        .min_by_key(|c| millis(c, "waiting_at"))
+        .expect("large upload not in the command list");
+    let (upload_id, upload_waiting_at) = (id_of(first_upload), millis(first_upload, "waiting_at"));
+    let seen_in_parallel = snapshots.iter().any(|commands| {
+        commands.iter().any(|c| id_of(c) == upload_id && c["state"] == "RUNNING")
+            && commands.iter().any(|c| c["name"] != "CreatePublicDataCommand" && c["state"] == "COMPLETED"
+                && millis(c, "waiting_at") > upload_waiting_at)
+    });
+    assert!(seen_in_parallel, "the command list never showed a smaller write completed while the large upload was running");
 
     // every type ran, and smaller writes finished while the large upload was still running
     let commands = send_json(api.get("/anttp-0/command"), 200).await;

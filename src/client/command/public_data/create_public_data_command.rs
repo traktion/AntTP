@@ -8,7 +8,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::Command;
+use crate::client::command::{Command, CommandLane};
 
 pub struct CreatePublicDataCommand {
     id: u128,
@@ -28,7 +28,9 @@ const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 #[async_trait]
 impl Command for CreatePublicDataCommand {
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await?;
+        let client = self.client_harness.get_ref().lock().await.get_client().await
+            .map_err(CommandError::before_payment)?;
+        // data_upload takes the wallet lock itself while paying, so it is not taken here
         let result = client.data_upload(self.data.clone()).await?;
         let data_address = result.data_map.infos().get(0).unwrap().dst_hash;
         info!("chunk at address [{}] created successfully", data_address.encode_hex::<String>());
@@ -44,6 +46,10 @@ impl Command for CreatePublicDataCommand {
 
     fn id(&self) -> u128 {
         self.id
+    }
+
+    fn lane(&self) -> CommandLane {
+        CommandLane::Bulk
     }
 
     fn name(&self) -> String {

@@ -7,7 +7,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::Command;
+use crate::client::command::{lock_wallet, Command, CommandLane};
 
 pub struct CreatePointerCommand {
     id: u128,
@@ -33,10 +33,16 @@ const STRUCT_NAME: &'static str = "CreatePointerCommand";
 #[async_trait]
 impl Command for CreatePointerCommand {
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await?;
+        let client = self.client_harness.get_ref().lock().await.get_client().await
+            .map_err(CommandError::before_payment)?;
         let pointer_address_hex = self.address_hex();
         debug!("creating pointer at [{}] async", pointer_address_hex);
-        client.pointer_create(&self.secret_key, &self.owner, self.target).await?;
+        // signing reads the network before anything is paid, so transient failures are retried
+        let record = client.pointer_sign_create(&self.secret_key, &self.owner, self.target).await
+            .map_err(CommandError::before_payment)?;
+        // payment happens here: only refusals raised before paying are retried
+        let _wallet_lock = lock_wallet(&client).await;
+        client.pointer_put(&record).await.map_err(CommandError::from_paid_call)?;
         info!("pointer at address [{}] created successfully", pointer_address_hex);
         Ok(())
     }
@@ -51,6 +57,10 @@ impl Command for CreatePointerCommand {
 
     fn id(&self) -> u128 {
         self.id
+    }
+
+    fn lane(&self) -> CommandLane {
+        CommandLane::Keyed(pointer_address(&self.owner).to_vec())
     }
 
     fn name(&self) -> String {

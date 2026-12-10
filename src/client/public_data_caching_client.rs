@@ -59,8 +59,9 @@ impl PublicDataCachingClient {
     }
 
     async fn cache_public_data(&self, data: Bytes, store_type: StoreType) -> Result<XorName, PublicDataError> {
-        let chunk_encrypter = ChunkEncrypter::new();
-        match chunk_encrypter.encrypt(true, data.clone()).await {
+        // encrypts on the blocking pool (chunk-streamer >= 0.7.3), so large uploads do not stall
+        // the HTTP worker thread
+        match ChunkEncrypter::new().encrypt(true, data.clone()).await {
             Ok((chunks, data_map_chunk)) => {
                 let data_map_xor_name = self.cache_public_data_map(&store_type, &data_map_chunk)?;
 

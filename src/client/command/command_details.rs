@@ -6,7 +6,7 @@ use crate::client::command::Command;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandState {
-    WAITING, RUNNING, COMPLETED, ABORTED,
+    WAITING, RUNNING, COMPLETED, ABORTED, FAILED,
 }
 
 impl Display for CommandState {
@@ -43,10 +43,15 @@ impl CommandDetails {
         match self.state {
             CommandState::RUNNING =>
                 self.running_at = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()),
-            CommandState::COMPLETED | CommandState::ABORTED =>
+            CommandState::COMPLETED | CommandState::ABORTED | CommandState::FAILED =>
                 self.terminated_at = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()),
-            _ => warn!("can only change command state to running, completed or aborted"),
+            _ => warn!("can only change command state to running, completed, aborted or failed"),
         }
+    }
+
+    /// Records why the command failed, as the `error` property.
+    pub fn set_error(&mut self, error: String) {
+        self.properties.insert("error".to_string(), error);
     }
 
     pub fn id(&self) -> u128 {

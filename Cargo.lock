@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "actix-files",
  "actix-http",
@@ -2191,9 +2191,9 @@ dependencies = [
 
 [[package]]
 name = "chunk-streamer"
-version = "0.7.2"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48b604663bf95f6a4b1e86c5bf46fee46fbd61577c03d414ccd16cda624a3f4b"
+checksum = "5260837529fa59cc95cd3e6c8728b01195718815a2880ea58a1ca69ab8e8c57f"
 dependencies = [
  "ant-core",
  "async-trait",

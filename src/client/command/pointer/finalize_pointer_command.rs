@@ -69,9 +69,9 @@ impl Command for FinalizePointerCommand {
             }.map_err(|e| CommandError::Unrecoverable(format!("cannot sign final pointer: {}", e)))?
         };
 
-        // payment happens here: never retried
+        // payment happens here: only refusals raised before paying are retried
         let _wallet_lock = lock_wallet(&client).await;
-        client.pointer_put(&record).await?;
+        client.pointer_put(&record).await.map_err(CommandError::from_paid_call)?;
         info!("pointer at address [{}] finalized successfully to target [{}]", pointer_address_hex, hex::encode(self.target.address));
         Ok(())
     }

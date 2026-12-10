@@ -32,10 +32,10 @@ impl Command for CreateChunkCommand {
         let chunk = &self.chunk.clone();
         let chunk_address_hex = hex::encode(&chunk.address);
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
-        // chunk_put quotes, pays and stores in one call, so its errors cannot be told apart
-        // by phase: none are retried, so the chunk is never paid for twice
+        // chunk_put quotes, pays and stores in one call, so only refusals raised before paying
+        // are retried, and the chunk is never paid for twice
         let _wallet_lock = lock_wallet(&client).await;
-        client.chunk_put(chunk.content.clone()).await?;
+        client.chunk_put(chunk.content.clone()).await.map_err(CommandError::from_paid_call)?;
         info!("chunk at address [{}] created successfully", chunk_address_hex);
         Ok(())
     }

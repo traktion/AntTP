@@ -40,9 +40,9 @@ impl Command for UpdatePointerCommand {
         // signing reads the network before anything is paid, so transient failures are retried
         let record = client.pointer_sign_update(&self.secret_key, &self.owner, self.target).await
             .map_err(CommandError::before_payment)?;
-        // payment happens here: never retried
+        // payment happens here: only refusals raised before paying are retried
         let _wallet_lock = lock_wallet(&client).await;
-        client.pointer_put(&record).await?;
+        client.pointer_put(&record).await.map_err(CommandError::from_paid_call)?;
         info!("pointer at address [{}] updated successfully", pointer_address_hex);
         Ok(())
     }

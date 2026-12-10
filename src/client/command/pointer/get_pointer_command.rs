@@ -1,5 +1,5 @@
 use actix_web::web::Data;
-use ant_core::data::XorName;
+use ant_core::data::{Pointer, XorName};
 use async_trait::async_trait;
 use foyer::HybridCache;
 use indexmap::IndexMap;
@@ -29,6 +29,34 @@ impl GetPointerCommand {
     }
 }
 
+/// Chooses what to cache after reading a pointer from the network.
+///
+/// A pointer only moves forward (its counter rises), so a cached record newer than what the
+/// network serves is kept: e.g. a write still queued or replicating, which the network does not
+/// hold yet. Replacing it would roll the pointer back, or forget it until the write lands.
+fn refreshed_cache_item(address_hex: &str, cached: Option<Pointer>, network: Option<Pointer>, ttl: u64) -> CacheItem<Vec<u8>> {
+    match (cached, network) {
+        (Some(cached), Some(network)) if cached.counter() > network.counter() => {
+            info!("kept cached pointer for [{}] at counter [{}], newer than the network's [{}]",
+                address_hex, cached.counter(), network.counter());
+            CacheItem::new(Some(cached.to_bytes()), ttl)
+        }
+        (_, Some(network)) => {
+            info!("refreshed hybrid cache with pointer for [{}] from network", address_hex);
+            CacheItem::new(Some(network.to_bytes()), ttl)
+        }
+        (Some(cached), None) => {
+            info!("kept cached pointer for [{}] at counter [{}], not on the network yet", address_hex, cached.counter());
+            CacheItem::new(Some(cached.to_bytes()), ttl)
+        }
+        (None, None) => {
+            // store negative cache to avoid repeated lookups
+            info!("refreshed hybrid cache with negative pointer for [{}] from network", address_hex);
+            CacheItem::new(None, ttl * 10)
+        }
+    }
+}
+
 const STRUCT_NAME: &'static str = "GetPointerCommand";
 
 #[async_trait]
@@ -38,21 +66,16 @@ impl Command for GetPointerCommand {
             .map_err(CommandError::before_payment)?;
         let pointer_address_hex = hex::encode(self.pointer_address);
         debug!("refreshing hybrid cache with pointer for [{}] from network", pointer_address_hex);
-        let new_cache_item = match client.pointer_get(&self.pointer_address).await? {
-            Some(pointer) => {
-                info!("refreshed hybrid cache with pointer for [{}] from network", pointer_address_hex);
-                CacheItem::new(Some(pointer.to_bytes()), self.ttl)
-            }
-            None => {
-                // store negative cache to avoid repeated lookups
-                info!("refreshed hybrid cache with negative pointer for [{}] from network", pointer_address_hex);
-                CacheItem::new(None, self.ttl * 10)
-            }
+        let network_pointer = client.pointer_get(&self.pointer_address).await?;
+        let cache_key = format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex);
+        let cached_pointer = match self.hybrid_cache.get(&cache_key).await {
+            Ok(Some(entry)) => rmp_serde::from_slice::<CacheItem<Vec<u8>>>(entry.value()).ok()
+                .and_then(|cache_item| cache_item.item)
+                .and_then(|pointer_bytes| Pointer::from_bytes(&pointer_bytes).ok()),
+            _ => None,
         };
-        self.hybrid_cache.insert(
-            format!("{}{}", POINTER_CACHE_KEY, pointer_address_hex),
-            rmp_serde::to_vec(&new_cache_item)?
-        );
+        let new_cache_item = refreshed_cache_item(&pointer_address_hex, cached_pointer, network_pointer, self.ttl);
+        self.hybrid_cache.insert(cache_key, rmp_serde::to_vec(&new_cache_item)?);
         Ok(())
     }
 
@@ -79,5 +102,56 @@ impl Command for GetPointerCommand {
         let mut properties = IndexMap::new();
         properties.insert("pointer_address".to_string(), hex::encode(self.pointer_address));
         properties
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ant_core::data::{MlDsaPublicKey, MlDsaSecretKey, PointerTarget, PointerTargetKind};
+    use saorsa_pqc::ml_dsa_65;
+
+    fn keys() -> (MlDsaPublicKey, MlDsaSecretKey) {
+        ml_dsa_65().generate_keypair_from_seed(&[3u8; 32])
+    }
+
+    fn pointer_at(counter: u64) -> Pointer {
+        let (owner, secret_key) = keys();
+        let mut pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [counter as u8; 32])).unwrap();
+        for update in 1..=counter {
+            pointer = pointer.update(&secret_key, PointerTarget::new(PointerTargetKind::Chunk, [update as u8; 32])).unwrap();
+        }
+        pointer
+    }
+
+    fn cached_counter(cache_item: &CacheItem<Vec<u8>>) -> Option<u64> {
+        cache_item.item.as_ref().map(|bytes| Pointer::from_bytes(bytes).unwrap().counter())
+    }
+
+    #[test]
+    fn test_keeps_cached_pointer_not_on_network_yet() {
+        let cache_item = refreshed_cache_item("a", Some(pointer_at(0)), None, 5);
+        assert_eq!(cached_counter(&cache_item), Some(0));
+        assert_eq!(cache_item.ttl, 5);
+    }
+
+    #[test]
+    fn test_keeps_cached_pointer_newer_than_network() {
+        let cache_item = refreshed_cache_item("a", Some(pointer_at(2)), Some(pointer_at(1)), 5);
+        assert_eq!(cached_counter(&cache_item), Some(2));
+    }
+
+    #[test]
+    fn test_takes_network_pointer_at_or_after_cached() {
+        assert_eq!(cached_counter(&refreshed_cache_item("a", Some(pointer_at(1)), Some(pointer_at(2)), 5)), Some(2));
+        assert_eq!(cached_counter(&refreshed_cache_item("a", Some(pointer_at(1)), Some(pointer_at(1)), 5)), Some(1));
+        assert_eq!(cached_counter(&refreshed_cache_item("a", None, Some(pointer_at(0)), 5)), Some(0));
+    }
+
+    #[test]
+    fn test_caches_not_found_when_nothing_cached() {
+        let cache_item = refreshed_cache_item("a", None, None, 5);
+        assert!(cache_item.item.is_none());
+        assert_eq!(cache_item.ttl, 50);
     }
 }

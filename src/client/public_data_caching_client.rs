@@ -59,16 +59,9 @@ impl PublicDataCachingClient {
     }
 
     async fn cache_public_data(&self, data: Bytes, store_type: StoreType) -> Result<XorName, PublicDataError> {
-        // encryption is CPU-bound and does not yield (ChunkEncrypter::encrypt is async, but
-        // encrypts synchronously), so it runs on the blocking pool: on the request's worker
-        // thread it would stall every connection on that worker, and actix's cached clock with
-        // it, so the connection is closed as idle as soon as the response is sent
-        let runtime = tokio::runtime::Handle::current();
-        let encrypt_data = data.clone();
-        let encrypted = tokio::task::spawn_blocking(move || {
-            runtime.block_on(ChunkEncrypter::new().encrypt(true, encrypt_data))
-        }).await.map_err(|e| CreateError::Encryption(e.to_string()))?;
-        match encrypted {
+        // encrypts on the blocking pool (chunk-streamer >= 0.7.3), so large uploads do not stall
+        // the HTTP worker thread
+        match ChunkEncrypter::new().encrypt(true, data.clone()).await {
             Ok((chunks, data_map_chunk)) => {
                 let data_map_xor_name = self.cache_public_data_map(&store_type, &data_map_chunk)?;
 

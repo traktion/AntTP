@@ -121,7 +121,12 @@ async fn create_archive_over_50_mib() {
     // multipart forms are limited to 50 MiB unless the form-wide limit is raised
     let api = api();
     let content: Vec<u8> = (0..60 * 1024 * 1024).map(|i: usize| (i % 251) as u8).collect();
-    let form = Form::new().part("files", Part::bytes(content).file_name("large.bin"));
+    let form = Form::new().part("files", Part::bytes(content.clone()).file_name("large.bin"));
     let created = send_json(api.post("/anttp-0/multipart/archive").multipart(form), 201).await;
-    assert_eq!(str_field(&created, "address").len(), 64);
+    let address = str_field(&created, "address");
+
+    let response = crate::common::send(api.get(&format!("/{}/large.bin", address)), 200).await;
+    let body = response.bytes().await.unwrap();
+    assert_eq!(body.len(), content.len());
+    assert!(body.as_ref() == content.as_slice(), "large file content differs");
 }

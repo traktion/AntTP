@@ -18,7 +18,7 @@ CONFIGS=${CONFIGS:-"none:0:0 mem32:32:0 default:32:1024 large:128:10240"}
 SCRIPTS=${SCRIPTS:-"localhost-archive-autonomi-http.js localhost-archive-large-autonomi-http.js"}
 K6_ARGS=${K6_ARGS:-"-u 10 -i 1000"}
 DOWNLOAD_THREADS=${DOWNLOAD_THREADS:-8}
-IFACE=$(ip route | awk '/default/{print $5; exit}')
+IFACE=$(ip route | awk '/default/ && !iface {iface=$5} END {print iface}')  # no early exit: SIGPIPE would fail pipefail
 
 mkdir -p "$OUT_DIR" "$CACHE_ROOT"
 

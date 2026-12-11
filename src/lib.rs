@@ -668,14 +668,27 @@ fn rustls_config() -> rustls::ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::{build_foyer_cache, memory_cache_shards};
+    use crate::client::hybrid_cache_ext::HybridCacheExt;
     use crate::config::anttp_config::AntTpConfig;
     use clap::Parser;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// Reads the same key `reads` times through a cache built from `args`, returning how many
-    /// reads had to fetch (i.e. missed the cache).
-    async fn fetches_for_repeated_reads(args: &[&str], reads: usize) -> usize {
+    struct RepeatedReads {
+        /// how many reads had to fetch (i.e. missed the cache)
+        fetches: usize,
+        /// bytes of disk actually allocated in the cache directory, which grows as foyer writes
+        /// entries, as its cache files are sparse
+        disk_bytes_written: u64,
+    }
+
+    /// Reads the same key `reads` times through a cache built from `args`.
+    async fn repeated_reads(args: &[&str], reads: usize) -> RepeatedReads {
+        repeated_reads_of(args, &["chunk"], reads).await
+    }
+
+    /// Reads `keys` in turn, `reads` times in total, through a cache built from `args`.
+    async fn repeated_reads_of(args: &[&str], keys: &[&str], reads: usize) -> RepeatedReads {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache_dir_arg = cache_dir.path().to_str().unwrap().to_string();
         let mut all_args = vec!["anttp", "--map-cache-directory", cache_dir_arg.as_str()];
@@ -683,17 +696,30 @@ mod tests {
         let cache = build_foyer_cache(&AntTpConfig::try_parse_from(all_args).unwrap()).await;
 
         let fetches = Arc::new(AtomicUsize::new(0));
-        for _ in 0..reads {
+        for read in 0..reads {
             let fetches = fetches.clone();
-            let entry = cache.get_or_fetch(&"chunk".to_string(), || async move {
+            let entry = cache.get_or_fetch_once(keys[read % keys.len()], || async move {
                 fetches.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, anyhow::Error>(vec![1u8; 4 * 1024 * 1024])
+                Ok(vec![1u8; 4 * 1024 * 1024])
             }).await.unwrap();
             assert_eq!(entry.value().len(), 4 * 1024 * 1024);
             // let the disk cache flush the entry before the next read
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        fetches.load(Ordering::SeqCst)
+        RepeatedReads { fetches: fetches.load(Ordering::SeqCst), disk_bytes_written: allocated_bytes(cache_dir.path()) }
+    }
+
+    fn allocated_bytes(dir: &std::path::Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir(dir).unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.blocks() * 512)
+            .sum()
+    }
+
+    async fn fetches_for_repeated_reads(args: &[&str], reads: usize) -> usize {
+        repeated_reads(args, reads).await.fetches
     }
 
     #[tokio::test]
@@ -712,6 +738,24 @@ mod tests {
     async fn test_foyer_cache_with_memory_enabled_caches_in_memory() {
         let fetches = fetches_for_repeated_reads(&["--immutable-memory-cache-size", "1", "--immutable-disk-cache-size", "0"], 3).await;
         assert_eq!(fetches, 1);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_does_not_rewrite_memory_hits_to_disk() {
+        let reads = repeated_reads(&["--immutable-memory-cache-size", "4", "--immutable-disk-cache-size", "256"], 20).await;
+        assert_eq!(reads.fetches, 1);
+        // one 4 MB entry, plus block and metadata overhead; rewriting every hit would write ~80 MB
+        assert!(reads.disk_bytes_written < 12 * 1024 * 1024, "wrote {} bytes to disk", reads.disk_bytes_written);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_does_not_rewrite_disk_hits_to_disk() {
+        // with one memory slot, alternating two keys evicts each one, so later reads hit disk.
+        // foyer's get_or_fetch doesn't rewrite these, but disk hits must stay write-free too
+        let reads = repeated_reads_of(&["--immutable-memory-cache-size", "1", "--immutable-disk-cache-size", "256"], &["a", "b"], 20).await;
+        assert_eq!(reads.fetches, 2);
+        // two 4 MB entries, plus block and metadata overhead
+        assert!(reads.disk_bytes_written < 16 * 1024 * 1024, "wrote {} bytes to disk", reads.disk_bytes_written);
     }
 
     #[test]

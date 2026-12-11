@@ -6,6 +6,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::CachingClient;
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 #[double]
 use crate::client::StreamingClient;
 use crate::client::{ARCHIVE_CACHE_KEY, ARCHIVE_INDEX_CACHE_KEY};
@@ -43,7 +44,7 @@ impl ArchiveCachingClient {
     pub async fn archive_get(&self, addr: XorName) -> Result<Archive, ArchiveError> {
         let local_self = self.clone();
         let cache_key = format!("{}{}", ARCHIVE_CACHE_KEY, hex::encode(addr));
-        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&cache_key.clone(), || async move {
+        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&cache_key.clone(), || async move {
             debug!("searching for archive at address [{}]", hex::encode(addr));
             match local_self.archive_index_get(&addr).await {
                 Ok(bytes) => {
@@ -72,7 +73,7 @@ impl ArchiveCachingClient {
     async fn archive_index_get(&self, addr: &XorName) -> Result<Bytes, GetError> {
         let local_streaming_client = self.streaming_client.clone();
         let local_address = *addr;
-        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&format!("{}{}", ARCHIVE_INDEX_CACHE_KEY, hex::encode(local_address)), || async move {
+        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&format!("{}{}", ARCHIVE_INDEX_CACHE_KEY, hex::encode(local_address)), || async move {
             Self::find_tar_index(&local_streaming_client, &local_address).await
         }).await?;
         info!("retrieved archive index for [{}] from hybrid cache", hex::encode(addr));

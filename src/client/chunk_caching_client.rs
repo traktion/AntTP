@@ -7,6 +7,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::CachingClient;
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::command::chunk::create_chunk_command::CreateChunkCommand;
 use crate::error::chunk_error::ChunkError;
 use crate::controller::StoreType;
@@ -60,7 +61,7 @@ impl ChunkCachingClient {
         let local_address = address.clone();
         // only connect to the network on a cache miss, so cached data can be served offline
         let client_harness = self.caching_client.get_client_harness().clone();
-        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&hex::encode(local_address), {
+        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&hex::encode(local_address), {
             || async move {
                 let client = client_harness.get_ref().lock().await.get_client().await?;
                 match client.chunk_get(&local_address).await {

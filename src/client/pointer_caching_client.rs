@@ -5,6 +5,7 @@ use mockall_double::double;
 use crate::client::cache_item::CacheItem;
 #[double]
 use crate::client::CachingClient;
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::command::Command;
 use crate::client::command::pointer::create_pointer_command::CreatePointerCommand;
@@ -224,7 +225,7 @@ impl PointerCachingClient {
         let local_ttl = self.caching_client.get_ant_tp_config().cached_mutable_ttl;
         // only connect to the network on a cache miss, so cached pointers can be served offline
         let client_harness = self.caching_client.get_client_harness().clone();
-        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch(&Self::cache_key(address), {
+        let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&Self::cache_key(address), {
             || async move {
                 let client = client_harness.get_ref().lock().await.get_client().await?;
                 let address_hex = hex::encode(local_address);

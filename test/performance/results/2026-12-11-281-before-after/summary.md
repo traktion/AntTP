@@ -10,6 +10,12 @@ This was on home office Wi-Fi, further from the access point than the `../2026-1
 
 `write_bytes` comes from `/proc/<pid>/io` and counts all of AntTP's disk writes, which here is almost entirely the disk cache. Disk blocks come from `du` of the sparse cache files.
 
+## Before/after
+
+![Disk cache writes, network chunk fetches and throughput, before and after the #281 fix](before-after-chart.png)
+
+The chart shows the musl builds. To regenerate it, run `uv run --with matplotlib python3 chart.py . before-after-chart.png` from this directory.
+
 ## Small images: `localhost-archive-autonomi-http.js`
 
 | Build | Iterations | Run time | Received | req median | req p95 | Disk writes | Disk blocks | Network chunk fetches | Peak RSS |

@@ -13,6 +13,7 @@ pub mod public_data_caching_client;
 pub mod command;
 pub mod streaming_client;
 pub mod limited_stream;
+pub mod hybrid_cache_ext;
 
 pub use caching_client::{CachingClient, MockCachingClient};
 pub use chunk_caching_client::{ChunkCachingClient, MockChunkCachingClient};

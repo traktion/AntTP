@@ -1,0 +1,48 @@
+# date:   2026-12-11T20:44:06+00:00
+# build:  glibc (ELF 64-bit LSB pie executable, x86-64, dynamically linked)
+# anttp:  anttp 0.27.4
+# k6:     k6 v0.56.0 (commit/50afb99947, go1.23.4, linux/amd64)
+# cache:  memory slots=128, disk MB=0
+# load:   17.45 24.79 19.43
+$ ~/.cache/anttp-285-bins/anttp-glibc -l 127.0.0.1:18888 --grpc-disabled -d 8 --immutable-memory-cache-size 128 --immutable-disk-cache-size 0 -m /tmp/tmp.mXhnpBufsn/
+$ k6 run -u 1 -i 1 localhost-archive-large-autonomi-http.js  # warm-up, output discarded
+$ k6 run -u 10 -d 60s localhost-archive-large-autonomi-http.js
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+     execution: local
+        script: ~/dev/anttp/test/performance/src/localhost-archive-large-autonomi-http.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 10 max VUs, 1m30s max duration (incl. graceful stop):
+              * default: 10 looping VUs for 1m0s (gracefulStop: 30s)
+
+     data_received..................: 37 GB 600 MB/s
+     data_sent......................: 81 kB 1.3 kB/s
+     http_req_blocked...............: avg=107.08µs min=4.43µs   med=20.2µs  max=22.08ms  p(90)=34.35µs  p(95)=44.63µs 
+     http_req_connecting............: avg=2.23µs   min=0s       med=0s      max=140.54µs p(90)=0s       p(95)=0s      
+     http_req_duration..............: avg=1.24s    min=288.02ms med=1.17s   max=2.81s    p(90)=1.8s     p(95)=1.96s   
+       { expected_response:true }...: avg=1.24s    min=288.02ms med=1.17s   max=2.81s    p(90)=1.8s     p(95)=1.96s   
+     http_req_failed................: 0.00% 0 out of 488
+     http_req_receiving.............: avg=1.22s    min=286.2ms  med=1.14s   max=2.81s    p(90)=1.78s    p(95)=1.95s   
+     http_req_sending...............: avg=1.05ms   min=12.46µs  med=59.84µs max=322.21ms p(90)=117.51µs p(95)=186.18µs
+     http_req_tls_handshaking.......: avg=0s       min=0s       med=0s      max=0s       p(90)=0s       p(95)=0s      
+     http_req_waiting...............: avg=19.69ms  min=995.84µs med=16.16ms max=268.77ms p(90)=35.34ms  p(95)=45.86ms 
+     http_reqs......................: 488   7.974305/s
+     iteration_duration.............: avg=2.49s    min=1.21s    med=2.47s   max=3.85s    p(90)=2.96s    p(95)=3.05s   
+     iterations.....................: 244   3.987153/s
+     vus............................: 3     min=3        max=10
+     vus_max........................: 10    min=10       max=10
+
+running (1m01.2s), 00/10 VUs, 244 complete and 0 interrupted iterations
+default ✓ [ 100% ] 10 VUs  1m0s
+
+# anttp cpu seconds (measured run): 546.14
+# anttp peak RSS: 1922552 kB
+# anttp chunks fetched from network (warm-up): 43
+# anttp chunks fetched from network (measured run): 0
+# anttp log ERROR lines: 0

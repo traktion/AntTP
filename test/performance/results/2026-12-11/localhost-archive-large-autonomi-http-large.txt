@@ -1,0 +1,53 @@
+# date:   2026-12-11T17:39:04+00:00
+# anttp:  anttp 0.27.2
+# k6:     k6 v0.56.0 (commit/50afb99947, go1.23.4, linux/amd64)
+# cache:  large (memory slots=128, disk MB=10240)
+# load:   21.94 14.33 9.23
+# wifi:   	SSID: [redacted] 	freq: 5500.0 	signal: -51 dBm 
+$ /tmp/anttp-rel-79229f1/anttp-linux-x86_64 -l 127.0.0.1:18888 --grpc-disabled -d 8 --immutable-memory-cache-size 128 --immutable-disk-cache-size 10240 -m ~/.cache/anttp-perf/localhost-archive-large-autonomi-http-large/
+$ cat localhost-archive-large-autonomi-http.js; k6 run -u 10 -i 1000 localhost-archive-large-autonomi-http.js
+import http from 'k6/http';
+
+export default function () {
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/st-patrick-monument.mp4', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/imim-mobile.mp4', { timeout: '600s' });
+}
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+     execution: local
+        script: ~/dev/anttp/test/performance/src/localhost-archive-large-autonomi-http.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 10 max VUs, 10m30s max duration (incl. graceful stop):
+              * default: 1000 iterations shared among 10 VUs (maxDuration: 10m0s, gracefulStop: 30s)
+
+     data_received..................: 150 GB 401 MB/s
+     data_sent......................: 330 kB 881 B/s
+     http_req_blocked...............: avg=16.97µs  min=2.9µs    med=12.06µs max=1.13ms   p(90)=22.61µs  p(95)=27.59µs 
+     http_req_connecting............: avg=568ns    min=0s       med=0s      max=154.36µs p(90)=0s       p(95)=0s      
+     http_req_duration..............: avg=1.87s    min=216.55ms med=1.79s   max=22.38s   p(90)=2.49s    p(95)=3.03s   
+       { expected_response:true }...: avg=1.87s    min=216.55ms med=1.79s   max=22.38s   p(90)=2.49s    p(95)=3.03s   
+     http_req_failed................: 0.00%  0 out of 2000
+     http_req_receiving.............: avg=1.73s    min=213.1ms  med=1.71s   max=15.64s   p(90)=2.34s    p(95)=2.86s   
+     http_req_sending...............: avg=191.52µs min=7.11µs   med=39.08µs max=218.87ms p(90)=73.86µs  p(95)=108.55µs
+     http_req_tls_handshaking.......: avg=0s       min=0s       med=0s      max=0s       p(90)=0s       p(95)=0s      
+     http_req_waiting...............: avg=135.31ms min=946.02µs med=75.16ms max=6.74s    p(90)=209.87ms p(95)=265.54ms
+     http_reqs......................: 2000   5.337211/s
+     iteration_duration.............: avg=3.74s    min=1.62s    med=3.32s   max=30.81s   p(90)=4.18s    p(95)=4.83s   
+     iterations.....................: 1000   2.668606/s
+     vus............................: 6      min=6         max=10
+     vus_max........................: 10     min=10        max=10
+
+running (06m14.7s), 00/10 VUs, 1000 complete and 0 interrupted iterations
+default ✓ [ 100% ] 10 VUs  06m14.7s/10m0s  1000/1000 shared iters
+
+# anttp peak RSS: 1105056 kB
+# anttp disk cache blocks written (du): 9.9G
+# anttp chunks fetched from network: 43
+# anttp chunk reads via hybrid cache: 46009
+# anttp log ERROR lines: 0

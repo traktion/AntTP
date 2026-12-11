@@ -48,8 +48,11 @@ impl Job for CachingClient {
         Some("1/10 * * * * *".parse().unwrap())
     }
     async fn handle(&mut self) {
-        let mut harness = self.client_harness.get_ref().lock().await;
-        harness.try_sleep();
+        // release the harness lock before shutting down, so requests aren't held up meanwhile
+        let idle_client = self.client_harness.get_ref().lock().await.try_sleep();
+        if let Some(client) = idle_client {
+            crate::client::client_harness::shut_down(client).await;
+        }
     }
 }
 

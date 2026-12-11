@@ -3,7 +3,7 @@ use actix_web::web::Data;
 use ant_core::data::{ChunkCache, Client, ClientConfig, Error};
 use evmlib::Network;
 use evmlib::wallet::Wallet;
-use log::{debug, info};
+use log::{debug, info, warn};
 use crate::config::anttp_config::AntTpConfig;
 
 pub struct ClientHarness {
@@ -30,8 +30,9 @@ impl ClientHarness {
         }
     }
 
-    pub fn try_sleep(&mut self) {
-        // if idle for a period, deallocate the client to save resources (CPU/memory)
+    /// If the client has been idle for a period, detaches it from the harness and returns it, so
+    /// the caller can shut it down with [`shut_down`] once the harness lock is released.
+    pub fn try_sleep(&mut self) -> Option<Data<Client>> {
         let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         if let Some(client) = &self.maybe_client && in_use(client) {
             // a command or download still holds the client (e.g. a long upload): dropping it here
@@ -41,11 +42,12 @@ impl ClientHarness {
         } else if self.maybe_client.is_some() {
             if current_time - self.last_accessed_time > self.ant_tp_config.idle_disconnect {
                 info!("idle timeout exceeded... disconnecting from network");
-                self.maybe_client = None;
+                return self.maybe_client.take();
             } else {
                 debug!("staying awake... current_time: {}, last_accessed_time: {}", current_time, self.last_accessed_time);
             }
         }
+        None
     }
 
     async fn init_client(&self) -> Result<Client, Error> {
@@ -78,6 +80,16 @@ impl ClientHarness {
     /// already caches chunks, so this is kept small to avoid holding chunks in memory twice.
     fn chunk_cache(&self) -> ChunkCache {
         ChunkCache::new(self.ant_tp_config.ant_core_chunk_cache_size)
+    }
+}
+
+/// Stops the client's P2P node. Dropping the client alone leaves the node running: its background
+/// tasks (keep-alives, DHT refreshes) hold it alive until it is stopped, so each reconnect after an
+/// idle disconnect would otherwise leave another node, with its connections, behind.
+pub async fn shut_down(client: Data<Client>) {
+    match client.network().node().shutdown().await {
+        Ok(()) => info!("network node shut down"),
+        Err(e) => warn!("failed to shut down network node: {}", e),
     }
 }
 

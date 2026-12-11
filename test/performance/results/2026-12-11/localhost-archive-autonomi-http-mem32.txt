@@ -1,0 +1,59 @@
+# date:   2026-12-11T17:15:03+00:00
+# anttp:  anttp 0.27.2
+# k6:     k6 v0.56.0 (commit/50afb99947, go1.23.4, linux/amd64)
+# cache:  mem32 (memory slots=32, disk MB=0)
+# load:   3.22 3.03 2.20
+# wifi:   	SSID: [redacted] 	freq: 5500.0 	signal: -46 dBm 
+$ /tmp/anttp-rel-79229f1/anttp-linux-x86_64 -l 127.0.0.1:18888 --grpc-disabled -d 8 --immutable-memory-cache-size 32 --immutable-disk-cache-size 0 -m ~/.cache/anttp-perf/localhost-archive-autonomi-http-mem32/
+$ cat localhost-archive-autonomi-http.js; k6 run -u 10 -i 1000 localhost-archive-autonomi-http.js
+import http from 'k6/http';
+
+export default function () {
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_QdxdljdwBwR2QbAVr8scuw.png', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_dH5Ce6neTHIfEkAbmsr1BQ.jpeg', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_pt48p45dQmR5PBW8np1l8Q.png', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_sWZ4OWGeQjWs6urcPwR6Yw.png', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_ZT6qplX5Yt8PMCUqxq1lFQ.png', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_SxkGLnSNsMtu0SDrsWW8Wg.jpeg', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_bogEVpJvgx_gMHQoHMoSLg.jpeg', { timeout: '600s' });
+  http.get('http://localhost:18888/c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b/1_LFEyRQMHmxRnZtJwMozW5w.jpeg', { timeout: '600s' });
+}
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+     execution: local
+        script: ~/dev/anttp/test/performance/src/localhost-archive-autonomi-http.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 10 max VUs, 10m30s max duration (incl. graceful stop):
+              * default: 1000 iterations shared among 10 VUs (maxDuration: 10m0s, gracefulStop: 30s)
+
+     data_received..................: 3.5 GB 57 MB/s
+     data_sent......................: 1.4 MB 23 kB/s
+     http_req_blocked...............: avg=8.44µs   min=1.74µs   med=6.25µs   max=1.74ms   p(90)=10.72µs  p(95)=13µs    
+     http_req_connecting............: avg=162ns    min=0s       med=0s       max=153.49µs p(90)=0s       p(95)=0s      
+     http_req_duration..............: avg=76.72ms  min=22.23ms  med=55.17ms  max=8.77s    p(90)=99.5ms   p(95)=107.37ms
+       { expected_response:true }...: avg=76.72ms  min=22.23ms  med=55.17ms  max=8.77s    p(90)=99.5ms   p(95)=107.37ms
+     http_req_failed................: 0.00%  0 out of 8000
+     http_req_receiving.............: avg=62.5ms   min=20.76ms  med=50.35ms  max=1.21s    p(90)=95.01ms  p(95)=102.29ms
+     http_req_sending...............: avg=45.52µs  min=5.99µs   med=18.99µs  max=6.96ms   p(90)=34.85µs  p(95)=44.37µs 
+     http_req_tls_handshaking.......: avg=0s       min=0s       med=0s       max=0s       p(90)=0s       p(95)=0s      
+     http_req_waiting...............: avg=14.18ms  min=522.74µs med=4.04ms   max=7.57s    p(90)=8.77ms   p(95)=10.65ms 
+     http_reqs......................: 8000   129.761886/s
+     iteration_duration.............: avg=615.17ms min=344.92ms med=508.92ms max=10.54s   p(90)=569.89ms p(95)=597.16ms
+     iterations.....................: 1000   16.220236/s
+     vus............................: 10     min=10        max=10
+     vus_max........................: 10     min=10        max=10
+
+running (01m01.7s), 00/10 VUs, 1000 complete and 0 interrupted iterations
+default ✓ [ 100% ] 10 VUs  01m01.7s/10m0s  1000/1000 shared iters
+
+# anttp peak RSS: 243768 kB
+# anttp disk cache blocks written (du): 4.0K
+# anttp chunks fetched from network: 8
+# anttp chunk reads via hybrid cache: 41009
+# anttp log ERROR lines: 0

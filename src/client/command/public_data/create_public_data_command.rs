@@ -127,8 +127,11 @@ impl Command for CreatePublicDataCommand {
     }
 
     fn finished(&self, error: Option<&CommandError>) {
-        // an unresolved write stays on disk, along with the batch that paid for it
-        if !matches!(error, Some(CommandError::Unresolved(_))) {
+        // an unresolved write stays on disk, along with the batch that paid for it. The last error
+        // may be about other chunks, so also check for any that were paid for but not stored.
+        let unresolved = matches!(error, Some(CommandError::Unresolved(_)))
+            || self.progress.lock().unwrap().failures.iter().any(|failure| matches!(failure, CommandError::Unresolved(_)));
+        if !unresolved {
             self.queue_store.remove_command(&self.saved);
         }
     }
@@ -172,14 +175,32 @@ mod tests {
         assert!(matches!(progress.settle(outcomes), Err(CommandError::Unresolved(message)) if message.contains("paid for")));
     }
 
-    #[test]
-    fn test_chunks_are_on_disk_until_the_command_finishes() {
-        let directory = tempfile::tempdir().unwrap();
+    fn saved_command(directory: &tempfile::TempDir, chunks: Vec<DataChunk>) -> CreatePublicDataCommand {
         let store = Arc::new(QueueStore::open(directory.path()));
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
         let harness = Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone())));
+        CreatePublicDataCommand::new(harness, chunks[0].address, chunks, store)
+    }
+
+    #[test]
+    fn test_paid_chunks_are_kept_when_others_run_out_of_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = saved_command(&directory, vec![chunk(1), chunk(2)]);
+        command.save().unwrap();
+        let outcomes = vec![Err(CommandError::Unresolved("paid for".to_string())), recoverable()];
+        let error = command.progress.lock().unwrap().settle(outcomes).unwrap_err();
+        assert!(matches!(error, CommandError::Recoverable(_)));
+
+        command.finished(Some(&error));
+        assert_eq!(std::fs::read_dir(directory.path().join("commands")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(directory.path().join("chunks")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn test_chunks_are_on_disk_until_the_command_finishes() {
+        let directory = tempfile::tempdir().unwrap();
         let files = |kind: &str| std::fs::read_dir(directory.path().join(kind)).unwrap().count();
-        let command = CreatePublicDataCommand::new(harness, chunk(1).address, vec![chunk(1), chunk(2), chunk(1)], store);
+        let command = saved_command(&directory, vec![chunk(1), chunk(2), chunk(1)]);
 
         command.save().unwrap();
         assert_eq!((files("commands"), files("chunks")), (1, 2));

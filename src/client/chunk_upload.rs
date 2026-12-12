@@ -39,6 +39,7 @@ impl ChunkUpload {
             .filter(|(_, chunk)| addresses.contains(&chunk.address))
             .map(|(index, chunk)| UploadRecord { address: chunk.address, size: chunk.content.len() as u64, index })
             .collect();
+        *self.journal.refusal.lock().unwrap() = None;
         let adapter = JournaledAdapter { client: &self.client, chunks: &self.chunks, journal: &self.journal };
         let result = self.client.upload_records(records, &mut self.state, &adapter, PaymentMode::Single).await.map(|_| ());
         if self.state.pending_payment.is_some() && signed_transaction(&self.state).is_none() {
@@ -53,6 +54,17 @@ impl ChunkUpload {
         self.journal.may_be_paid(&self.state, address)
     }
 
+    /// Whether a payment was signed, but it is not known yet if it was made.
+    pub fn payment_is_unknown(&self) -> bool {
+        signed_transaction(&self.state).is_some()
+    }
+
+    /// Why paying failed in the last run, if paying again would fail the same way. ant-core's own
+    /// error does not always tell, e.g. if other chunks of the batch were already stored.
+    pub fn payment_refusal(&self) -> Option<String> {
+        self.journal.refusal.lock().unwrap().clone()
+    }
+
     /// Deletes the saved progress, once nothing paid for is left to store.
     pub async fn finish(self) {
         self.journal.remove().await;
@@ -65,11 +77,12 @@ struct BatchJournal {
     id: String,
     addresses: Vec<XorName>,
     paid: Mutex<HashSet<XorName>>,
+    refusal: Mutex<Option<String>>,
 }
 
 impl BatchJournal {
     fn new(store: Arc<QueueStore>, addresses: Vec<XorName>) -> Self {
-        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Mutex::new(HashSet::new()) }
+        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Mutex::new(HashSet::new()), refusal: Mutex::new(None) }
     }
 
     async fn save(&self, state: &UploadState) -> Result<(), String> {
@@ -93,12 +106,18 @@ impl BatchJournal {
                 && state.pending_payment.as_ref().is_some_and(|payment| payment.addresses.contains(address)))
     }
 
+    /// A payment error that trying again would not fix.
+    fn refuse(&self, reason: String) -> Error {
+        *self.refusal.lock().unwrap() = Some(reason.clone());
+        Error::Payment(reason)
+    }
+
     /// Pays for `plans`, or follows up the payment already signed for them.
     async fn pay(&self, chain: &impl PaymentChain, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
         let paid_before = plans.iter().find(|plan| self.paid.lock().unwrap().contains(&plan.address));
         if let (Some(plan), None) = (paid_before, signed_transaction(state)) {
             // ant-core would pay again for a chunk whose payment is too old to use
-            return Err(Error::Payment(format!(
+            return Err(self.refuse(format!(
                 "chunk [{}] was already paid for, but too long ago to store: not paying again", hex::encode(plan.address))));
         }
 
@@ -106,7 +125,7 @@ impl BatchJournal {
         let receipt = settle(chain, &quote_payment(plans), &mut transaction).await.map_err(|error| match error {
             // classed as a transient error by `CommandError::before_payment`
             PaymentError::NotPaid { reason, retry: true } => Error::Network(format!("not paid: {}", reason)),
-            PaymentError::NotPaid { reason, .. } => Error::Payment(format!("not paid: {}", reason)),
+            PaymentError::NotPaid { reason, .. } => self.refuse(format!("not paid: {}", reason)),
             PaymentError::Unknown(reason) => Error::Payment(format!("payment outcome not known yet: {}", reason)),
         })?;
         info!("paid for [{}] chunks in transaction [{}] ({} atto)", plans.len(), receipt.transaction_hash, receipt.amount);
@@ -179,7 +198,7 @@ impl UploadAdapter for JournaledAdapter<'_> {
 
     async fn submit_payment(&self, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
         let wallet = self.client.wallet()
-            .ok_or_else(|| Error::Payment("wallet not configured: cannot pay for chunks".to_string()))?;
+            .ok_or_else(|| self.journal.refuse("wallet not configured: cannot pay for chunks".to_string()))?;
         let _wallet_lock = wallet.lock().await;
         self.journal.pay(wallet.as_ref(), plans, state).await
     }
@@ -191,7 +210,7 @@ impl UploadAdapter for JournaledAdapter<'_> {
     async fn checkpoint(&self, state: &UploadState, _: Option<&UploadPayment>) -> Result<(), Error> {
         match self.journal.save(state).await {
             // about to pay, which is only safe if it can be recorded
-            Err(e) if state.pending_payment.is_some() => Err(Error::Payment(format!("not paid: cannot save the payment: {}", e))),
+            Err(e) if state.pending_payment.is_some() => Err(self.journal.refuse(format!("not paid: cannot save the payment: {}", e))),
             Err(e) => {
                 // anything paid for should still be stored, and the state is also held in memory
                 warn!("cannot save the progress of a chunk batch: {}", e);
@@ -282,10 +301,17 @@ mod tests {
         let chain = FakeChain { prepare_error: Some("no funds".to_string()), ..Default::default() };
         assert!(matches!(journal.pay(&chain, &plans, &mut state).await, Err(Error::Payment(_))));
         assert!(!journal.may_be_paid(&state, &A));
+        assert!(journal.refusal.lock().unwrap().take().is_some_and(|reason| reason.contains("no funds")));
+
+        let mut state = awaiting_payment(&plans);
+        let chain = FakeChain::new(vec![], vec![Ok(PaymentStatus::Reverted)]);
+        assert!(matches!(journal.pay(&chain, &plans, &mut state).await, Err(Error::Payment(_))));
+        assert!(journal.refusal.lock().unwrap().take().is_some(), "each reverted payment costs gas");
 
         let mut state = awaiting_payment(&plans);
         let chain = FakeChain::new(vec![], vec![Ok(PaymentStatus::Replaced { transaction_hash: [1; 32].into() })]);
         assert!(matches!(journal.pay(&chain, &plans, &mut state).await, Err(Error::Network(_))));
+        assert!(journal.refusal.lock().unwrap().is_none());
         assert!(!journal.may_be_paid(&state, &A));
     }
 

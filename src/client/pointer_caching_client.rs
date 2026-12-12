@@ -1,7 +1,10 @@
+use std::future::Future;
+use std::sync::Arc;
 use ant_core::data::{MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, XorName, FINAL_COUNTER};
 use log::{debug, info, warn};
 use mockall::mock;
 use mockall_double::double;
+use tokio::sync::Mutex;
 use crate::client::cache_item::CacheItem;
 #[double]
 use crate::client::CachingClient;
@@ -19,7 +22,12 @@ use crate::error::pointer_error::PointerError;
 #[derive(Clone)]
 pub struct PointerCachingClient {
     caching_client: CachingClient,
+    /// Held while a pointer is signed, queued and cached, so that writes to the same pointer are
+    /// queued in the order they were signed. Pointers share a lock by address.
+    write_locks: Arc<Vec<Mutex<()>>>,
 }
+
+const WRITE_LOCKS: usize = 64;
 
 mock! {
     pub PointerCachingClient {
@@ -56,7 +64,22 @@ mock! {
 
 impl PointerCachingClient {
     pub fn new(caching_client: CachingClient) -> Self {
-        Self { caching_client }
+        Self { caching_client, write_locks: Arc::new((0..WRITE_LOCKS).map(|_| Mutex::new(())).collect()) }
+    }
+
+    /// Runs `write` while holding the write lock of the pointer at `address`. It is not stopped part
+    /// way if the caller goes away (e.g. the client disconnects), as the pointer could then be
+    /// queued but not cached, or overtaken by the next write.
+    async fn write_in_order<F>(&self, address: XorName, write: impl FnOnce(Self) -> F) -> Result<Pointer, PointerError>
+    where
+        F: Future<Output = Result<Pointer, PointerError>> + Send + 'static,
+    {
+        let locks = self.write_locks.clone();
+        let write = write(self.clone());
+        tokio::spawn(async move {
+            let _write_lock = locks[address[0] as usize % WRITE_LOCKS].lock().await;
+            write.await
+        }).await.unwrap_or_else(|e| Err(UpdateError::Command(e.to_string()).into()))
     }
 
     /// Signs a new pointer (counter 0) and caches it. For network store type, a command is
@@ -68,17 +91,21 @@ impl PointerCachingClient {
         target: PointerTarget,
         store_type: StoreType,
     ) -> Result<Pointer, PointerError> {
-        let pointer = Pointer::create(secret_key, owner, target)
-            .map_err(|e| CreateError::InvalidData(format!("cannot sign pointer: {}", e)))?;
-        self.cache_pointer(&pointer, &store_type);
+        let (secret_key, owner) = (secret_key.clone(), owner.clone());
+        self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
+            let pointer = Pointer::create(&secret_key, &owner, target)
+                .map_err(|e| CreateError::InvalidData(format!("cannot sign pointer: {}", e)))?;
 
-        if store_type == StoreType::Network {
-            let command = Box::new(
-                CreatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
-            );
-            self.caching_client.send_create_command(command).await?;
-        }
-        Ok(pointer)
+            if store_type == StoreType::Network {
+                let command = Box::new(
+                    CreatePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
+                );
+                client.caching_client.send_create_command(command).await?;
+            }
+            // only once the write is accepted, so a refused one is not served
+            client.cache_pointer(&pointer, &store_type);
+            Ok(pointer)
+        }).await
     }
 
     /// Signs the next state of a pointer from the currently known record (or a new record if
@@ -91,22 +118,26 @@ impl PointerCachingClient {
         target: PointerTarget,
         store_type: StoreType,
     ) -> Result<Pointer, PointerError> {
-        let address = ant_core::data::pointer_address(owner);
-        let pointer = match self.pointer_get(&address).await {
-            Ok(current) => current.update(secret_key, target)
-                .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer update: {}", e)))?,
-            Err(_) => Pointer::create(secret_key, owner, target)
-                .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer: {}", e)))?,
-        };
-        self.cache_pointer(&pointer, &store_type);
+        let (secret_key, owner) = (secret_key.clone(), owner.clone());
+        self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
+            let address = ant_core::data::pointer_address(&owner);
+            let pointer = match client.pointer_get(&address).await {
+                Ok(current) => current.update(&secret_key, target)
+                    .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer update: {}", e)))?,
+                Err(_) => Pointer::create(&secret_key, &owner, target)
+                    .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer: {}", e)))?,
+            };
 
-        if store_type == StoreType::Network {
-            let command = Box::new(
-                UpdatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
-            );
-            self.caching_client.send_update_command(command).await?;
-        }
-        Ok(pointer)
+            if store_type == StoreType::Network {
+                let command = Box::new(
+                    UpdatePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
+                );
+                client.caching_client.send_update_command(command).await?;
+            }
+            // only once the write is accepted, so a refused one is not served
+            client.cache_pointer(&pointer, &store_type);
+            Ok(pointer)
+        }).await
     }
 
     /// Signs the final state of a pointer (counter `FINAL_COUNTER`), after which it can never
@@ -120,22 +151,26 @@ impl PointerCachingClient {
         target: PointerTarget,
         store_type: StoreType,
     ) -> Result<Pointer, PointerError> {
-        let address = ant_core::data::pointer_address(owner);
-        if let Ok(current) = self.pointer_get(&address).await && current.is_terminal() {
-            return Err(UpdateError::InvalidData(format!(
-                "pointer [{}] is already final and can never change", hex::encode(address))).into());
-        }
-        let pointer = Pointer::sign(secret_key, owner, FINAL_COUNTER, target)
-            .map_err(|e| UpdateError::InvalidData(format!("cannot sign final pointer: {}", e)))?;
-        self.cache_pointer(&pointer, &store_type);
+        let (secret_key, owner) = (secret_key.clone(), owner.clone());
+        self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
+            let address = ant_core::data::pointer_address(&owner);
+            if let Ok(current) = client.pointer_get(&address).await && current.is_terminal() {
+                return Err(UpdateError::InvalidData(format!(
+                    "pointer [{}] is already final and can never change", hex::encode(address))).into());
+            }
+            let pointer = Pointer::sign(&secret_key, &owner, FINAL_COUNTER, target)
+                .map_err(|e| UpdateError::InvalidData(format!("cannot sign final pointer: {}", e)))?;
 
-        if store_type == StoreType::Network {
-            let command = Box::new(
-                FinalizePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
-            );
-            self.caching_client.send_update_command(command).await?;
-        }
-        Ok(pointer)
+            if store_type == StoreType::Network {
+                let command = Box::new(
+                    FinalizePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
+                );
+                client.caching_client.send_update_command(command).await?;
+            }
+            // only once the write is accepted, so a refused one is not served
+            client.cache_pointer(&pointer, &store_type);
+            Ok(pointer)
+        }).await
     }
 
     fn cache_pointer(&self, pointer: &Pointer, store_type: &StoreType) {
@@ -251,5 +286,96 @@ impl PointerCachingClient {
             }
         }).await?;
         Ok(rmp_serde::from_slice(cache_entry.value())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+    use actix_web::web::Data;
+    use ant_core::data::{ml_dsa_65, EvmNetwork, PointerTargetKind};
+    use clap::Parser;
+    use foyer::{HybridCache, HybridCacheBuilder};
+    use crate::client::client_harness::ClientHarness;
+    use crate::client::MockCachingClient;
+    use crate::client::queue_store::QueueStore;
+    use crate::config::anttp_config::AntTpConfig;
+
+    type Targets = Arc<StdMutex<Vec<String>>>;
+
+    /// A caching client that records the targets of queued pointers, or refuses them all. The
+    /// first command takes longer to queue than the others.
+    fn caching_client(cache: Data<HybridCache<String, Vec<u8>>>, queued: Targets, refuse: bool) -> MockCachingClient {
+        let config = AntTpConfig::parse_from(&["anttp"]);
+        let store = Arc::new(QueueStore::open("unused"));
+        let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config.clone(), store.clone())));
+        let mut client = MockCachingClient::default();
+        client.expect_get_hybrid_cache().return_const(cache.clone());
+        client.expect_get_queue_store().return_const(store);
+        client.expect_get_client_harness().return_const(harness);
+        client.expect_get_ant_tp_config().return_const(config);
+        let targets = queued.clone();
+        client.expect_send_update_command().returning(move |command| {
+            if refuse {
+                return Err(UpdateError::TemporaryStorage("disk full".to_string()));
+            }
+            if targets.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            targets.lock().unwrap().push(command.properties()["target"].clone());
+            Ok(())
+        });
+        client.expect_clone().returning(move || caching_client(cache.clone(), queued.clone(), refuse));
+        client
+    }
+
+    async fn pointer_client(refuse: bool) -> (PointerCachingClient, Targets) {
+        let cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
+        let queued = Targets::default();
+        (PointerCachingClient::new(caching_client(cache, queued.clone(), refuse)), queued)
+    }
+
+    fn target(byte: u8) -> PointerTarget {
+        PointerTarget::new(PointerTargetKind::Chunk, [byte; 32])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_writes_to_a_pointer_are_queued_in_the_order_they_are_signed() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let (client, queued) = pointer_client(false).await;
+        client.pointer_create(&secret_key, &owner, target(0), StoreType::Memory).await.unwrap();
+
+        let mut writes = vec![];
+        for byte in 1..=8 {
+            let (client, secret_key, owner) = (client.clone(), secret_key.clone(), owner.clone());
+            writes.push(tokio::spawn(async move {
+                client.pointer_update(&secret_key, &owner, target(byte), StoreType::Network).await.unwrap()
+            }));
+        }
+        let mut pointers = vec![];
+        for write in writes {
+            pointers.push(write.await.unwrap());
+        }
+
+        pointers.sort_by_key(|pointer| pointer.counter());
+        let signed: Vec<(u64, String)> = pointers.iter().map(|pointer| (pointer.counter(), hex::encode(pointer.target().address))).collect();
+        let expected: Vec<(u64, String)> = (1..=8).zip(queued.lock().unwrap().iter().cloned()).collect();
+        assert_eq!(signed, expected, "each write must follow on from the one queued before it");
+        let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
+        assert_eq!(cached.counter(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_refused_write_is_not_served() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let (client, _) = pointer_client(true).await;
+        client.pointer_create(&secret_key, &owner, target(0), StoreType::Memory).await.unwrap();
+
+        assert!(client.pointer_finalize(&secret_key, &owner, target(1), StoreType::Network).await.is_err());
+        let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
+        assert_eq!(cached.target().address, [0; 32]);
+        assert!(!cached.is_terminal());
     }
 }

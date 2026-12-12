@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use evmlib::wallet::journal::{PaymentReceipt, PaymentRequest, PaymentStatus, SignedPayment};
 use evmlib::wallet::Wallet;
 use log::{debug, warn};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
 
 /// How long to wait for a payment to be confirmed before giving up for now.
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -15,6 +15,36 @@ const CONFIRMATION_INTERVAL: Duration = Duration::from_secs(1);
 /// Storers refuse quotes over 24 hours old. A payment is not sent when its quotes are within 5
 /// minutes of that, which leaves time to store what it pays for.
 const MAX_QUOTE_AGE: Duration = Duration::from_secs(24 * 60 * 60 - 5 * 60);
+
+/// How long to keep following up a payment whose outcome is not known. A payment that another
+/// transaction took the place of is only known to have failed once the chain is final, which
+/// takes about 15 minutes or more on Arbitrum.
+const FINALITY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// The longest wait between follow-ups of a payment whose outcome is not known.
+const MAX_FOLLOW_UP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Spaces out the follow-ups of a payment whose outcome is not known.
+pub struct FollowUps {
+    deadline: Instant,
+    count: u64,
+}
+
+impl FollowUps {
+    pub fn new() -> Self {
+        Self { deadline: Instant::now() + FINALITY_TIMEOUT, count: 0 }
+    }
+
+    /// Waits until the next follow-up is due. Returns false once it is time to give up for now.
+    pub async fn wait(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        self.count += 1;
+        sleep(Duration::from_secs(self.count * self.count).min(MAX_FOLLOW_UP_INTERVAL)).await;
+        true
+    }
+}
 
 /// Where a payment's signed transaction is saved, so a payment that may have been made is
 /// followed up rather than made again.
@@ -391,6 +421,19 @@ pub mod tests {
         let result = settle(&chain, &request(), &mut journal).await;
         assert_eq!(result.unwrap_err(), PaymentError::NotPaid { reason: "no funds".to_string(), retry: false });
         assert!(journal.transaction.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_follow_ups_outlast_finality_but_end() {
+        let started = Instant::now();
+        let mut follow_ups = FollowUps::new();
+        let mut count = 0;
+        while follow_ups.wait().await {
+            count += 1;
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= FINALITY_TIMEOUT && elapsed <= FINALITY_TIMEOUT + MAX_FOLLOW_UP_INTERVAL);
+        assert!(count < 100, "[{}] follow-ups is too many", count);
     }
 
     #[test]

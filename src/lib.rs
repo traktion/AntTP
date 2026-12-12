@@ -168,6 +168,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     };
 
     let queue_store = Arc::new(QueueStore::open(&ant_tp_config.queue_directory));
+    if !ant_tp_config.uploads_disabled && let Err(e) = queue_store.check_writable() {
+        log::error!("Cannot write to the queue directory [{}], so network writes will be refused: {}. Set a writable one with --queue-directory",
+            ant_tp_config.queue_directory, e);
+    }
     let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone(), queue_store.clone())));
 
     let evm_wallet_data = if !wallet_private_key.is_empty() {

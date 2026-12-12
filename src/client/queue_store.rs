@@ -113,13 +113,19 @@ pub struct QueueStore {
 }
 
 impl QueueStore {
-    /// Uses `directory`, which is only created once something is queued. Chunks that commands
+    /// Uses `directory`, which is only created when it is first written to. Chunks that commands
     /// left by an earlier run still need are kept.
     pub fn open(directory: impl Into<PathBuf>) -> Self {
         let store = Self { directory: directory.into(), chunks: Mutex::new(HashMap::new()) };
-        let commands = store.commands();
+        let (commands, unreadable) = store.records::<SavedCommand>(COMMANDS);
         {
             let mut held = store.chunks.lock().unwrap();
+            if unreadable {
+                // any chunk may belong to a command that cannot be read, so keep them all
+                for address in store.saved_chunks() {
+                    held.insert(address, HeldChunk { holders: 1, saved: true });
+                }
+            }
             for address in commands.iter().flat_map(SavedCommand::chunks) {
                 let chunk = held.entry(address).or_default();
                 chunk.holders += 1;
@@ -135,14 +141,35 @@ impl QueueStore {
 
     /// The saved commands, oldest first. Unreadable ones are left on disk and skipped.
     pub fn commands(&self) -> Vec<SavedCommand> {
-        let mut commands: Vec<SavedCommand> = self.records(COMMANDS);
+        let (mut commands, _) = self.records::<SavedCommand>(COMMANDS);
         commands.sort_by_key(|command| command.order);
         commands
     }
 
     /// The saved chunk batches, in no particular order. Unreadable ones are left on disk and skipped.
     pub fn batches(&self) -> Vec<SavedBatch> {
-        self.records(BATCHES)
+        self.records(BATCHES).0
+    }
+
+    /// Creates the queue directory and checks that it can be written to.
+    pub fn check_writable(&self) -> io::Result<()> {
+        for kind in [CHUNKS, COMMANDS, BATCHES] {
+            let directory = self.create_directory(kind)?;
+            tempfile::NamedTempFile::new_in(directory)?.write_all(b"check")?;
+        }
+        Ok(())
+    }
+
+    /// The addresses of the chunks on disk.
+    fn saved_chunks(&self) -> Vec<XorName> {
+        let Ok(entries) = fs::read_dir(self.directory.join(CHUNKS)) else { return vec![] };
+        entries.flatten()
+            .filter_map(|entry| {
+                let mut address = XorName::default();
+                hex::decode_to_slice(entry.file_name().to_str()?, &mut address).ok()?;
+                Some(address)
+            })
+            .collect()
     }
 
     /// Saves a command and the chunks it needs. Once this returns, the command survives a crash.
@@ -246,17 +273,31 @@ impl QueueStore {
         remove_file(&self.record_path(kind, id));
     }
 
-    fn records<T: DeserializeOwned>(&self, kind: &str) -> Vec<T> {
-        let Ok(entries) = fs::read_dir(self.directory.join(kind)) else { return vec![] };
-        entries.flatten()
+    /// The records that can be read, and whether there are any that cannot.
+    fn records<T: DeserializeOwned>(&self, kind: &str) -> (Vec<T>, bool) {
+        let directory = self.directory.join(kind);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (vec![], false),
+            Err(e) => {
+                warn!("cannot list queued writes in [{}]: {}", directory.display(), e);
+                return (vec![], true);
+            }
+        };
+        let mut unreadable = false;
+        let records = entries.flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|extension| extension == "record"))
             .filter_map(|path| {
                 let record = fs::read(&path).map_err(|e| e.to_string())
                     .and_then(|content| rmp_serde::from_slice(&content).map_err(|e| e.to_string()));
-                record.inspect_err(|e| warn!("cannot read queued write [{}]: {}", path.display(), e)).ok()
+                record.inspect_err(|e| {
+                    unreadable = true;
+                    warn!("cannot read queued write [{}]: {}", path.display(), e);
+                }).ok()
             })
-            .collect()
+            .collect();
+        (records, unreadable)
     }
 
     fn create_directory(&self, kind: &str) -> io::Result<PathBuf> {
@@ -368,6 +409,31 @@ mod tests {
 
         assert_eq!(QueueStore::open(directory.path()).commands().len(), 1);
         assert!(broken.exists());
+    }
+
+    #[test]
+    fn test_chunks_are_not_deleted_while_a_command_cannot_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let paid = upload(1, &[chunk(1), chunk(2)]);
+        let store = QueueStore::open(directory.path());
+        store.add_command(&paid, &[chunk(1), chunk(2)]).unwrap();
+        fs::write(store.record_path(COMMANDS, &paid.id), b"from another version").unwrap();
+
+        let store = QueueStore::open(directory.path());
+        let shares_chunk = upload(2, &[chunk(1), chunk(3)]);
+        store.add_command(&shares_chunk, &[chunk(1), chunk(3)]).unwrap();
+        store.remove_command(&shares_chunk);
+        assert!(store.chunk_path(&chunk(1).address).exists(), "may be needed by the unreadable command");
+        assert!(!store.chunk_path(&chunk(3).address).exists(), "only needed by the finished command");
+    }
+
+    #[test]
+    fn test_check_writable() {
+        let parent = tempfile::tempdir().unwrap();
+        assert!(QueueStore::open(parent.path().join("new").join("queue")).check_writable().is_ok());
+        let file = parent.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(QueueStore::open(file.join("queue")).check_writable().is_err());
     }
 
     #[test]

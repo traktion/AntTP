@@ -48,16 +48,17 @@ impl PublicDataCachingClient {
         store_type: StoreType,
     ) -> Result<XorName, PublicDataError> {
         let (data_address, chunks) = Self::encrypt_public_data(data).await?;
+        if store_type == StoreType::Network {
+            let command = Box::new(
+                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks.clone(), self.caching_client.get_queue_store().clone())
+            );
+            self.caching_client.send_create_command(command).await?;
+        }
+        // only once the write is accepted, so a refused one is not served
         for chunk in &chunks {
             let chunk_address = hex::encode(chunk.address);
             info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
             self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
-        }
-        if store_type == StoreType::Network {
-            let command = Box::new(
-                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks, self.caching_client.get_queue_store().clone())
-            );
-            self.caching_client.send_create_command(command).await?;
         }
         Ok(data_address)
     }

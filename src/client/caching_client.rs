@@ -61,6 +61,30 @@ impl Job for CachingClient {
     }
 }
 
+/// Why a command was not queued.
+enum QueueError {
+    Save(std::io::Error),
+    Stopped(String),
+}
+
+impl From<QueueError> for CreateError {
+    fn from(value: QueueError) -> Self {
+        match value {
+            QueueError::Save(e) => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            QueueError::Stopped(e) => Self::Command(e),
+        }
+    }
+}
+
+impl From<QueueError> for UpdateError {
+    fn from(value: QueueError) -> Self {
+        match value {
+            QueueError::Save(e) => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            QueueError::Stopped(e) => Self::Command(e),
+        }
+    }
+}
+
 impl CachingClient {
 
     pub fn new(client_harness: Data<tokio::sync::Mutex<ClientHarness>>, ant_tp_config: AntTpConfig,
@@ -97,20 +121,30 @@ impl CachingClient {
         }
     }
 
-    /// Saves the command to disk, so that once the write is accepted, it is not lost.
-    async fn save(command: Box<dyn Command>) -> std::io::Result<Box<dyn Command>> {
-        tokio::task::spawn_blocking(move || command.save().map(|_| command)).await?
-            .map_err(|e| std::io::Error::new(e.kind(), format!("cannot save the queued write: {}", e)))
+    /// Saves a command to disk and queues it. Either both happen or neither does, even if the
+    /// caller goes away meanwhile (e.g. the client disconnects).
+    async fn save_and_queue(&self, command: Box<dyn Command>) -> Result<(), QueueError> {
+        // waits for room first, so that nothing is saved if the caller gives up
+        let slot = self.command_executor.get_ref().clone().reserve_owned().await
+            .map_err(|e| QueueError::Stopped(e.to_string()))?;
+        // not cancelled along with the caller
+        tokio::spawn(async move {
+            let (command, saved) = tokio::task::spawn_blocking(move || {
+                let saved = command.save();
+                (command, saved)
+            }).await.map_err(|e| QueueError::Save(e.into()))?;
+            saved.map_err(QueueError::Save)?;
+            slot.send(command);
+            Ok(())
+        }).await.map_err(|e| QueueError::Save(e.into()))?
     }
 
     pub async fn send_create_command(&self, command: Box<dyn Command>) -> Result<(), CreateError> {
-        let command = Self::save(command).await?;
-        Ok(self.command_executor.send(command).await?)
+        Ok(self.save_and_queue(command).await?)
     }
 
     pub async fn send_update_command(&self, command: Box<dyn Command>) -> Result<(), UpdateError> {
-        let command = Self::save(command).await?;
-        Ok(self.command_executor.send(command).await?)
+        Ok(self.save_and_queue(command).await?)
     }
 
     pub async fn send_get_command(&self, command: Box<dyn Command>) -> Result<(), GetError> {
@@ -180,6 +214,65 @@ mod tests {
         );
 
         assert!(cache_path.exists());
+    }
+
+    /// Takes a while to save, and counts how often it was.
+    struct SlowCommand {
+        saves: Arc<std::sync::atomic::AtomicUsize>,
+        can_save: bool,
+    }
+
+    #[async_trait]
+    impl Command for SlowCommand {
+        async fn execute(&self) -> Result<(), crate::client::command::error::CommandError> { Ok(()) }
+        fn action_hash(&self) -> Vec<u8> { vec![] }
+        fn id(&self) -> u128 { 0 }
+        fn save(&self) -> std::io::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.can_save { Ok(()) } else { Err(std::io::Error::other("disk full")) }
+        }
+    }
+
+    /// A caching client with room for one command.
+    async fn caching_client(directory: &tempfile::TempDir) -> (CachingClient, mpsc::Receiver<Box<dyn Command>>) {
+        let cache_dir = directory.path().join("cache").to_string_lossy().into_owned();
+        let config = AntTpConfig::parse_from(&["anttp", "--map-cache-directory", &cache_dir]);
+        let queue_store = Arc::new(QueueStore::open(directory.path().join("queue")));
+        let client_harness = Data::new(tokio::sync::Mutex::new(ClientHarness::new(ArbitrumOne, config.clone(), queue_store.clone())));
+        let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
+        let (sender, receiver) = mpsc::channel(1);
+        (CachingClient::new(client_harness, config, hybrid_cache, Data::new(sender), queue_store), receiver)
+    }
+
+    #[tokio::test]
+    async fn test_command_is_saved_and_queued_together_if_the_caller_goes_away() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::time::Duration;
+        let directory = tempdir().unwrap();
+        let (client, mut receiver) = caching_client(&directory).await;
+        let saves = Arc::new(AtomicUsize::new(0));
+        let command = || Box::new(SlowCommand { saves: saves.clone(), can_save: true });
+
+        // gives up while saving: the command is still queued
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.send_create_command(command())).await.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((saves.load(SeqCst), receiver.len()), (1, 1));
+
+        // gives up while the queue is full: the command is neither saved nor queued
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.send_create_command(command())).await.is_err());
+        receiver.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((saves.load(SeqCst), receiver.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_command_that_cannot_be_saved_is_refused() {
+        let directory = tempdir().unwrap();
+        let (client, receiver) = caching_client(&directory).await;
+        let command = Box::new(SlowCommand { saves: Default::default(), can_save: false });
+        assert!(matches!(client.send_create_command(command).await, Err(CreateError::TemporaryStorage(_))));
+        assert_eq!(receiver.len(), 0);
     }
 
     #[tokio::test]

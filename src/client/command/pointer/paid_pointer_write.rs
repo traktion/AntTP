@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use evmlib::wallet::journal::SignedPayment;
 use log::{debug, info, warn};
 use crate::client::command::error::CommandError;
-use crate::client::payment_journal::{quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
+use crate::client::payment_journal::{FollowUps, quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
 use crate::client::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
 
 /// Pays for and stores a signed pointer in steps, saving each one to the queue store, so the
@@ -40,11 +40,12 @@ impl PaidPointerWrite {
         self.queue_store.add_command(&self.command, &[])
     }
 
-    /// Deletes the write from disk, unless it failed for now after paying, or possibly paying.
+    /// Deletes the write from disk, unless it failed after paying, or possibly paying. A write that
+    /// can never be stored must be abandoned first (see [`Self::abandon`]).
     pub fn finished(&self, error: Option<&CommandError>) {
         let may_be_paid = self.payment().is_some_and(|payment| payment.transaction.is_some());
         match error {
-            Some(CommandError::Recoverable(_) | CommandError::Unresolved(_)) if may_be_paid =>
+            Some(_) if may_be_paid =>
                 warn!("pointer write [{}] is paid for, or may be, but is not stored: keeping it on disk", self.command.id),
             _ => self.queue_store.remove_command(&self.command),
         }
@@ -71,41 +72,74 @@ impl PaidPointerWrite {
             None => {
                 let wallet = client.wallet()
                     .ok_or_else(|| CommandError::Unrecoverable("wallet not configured: cannot pay for pointer".to_string()))?;
-                let _wallet_lock = wallet.lock().await;
-                self.pay(wallet.as_ref()).await?
+                self.pay_and_follow_up(wallet.as_ref(), || wallet.lock()).await?
             }
         };
         if paid_proof_has_expired(&proof, SystemTime::now()) == Some(true) {
+            self.abandon();
             return Err(CommandError::Unrecoverable("pointer was paid for too long ago to store: not paying again".to_string()));
         }
 
         let record = self.pointer.lock().unwrap().record.clone();
         let record = Pointer::from_bytes(&record)
             .map_err(|e| CommandError::Unrecoverable(format!("cannot read signed pointer: {}", e)))?;
-        client.pointer_put_paid(&record, proof).await.map_err(Self::store_error)?;
+        client.pointer_put_paid(&record, proof).await.map_err(|error| {
+            let error = Self::store_error(error);
+            if matches!(error, CommandError::Unrecoverable(_)) {
+                self.abandon();
+            }
+            error
+        })?;
         debug!("pointer [{}] stored", hex::encode(record.address()));
         Ok(())
     }
 
+    /// Pays for the quoted record, and keeps following the payment up until its outcome is known.
+    /// `lock` takes the wallet lock, which is not held between follow-ups.
+    async fn pay_and_follow_up<G, F: Future<Output = G>>(&self, chain: &impl PaymentChain, lock: impl Fn() -> F) -> Result<Vec<u8>, CommandError> {
+        let mut follow_ups = FollowUps::new();
+        loop {
+            let result = {
+                let _wallet_lock = lock().await;
+                self.pay(chain).await
+            };
+            match result {
+                Err(CommandError::Unresolved(reason)) => {
+                    warn!("{} (checking again)", reason);
+                    if !follow_ups.wait().await {
+                        return Err(CommandError::Unresolved(reason));
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Gives up on a payment for a record that can never be stored.
+    fn abandon(&self) {
+        self.pointer.lock().unwrap().payment = None;
+    }
+
     /// Pays for the quoted record, or follows up the payment already signed for it. Returns the
-    /// proof of payment. The caller must hold the wallet lock.
+    /// proof of payment, or an unresolved error if it is not known yet whether the payment was made.
+    /// The caller must hold the wallet lock.
     async fn pay(&self, chain: &impl PaymentChain) -> Result<Vec<u8>, CommandError> {
         let plan = self.payment().ok_or_else(|| CommandError::Recoverable("pointer is not quoted".to_string()))?.plan;
         let plans = std::slice::from_ref(&plan);
         let receipt = settle(chain, &quote_payment(plans), &mut PointerJournal(self)).await.map_err(|error| match error {
             PaymentError::NotPaid { reason, retry } => {
                 // start over, as the record may be out of date by the next attempt
-                self.pointer.lock().unwrap().payment = None;
+                self.abandon();
                 let message = format!("pointer not paid for: {}", reason);
                 if retry { CommandError::Recoverable(message) } else { CommandError::Unrecoverable(message) }
             }
-            PaymentError::Unknown(reason) => CommandError::Recoverable(format!("pointer payment outcome not known yet: {}", reason)),
+            PaymentError::Unknown(reason) => CommandError::Unresolved(format!("pointer payment outcome not known yet: {}", reason)),
         })?;
         info!("paid for pointer state [{}] in transaction [{}] ({} atto)", hex::encode(plan.address), receipt.transaction_hash, receipt.amount);
 
         let transactions: HashMap<_, _> = plan.payment.quotes.iter().map(|quote| (quote.quote_hash, receipt.transaction_hash)).collect();
         let proof = plan.proof(&transactions)
-            .map_err(|error| CommandError::Unresolved(format!("cannot build pointer payment proof: {}", error)))?;
+            .map_err(|error| CommandError::Unrecoverable(format!("cannot build pointer payment proof: {}", error)))?;
         if let Some(payment) = &mut self.pointer.lock().unwrap().payment {
             payment.proof = Some(proof.clone());
         }
@@ -127,15 +161,20 @@ impl PaidPointerWrite {
     }
 
     /// Classifies an error from storing an already paid record. A retry reuses the proof, so
-    /// transient failures are retried; anything definite (e.g. the pointer moved past this
-    /// state, or the payment was refused) would fail the same way again.
+    /// transient failures are retried. Only a pointer that moved past this state can never be
+    /// stored; after any other error, the write is kept as the proof may still be of use.
     fn store_error(error: Error) -> CommandError {
         match error {
             Error::Network(_)
             | Error::Timeout(_)
             | Error::InsufficientPeers(_)
-            | Error::CloseGroupShortfall(_) => CommandError::Recoverable(error.to_string()),
-            _ => CommandError::Unrecoverable(error.to_string()),
+            | Error::CloseGroupShortfall(_)
+            // a node's own condition, e.g. a full disk
+            | Error::RemotePut { .. } => CommandError::Recoverable(error.to_string()),
+            Error::PointerFinal(_)
+            | Error::PointerForked(_)
+            | Error::InvalidData(_) => CommandError::Unrecoverable(error.to_string()),
+            _ => CommandError::Unresolved(error.to_string()),
         }
     }
 }
@@ -165,6 +204,7 @@ impl PaymentJournal for PointerJournal<'_> {
 mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
+    use evmlib::wallet::journal::PaymentStatus;
     use crate::client::payment_journal::tests::{confirmed, plan, FakeChain};
 
     fn pointer() -> Pointer {
@@ -220,15 +260,46 @@ mod tests {
         let chain = FakeChain::new(vec![Err("connection reset")], vec![confirmed(30)]);
 
         let error = write.pay(&chain).await.unwrap_err();
-        assert!(matches!(error, CommandError::Recoverable(_)));
+        assert!(matches!(error, CommandError::Unresolved(_)));
         assert!(saved_pointer(&store).payment.unwrap().transaction.is_some());
         // giving up must not lose track of the payment
         write.finished(Some(&error));
+        assert_eq!(store.commands().len(), 1);
+        // whatever the last error was, e.g. failing to connect
+        write.finished(Some(&CommandError::Unrecoverable("no bootstrap peers".to_string())));
         assert_eq!(store.commands().len(), 1);
 
         assert!(write.pay(&chain).await.is_ok());
         assert_eq!(*chain.prepared.lock().unwrap(), 1, "must not sign a second payment");
         write.finished(None);
+        assert!(store.commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_used_nonce_is_followed_up_until_the_outcome_is_final() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path()));
+        let write = quoted_write(&store);
+        // the payment took a nonce that was already used: not known to be unpaid until that is final
+        let chain = FakeChain::new(
+            vec![Err("nonce too low"), Err("nonce too low"), Err("nonce too low")],
+            vec![Ok(PaymentStatus::Pending), Ok(PaymentStatus::Pending), Ok(PaymentStatus::Replaced { transaction_hash: [1; 32].into() })],
+        );
+        tokio::time::pause();
+        let error = write.pay_and_follow_up(&chain, || async {}).await.unwrap_err();
+        assert!(matches!(error, CommandError::Recoverable(_)), "safe to start over: {:?}", error);
+        assert_eq!(chain.broadcast_numbers(), vec![1, 1, 1], "must only send the first payment");
+        assert!(write.payment().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pointer_that_can_never_be_stored_is_not_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path()));
+        let write = quoted_write(&store);
+        write.pay(&FakeChain::new(vec![], vec![confirmed(30)])).await.unwrap();
+        write.abandon();
+        write.finished(Some(&CommandError::Unrecoverable("moved".to_string())));
         assert!(store.commands().is_empty());
     }
 
@@ -263,10 +334,11 @@ mod tests {
         for error in [
             Error::PointerFinal("final".to_string()),
             Error::PointerForked("forked".to_string()),
-            Error::Payment("refused".to_string()),
-            Error::InvalidData("bad".to_string()),
+            Error::InvalidData("moved".to_string()),
         ] {
             assert!(matches!(PaidPointerWrite::store_error(error), CommandError::Unrecoverable(_)));
         }
+        let refused = PaidPointerWrite::store_error(Error::Payment("refused".to_string()));
+        assert!(matches!(refused, CommandError::Unresolved(_)));
     }
 }

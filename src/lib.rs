@@ -19,7 +19,7 @@ use actix_web::{middleware, middleware::Logger, web, App, HttpServer};
 use ant_core::data::Wallet;
 use autonomi::Network;*/
 use config::anttp_config::AntTpConfig;
-use log::info;
+use log::{error, info};
 use once_cell::sync::Lazy;
 use std::{env, io};
 use std::path::Path;
@@ -583,9 +583,18 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     }
     let builder = memory_builder.storage();
 
-    if app_config.immutable_disk_cache_size > 0 {
-        wipe_if_stale(Path::new(cache_dir.as_str()), CACHE_GENERATION)
-            .expect("Failed to wipe disk cache from another cache generation");
+    // if the check fails, the disk cache may hold bad entries, so run without it
+    let use_disk_cache = app_config.immutable_disk_cache_size > 0
+        && match wipe_if_stale(Path::new(cache_dir.as_str()), CACHE_GENERATION) {
+            Ok(_) => true,
+            Err(e) => {
+                error!("Starting without the disk cache, so data stored with x-store-type 'disk' is only kept in memory. \
+                    Check that AntTP can create, read and delete files in [{}], then restart: {}", cache_dir, e);
+                false
+            }
+        };
+
+    if use_disk_cache {
         let device = FsDeviceBuilder::new(Path::new(cache_dir.as_str()))
             .with_capacity(app_config.immutable_disk_cache_size * 1024 * 1024)
             .build().expect("Failed to build FsDevice");
@@ -790,6 +799,26 @@ mod tests {
         // a cache from before the marker existed
         std::fs::remove_file(&marker).unwrap();
         assert!(!cached_across_restart(cache_dir.path(), "64").await);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_runs_in_memory_when_generation_check_fails() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let foyer_file = cache_dir.path().join("foyer-storage-direct-fs-00000000");
+        std::fs::write(&foyer_file, "cached").unwrap();
+        // a directory in place of the marker can't be read
+        std::fs::create_dir(cache_dir.path().join(".anttp-cache-generation")).unwrap();
+
+        let cache = build_foyer_cache(&AntTpConfig::try_parse_from([
+            "anttp", "--map-cache-directory", cache_dir.path().to_str().unwrap(), "--immutable-disk-cache-size", "64",
+        ]).unwrap()).await;
+        cache.insert("chunk".to_string(), vec![1u8; 1024]);
+        assert!(cache.get("chunk").await.unwrap().is_some());
+        cache.close().await.unwrap();
+
+        // foyer didn't open the directory
+        assert_eq!(std::fs::read_to_string(&foyer_file).unwrap(), "cached");
+        assert_eq!(std::fs::read_dir(cache_dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]

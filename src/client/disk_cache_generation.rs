@@ -19,12 +19,17 @@ const FOYER_FILE_PREFIX: &str = "foyer-storage-direct-fs-";
 /// Deletes foyer's files from `cache_dir`, unless they were written with the given `generation`.
 /// Other files are kept, as the user can choose a directory which holds more than the cache.
 ///
-/// Must be called before foyer opens the directory. Returns the number of files deleted.
+/// Must be called before foyer opens the directory. Returns the number of files deleted. On an
+/// error the directory may still hold stale entries, so it must not be used as a cache.
 pub fn wipe_if_stale(cache_dir: &Path, generation: u32) -> io::Result<usize> {
     let marker_path = cache_dir.join(MARKER_FILE_NAME);
-    // a missing or unreadable marker is stale, which covers caches from before the marker existed
-    let cached_generation = fs::read_to_string(&marker_path).ok()
-        .and_then(|marker| marker.trim().parse::<u32>().ok());
+    let cached_generation = match fs::read_to_string(&marker_path) {
+        Ok(marker) => marker.trim().parse::<u32>().ok(),
+        // a missing or corrupt marker is stale, which covers caches from before the marker existed
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => None,
+        // the cache may be current, so don't delete data which may have no other copy
+        Err(e) => return Err(with_path("read", &marker_path, e)),
+    };
     if cached_generation == Some(generation) {
         return Ok(0);
     }
@@ -34,12 +39,16 @@ pub fn wipe_if_stale(cache_dir: &Path, generation: u32) -> io::Result<usize> {
     for entry in fs::read_dir(cache_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_file() && is_foyer_file(&entry.file_name().to_string_lossy()) {
-            fs::remove_file(entry.path())?;
-            deleted += 1;
+            match fs::remove_file(entry.path()) {
+                Ok(()) => deleted += 1,
+                // another instance starting on the same directory got there first
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(with_path("delete", &entry.path(), e)),
+            }
         }
     }
     // written last, so an interrupted wipe is repeated on the next start
-    fs::write(&marker_path, generation.to_string())?;
+    fs::write(&marker_path, generation.to_string()).map_err(|e| with_path("write", &marker_path, e))?;
 
     if deleted > 0 {
         let old_generation = cached_generation.map_or("unknown".to_string(), |g| g.to_string());
@@ -47,6 +56,10 @@ pub fn wipe_if_stale(cache_dir: &Path, generation: u32) -> io::Result<usize> {
             cache_dir, deleted, old_generation, generation);
     }
     Ok(deleted)
+}
+
+fn with_path(action: &str, path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("failed to {} {:?}: {}", action, path, e))
 }
 
 fn is_foyer_file(file_name: &str) -> bool {
@@ -106,6 +119,17 @@ mod tests {
         assert_wiped(Some(b""));
         assert_wiped(Some(b"two"));
         assert_wiped(Some(&[0xff, 0xfe]));
+    }
+
+    #[test]
+    fn test_failed_marker_read_keeps_cache() {
+        let dir = cache_dir(None);
+        // reading a directory fails with an error other than "not found", even as root
+        fs::create_dir(dir.path().join(MARKER_FILE_NAME)).unwrap();
+
+        let error = wipe_if_stale(dir.path(), 2).unwrap_err();
+        assert!(error.to_string().contains(MARKER_FILE_NAME), "{}", error);
+        assert!(FOYER_FILES.iter().all(|name| dir.path().join(name).exists()));
     }
 
     #[test]

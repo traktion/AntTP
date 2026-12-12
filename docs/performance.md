@@ -106,7 +106,9 @@ sequenceDiagram
 
 The disk cache is kept across restarts and most upgrades. When a release must start from an empty disk cache, for example because an earlier version could cache bad data, AntTP wipes it the first time the new version starts, and logs that it did.
 
-AntTP records the cache's generation in `.anttp-cache-generation` in `--map-cache-directory`. If it is missing, or differs from the generation built into AntTP, the cache files are deleted. Other files in the directory are kept. Nothing is checked or deleted while the disk cache is disabled (`--immutable-disk-cache-size 0`).
+AntTP records the cache's generation in `.anttp-cache-generation` in `--map-cache-directory`. If it is missing or invalid, or differs from the generation built into AntTP, the cache files are deleted. Other files in the directory are kept. Nothing is checked or deleted while the disk cache is disabled (`--immutable-disk-cache-size 0`).
+
+If the check or the wipe fails, for example because AntTP can't delete files in the directory, AntTP logs an error and runs without the disk cache until it is restarted. Data stored with `x-store-type: disk` is then only kept in memory.
 
 A wipe also deletes data stored with `x-store-type: disk`, which has no copy on the network. Keep your own copy of anything you can't recreate.
 

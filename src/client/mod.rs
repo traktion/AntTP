@@ -6,6 +6,7 @@ const ARCHIVE_INDEX_CACHE_KEY: &'static str = "tar";
 pub mod caching_client;
 pub mod cache_item;
 pub mod client_harness;
+pub mod chunk_batcher;
 pub mod chunk_caching_client;
 pub mod pointer_caching_client;
 pub mod archive_caching_client;

@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use actix_web::web::Data;
 use ant_core::data::{ChunkCache, Client, ClientConfig, Error};
 use evmlib::Network;
 use evmlib::wallet::Wallet;
 use log::{debug, info, warn};
+use crate::client::chunk_batcher::ChunkBatcher;
 use crate::config::anttp_config::AntTpConfig;
 
 pub struct ClientHarness {
@@ -11,12 +13,20 @@ pub struct ClientHarness {
     ant_tp_config: AntTpConfig,
     maybe_client: Option<Data<Client>>,
     last_accessed_time: u64,
+    chunk_batcher: Option<Arc<ChunkBatcher>>,
 }
 
 impl ClientHarness {
     pub fn new(network: Network, ant_tp_config: AntTpConfig) -> Self {
         let last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        ClientHarness { network, ant_tp_config, maybe_client: None, last_accessed_time }
+        ClientHarness { network, ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None }
+    }
+
+    /// The batcher gathering chunk writes into batches paid for in one transaction. Started on
+    /// first use, as it needs a running tokio runtime.
+    pub fn chunk_batcher(&mut self) -> Arc<ChunkBatcher> {
+        let batch_size = self.ant_tp_config.chunk_batch_size;
+        self.chunk_batcher.get_or_insert_with(|| Arc::new(ChunkBatcher::start(batch_size))).clone()
     }
 
     pub async fn get_client(&mut self) -> Result<Data<Client>, Error> {

@@ -6,7 +6,7 @@ use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
-use crate::client::command::{lock_wallet, Command, CommandLane};
+use crate::client::command::{Command, CommandLane};
 use crate::client::command::error::CommandError;
 
 pub struct CreateChunkCommand {
@@ -27,15 +27,16 @@ const STRUCT_NAME: &'static str = "CreateChunkCommand";
 #[async_trait]
 impl Command for CreateChunkCommand {    
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await
-            .map_err(CommandError::before_payment)?;
-        let chunk = &self.chunk.clone();
-        let chunk_address_hex = hex::encode(&chunk.address);
+        let (client, batcher) = {
+            let mut client_harness = self.client_harness.get_ref().lock().await;
+            let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
+            (client, client_harness.chunk_batcher())
+        };
+        let chunk_address_hex = hex::encode(self.chunk.address);
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
-        // chunk_put quotes, pays and stores in one call, so only refusals raised before paying
-        // are retried, and the chunk is never paid for twice
-        let _wallet_lock = lock_wallet(&client).await;
-        client.chunk_put(chunk.content.clone()).await.map_err(CommandError::from_paid_call)?;
+        // the chunk joins the next batch, paid for in one transaction; only refusals raised
+        // before paying are retried, so the chunk is never paid for twice
+        batcher.put(client, self.chunk.clone()).await?;
         info!("chunk at address [{}] created successfully", chunk_address_hex);
         Ok(())
     }
@@ -51,8 +52,10 @@ impl Command for CreateChunkCommand {
         self.id
     }
 
+    /// Chunks are content-addressed, so they need no order: they run concurrently, which lets
+    /// the batcher gather them.
     fn lane(&self) -> CommandLane {
-        CommandLane::Keyed(self.chunk.address.to_vec())
+        CommandLane::Unordered
     }
 
     fn name(&self) -> String {

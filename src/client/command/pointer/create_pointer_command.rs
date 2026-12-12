@@ -7,7 +7,8 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{lock_wallet, Command, CommandLane};
+use crate::client::command::{Command, CommandLane};
+use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 
 pub struct CreatePointerCommand {
     id: u128,
@@ -15,12 +16,13 @@ pub struct CreatePointerCommand {
     secret_key: MlDsaSecretKey,
     owner: MlDsaPublicKey,
     target: PointerTarget,
+    write: PaidPointerWrite,
 }
 
 impl CreatePointerCommand {
     pub fn new(client_harness: Data<Mutex<ClientHarness>>, secret_key: MlDsaSecretKey, owner: MlDsaPublicKey, target: PointerTarget) -> Self {
         let id = rand::random::<u128>();
-        Self { id, client_harness, secret_key, owner, target }
+        Self { id, client_harness, secret_key, owner, target, write: PaidPointerWrite::new() }
     }
 
     fn address_hex(&self) -> String {
@@ -37,12 +39,12 @@ impl Command for CreatePointerCommand {
             .map_err(CommandError::before_payment)?;
         let pointer_address_hex = self.address_hex();
         debug!("creating pointer at [{}] async", pointer_address_hex);
-        // signing reads the network before anything is paid, so transient failures are retried
-        let record = client.pointer_sign_create(&self.secret_key, &self.owner, self.target).await
-            .map_err(CommandError::before_payment)?;
-        // payment happens here: only refusals raised before paying are retried
-        let _wallet_lock = lock_wallet(&client).await;
-        client.pointer_put(&record).await.map_err(CommandError::from_paid_call)?;
+        // signing reads the network before anything is paid, so transient failures are retried.
+        // A retry after a paid store fell short reuses the paid record instead of signing again.
+        self.write.put(&client, || async {
+            client.pointer_sign_create(&self.secret_key, &self.owner, self.target).await
+                .map_err(CommandError::before_payment)
+        }).await?;
         info!("pointer at address [{}] created successfully", pointer_address_hex);
         Ok(())
     }

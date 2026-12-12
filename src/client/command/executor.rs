@@ -6,7 +6,7 @@ use actix_web::web::Data;
 use indexmap::IndexMap;
 use log::{debug, error, warn};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::command_details::{CommandDetails, CommandState};
@@ -20,7 +20,9 @@ const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(600);
 /// Runs commands on a number of lanes. Each lane runs its commands one at a time, in the
 /// order they were sent; commands with the same key always share a lane, so their order is
 /// kept. With more than one lane, lane 0 is kept for bulk commands (e.g. whole uploads), so
-/// they do not hold up smaller writes.
+/// they do not hold up smaller writes, and unordered commands (e.g. chunks) run concurrently
+/// on a lane of their own, up to the buffer size at once. With one lane, every command runs
+/// on it, one at a time.
 pub struct Executor {}
 
 struct QueuedCommand {
@@ -92,6 +94,14 @@ impl Executor {
             tokio::spawn(Self::run_lane(lane_index, lane_receiver, executor_map.clone(), buffer_size, pending_keys.clone()));
         }
 
+        let unordered_sender = if lane_count > 1 {
+            let (unordered_sender, unordered_receiver) = channel::<QueuedCommand>(buffer_size);
+            tokio::spawn(Self::run_unordered(unordered_receiver, executor_map.clone(), buffer_size));
+            Some(unordered_sender)
+        } else {
+            None
+        };
+
         // read the queue, insert command details into the executor map and pass each command to its lane
         let (command_queue_sender, mut command_queue_receiver) = channel::<Box<dyn Command>>(buffer_size);
         tokio::spawn(async move {
@@ -103,6 +113,13 @@ impl Executor {
 
                 sequence += 1;
                 let lane = command.lane();
+                if let (CommandLane::Unordered, Some(unordered_sender)) = (&lane, &unordered_sender) {
+                    let command_id = command.id();
+                    if unordered_sender.send(QueuedCommand { sequence, lane, command }).await.is_err() {
+                        error!("unordered command lane has stopped: dropping command [{}]", command_id);
+                    }
+                    continue;
+                }
                 let lane_index = Self::lane_index(&lane, lane_count);
                 pending_keys.add(&lane, sequence);
                 let command_id = command.id();
@@ -120,6 +137,8 @@ impl Executor {
         match lane {
             _ if lane_count == 1 => 0,
             CommandLane::Bulk => 0,
+            // only routed to a numbered lane when there is a single lane
+            CommandLane::Unordered => 0,
             CommandLane::Keyed(key) => {
                 let mut hasher = DefaultHasher::new();
                 key.hash(&mut hasher);
@@ -159,6 +178,26 @@ impl Executor {
                 }
             }
             pending_keys.remove(&lane, sequence);
+        }
+    }
+
+    /// Runs unordered commands concurrently, up to `buffer_size` at once, each with its own
+    /// retries, so commands that batch their work (e.g. chunk uploads) can be gathered.
+    async fn run_unordered(mut receiver: Receiver<QueuedCommand>, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+                           buffer_size: usize) {
+        let permits = Arc::new(Semaphore::new(buffer_size.max(1)));
+        while let Some(QueuedCommand { command, .. }) = receiver.recv().await {
+            let permit = permits.clone().acquire_owned().await.expect("unordered lane permits closed");
+            let executor_map = executor_map.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let command_id = command.id();
+                Self::update_executor_map(&executor_map, buffer_size, command_id, RUNNING, None).await;
+                match Self::execute_with_retries(command).await {
+                    Ok(()) => Self::update_executor_map(&executor_map, buffer_size, command_id, COMPLETED, None).await,
+                    Err(error) => Self::update_executor_map(&executor_map, buffer_size, command_id, FAILED, Some(error.to_string())).await,
+                }
+            });
         }
     }
 
@@ -272,6 +311,13 @@ mod tests {
             command
         }
 
+        fn unordered(id: u128, started: &Arc<std::sync::Mutex<Vec<u128>>>) -> Self {
+            let mut command = Self::new(id, vec![id as u8], vec![]);
+            command.lane = Some(CommandLane::Unordered);
+            command.started = started.clone();
+            command
+        }
+
         fn gated(mut self, gate: &Arc<Semaphore>) -> Self {
             self.gate = Some(gate.clone());
             self
@@ -351,6 +397,61 @@ mod tests {
         let index = Executor::lane_index(&key, 4);
         assert!((1..4).contains(&index));
         assert_eq!(Executor::lane_index(&key, 4), index);
+        assert_eq!(Executor::lane_index(&CommandLane::Unordered, 1), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unordered_commands_run_concurrently() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 2, executor_map.clone()).await;
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+
+        for id in 1..=3 {
+            sender.send(Box::new(MockCommand::unordered(id, &started).gated(&gate))).await.unwrap();
+        }
+        // all three run at once, although none has finished
+        for id in 1..=3 {
+            wait_for_state(&executor_map, id, RUNNING).await;
+        }
+        assert_eq!(started.lock().unwrap().len(), 3);
+
+        gate.add_permits(3);
+        for id in 1..=3 {
+            wait_for_state(&executor_map, id, COMPLETED).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unordered_commands_do_not_hold_up_keyed_lanes() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 2, executor_map.clone()).await;
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+
+        sender.send(Box::new(MockCommand::unordered(1, &started).gated(&gate))).await.unwrap();
+        wait_for_state(&executor_map, 1, RUNNING).await;
+        sender.send(Box::new(MockCommand::keyed(2, 0, &started))).await.unwrap();
+        wait_for_state(&executor_map, 2, COMPLETED).await;
+
+        gate.add_permits(1);
+        wait_for_state(&executor_map, 1, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_unordered_commands_run_one_at_a_time_on_a_single_lane() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+
+        sender.send(Box::new(MockCommand::unordered(1, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::unordered(2, &started))).await.unwrap();
+        wait_for_state(&executor_map, 1, RUNNING).await;
+        assert_stays_waiting(&executor_map, 2).await;
+
+        gate.add_permits(1);
+        wait_for_state(&executor_map, 2, COMPLETED).await;
     }
 
     #[tokio::test]

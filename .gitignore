@@ -2,3 +2,5 @@
 .idea
 .ai
 .output.txt
+.junie/memory/
+.junie/plans/

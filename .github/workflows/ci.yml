@@ -24,6 +24,10 @@ jobs:
       TARGET: x86_64-unknown-linux-musl
       # tests use the dev profile; skipping debug info keeps linking fast and the cache small
       CARGO_PROFILE_DEV_DEBUG: 0
+      # optimise dependencies (crypto, self-encryption, ...), which are cached, while AntTP itself
+      # stays quick to compile; a fully unoptimised server is too slow on CI runners and its
+      # requests time out (HTTP 408)
+      OPT_DEPS: --config profile.dev.package."*".opt-level=3
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -41,10 +45,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Run unit and HTTP integration tests
         # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
-        run: cargo test --locked --target $TARGET --lib --bins --test http --test http_paid
+        run: cargo test --locked $OPT_DEPS --target $TARGET --lib --bins --test http --test http_paid
       - name: Run unit tests without gRPC feature
         # guards against tonic/prost usage leaking outside the grpc feature gate
-        run: cargo test --locked --target $TARGET --no-default-features --lib --bins
+        run: cargo test --locked $OPT_DEPS --target $TARGET --no-default-features --lib --bins
   build:
     name: Build (${{ matrix.target }})
     needs: test

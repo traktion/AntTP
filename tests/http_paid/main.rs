@@ -269,3 +269,102 @@ async fn publish_types_on_their_own_lanes() {
     let reuploaded_tar = send(api.get(&format!("/anttp-0/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
     assert!(reuploaded_tar == blog_tar, "re-uploaded blog differs");
 }
+
+/// Creates several pointers at once on separate lanes, then updates one, finalizes another and
+/// registers a mutable PNR name (a personal pointer, plus the resolver pointer transferred to
+/// it). Each pointer write holds the wallet lock only while paying, so the lanes quote and store
+/// in parallel and only their payments take turns.
+///
+/// Spends 10 pointer writes and 1 chunk. Pointers target existing network data, so no target
+/// chunks are paid for.
+#[tokio::test]
+#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+async fn publish_pointers_paying_one_at_a_time() {
+    let api = api();
+    let base = unique_name("paid-split");
+    let names: Vec<String> = (0..6).map(|i| format!("{}-{}", base, i)).collect();
+
+    // six creates at once: one lane per pointer address
+    let started = Instant::now();
+    let mut addresses = Vec::new();
+    for name in &names {
+        let created = send_json(api.post("/anttp-0/pointer").json(&json!({ "name": name, "content": BLOG_ADDRESS })), 201).await;
+        addresses.push(str_field(&created, "address").to_string());
+    }
+    wait_for_commands(&api).await;
+    println!("6 pointers created in {:?}", started.elapsed());
+
+    // an update and a finalize, on different lanes, plus a mutable PNR name
+    let started = Instant::now();
+    send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": IMIM_ADDRESS })), 200).await;
+    send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": IMIM_ADDRESS, "is_final": true })), 200).await;
+    let pnr_name = unique_name("paid-split-pnr");
+    create_pnr(&api, &pnr_name, BLOG_ADDRESS).await;
+    wait_for_commands(&api).await;
+    println!("update, finalize and PNR name done in {:?}", started.elapsed());
+
+    for (address, content) in [(&addresses[0], IMIM_ADDRESS), (&addresses[1], IMIM_ADDRESS), (&addresses[2], BLOG_ADDRESS)] {
+        let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", address)), 200).await;
+        assert_eq!(str_field(&fetched, "content"), content, "pointer [{}]", address);
+    }
+    let resolved = send_json(api.get(&format!("/anttp-0/resolve/{}", pnr_name)), 200).await;
+    assert_eq!(str_field(&resolved, "content"), BLOG_ADDRESS);
+}
+
+/// Creates three pointers at once, one lane each. With `RUST_LOG=anttp=debug`, the logs show each
+/// lane waiting for the wallet only to pay, while quotes and stores run in parallel.
+///
+/// Spends 3 pointer writes.
+#[tokio::test]
+#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+async fn publish_pointers_at_once() {
+    let api = api();
+    let base = unique_name("paid-at-once");
+    let started = Instant::now();
+    let mut addresses = Vec::new();
+    for i in 0..3 {
+        let created = send_json(api.post("/anttp-0/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": BLOG_ADDRESS })), 201).await;
+        addresses.push(str_field(&created, "address").to_string());
+    }
+    wait_for_commands(&api).await;
+    println!("3 pointers created in {:?}", started.elapsed());
+    for address in &addresses {
+        let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", address)), 200).await;
+        assert_eq!(str_field(&fetched, "content"), BLOG_ADDRESS, "pointer [{}]", address);
+    }
+}
+
+/// Publishes 8 chunks at once, cut from the release binary, so they are gathered into one batch
+/// and paid for in one transaction (check the wallet's transaction count: one payment, not 8).
+/// Each chunk starts with a unique prefix, so a run never finds them already stored.
+///
+/// Spends 8 chunk writes (about 1 MiB each). Build the release binary first with
+/// `cargo build --release`.
+#[tokio::test]
+#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+async fn publish_chunks_in_one_payment() {
+    const CHUNK_COUNT: usize = 8;
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    let binary_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/anttp");
+    let binary = std::fs::read(&binary_path)
+        .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
+    assert!(binary.len() >= CHUNK_COUNT * CHUNK_SIZE, "release binary is too small");
+
+    let api = api();
+    let prefix = unique_name("paid-batch");
+    let started = Instant::now();
+    let mut chunks = Vec::new();
+    for piece in binary.chunks(CHUNK_SIZE).take(CHUNK_COUNT) {
+        let mut content = format!("{} {}\n", prefix, chunks.len()).into_bytes();
+        content.extend_from_slice(&piece[..CHUNK_SIZE - content.len()]);
+        let created = send_json(api.post("/anttp-0/binary/chunk").body(content.clone()), 201).await;
+        chunks.push((str_field(&created, "address").to_string(), content));
+    }
+    wait_for_commands(&api).await;
+    println!("{} chunks published in {:?}", CHUNK_COUNT, started.elapsed());
+
+    for (address, content) in &chunks {
+        let response = send(api.get(&format!("/anttp-0/binary/chunk/{}", address)), 200).await;
+        assert!(response.bytes().await.unwrap().as_ref() == content.as_slice(), "chunk [{}] content differs", address);
+    }
+}

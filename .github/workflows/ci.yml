@@ -18,8 +18,21 @@ env:
   CARGO_TERM_COLOR: always
 jobs:
   test:
-    name: Test (x86_64-unknown-linux-musl)
+    name: Test (${{ matrix.suite.name }})
     runs-on: ubuntu-latest
+    strategy:
+      # report both suites even if one fails
+      fail-fast: false
+      matrix:
+        suite:
+          - name: unit + HTTP
+            id: unit-http
+            # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
+            args: --lib --bins --test http --test http_paid
+          - name: no gRPC
+            id: no-grpc
+            # guards against tonic/prost usage leaking outside the grpc feature gate
+            args: --no-default-features --lib --bins
     env:
       TARGET: x86_64-unknown-linux-musl
       # tests use the dev profile; skipping debug info keeps linking fast and the cache small
@@ -41,14 +54,12 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
+          # one cache per suite, as they build with different features
+          key: ${{ matrix.suite.id }}
           # only master saves, so PR runs cannot evict the shared cache
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run unit and HTTP integration tests
-        # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
-        run: cargo test --locked $OPT_DEPS --target $TARGET --lib --bins --test http --test http_paid
-      - name: Run unit tests without gRPC feature
-        # guards against tonic/prost usage leaking outside the grpc feature gate
-        run: cargo test --locked $OPT_DEPS --target $TARGET --no-default-features --lib --bins
+      - name: Run tests
+        run: cargo test --locked $OPT_DEPS --target $TARGET ${{ matrix.suite.args }}
   build:
     name: Build (${{ matrix.target }})
     needs: test

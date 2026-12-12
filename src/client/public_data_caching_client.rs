@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use ant_core::data::{compute_address, DataMap, XorName};
+use ant_core::data::{DataChunk, XorName};
 use bytes::Bytes;
 use chunk_streamer::chunk_encrypter::ChunkEncrypter;
 use hex::ToHex;
@@ -47,36 +47,40 @@ impl PublicDataCachingClient {
         data: Bytes,
         store_type: StoreType,
     ) -> Result<XorName, PublicDataError> {
-        // todo: can we avoid double encrypting on upload?
-        let data_address = self.cache_public_data(data.clone(), store_type.clone()).await?;
+        let (data_address, chunks) = Self::encrypt_public_data(data).await?;
+        for chunk in &chunks {
+            let chunk_address = hex::encode(chunk.address);
+            info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
+            self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
+        }
         if store_type == StoreType::Network {
             let command = Box::new(
-                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data)
+                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks)
             );
             self.caching_client.send_create_command(command).await?;
         }
         Ok(data_address)
     }
 
-    async fn cache_public_data(&self, data: Bytes, store_type: StoreType) -> Result<XorName, PublicDataError> {
+    /// Encrypts `data` into every chunk needed to read it back, and the address to read it from.
+    ///
+    /// The first chunk is the root data map, which self-encryption returns apart from the others:
+    /// the returned address is its address. The rest are the content chunks and, when the data map
+    /// is shrunk (more than 3 chunks), the child data map chunks. The indexes of a shrunk data map
+    /// refer to those child chunks, so chunks are only identified by their content address.
+    async fn encrypt_public_data(data: Bytes) -> Result<(XorName, Vec<DataChunk>), PublicDataError> {
         // encrypts on the blocking pool (chunk-streamer >= 0.7.3), so large uploads do not stall
         // the HTTP worker thread
-        match ChunkEncrypter::new().encrypt(true, data.clone()).await {
-            Ok((chunks, data_map_chunk)) => {
-                let data_map_xor_name = self.cache_public_data_map(&store_type, &data_map_chunk)?;
+        let (encrypted_chunks, data_map) = ChunkEncrypter::new().encrypt(true, data).await
+            .map_err(|e| CreateError::Encryption(e.to_string()))?;
+        let data_map_content = Bytes::from(rmp_serde::to_vec(&data_map)
+            .map_err(|e| CreateError::Serialization(format!("Failed to serialize DataMap: {e}")))?);
 
-                // when the data map is shrunk (more than 3 chunks), its indexes refer to the child
-                // data map chunks, not to positions in `chunks`. `chunks` holds every content chunk
-                // and every child data map chunk, so cache each one under its own content address.
-                for chunk in &chunks {
-                    let chunk_address = hex::encode(compute_address(&chunk.content));
-                    info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
-                    self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
-                }
-                Ok(data_map_xor_name)
-            },
-            Err(e) => Err(CreateError::Encryption(e.to_string()).into())
-        }
+        let chunks: Vec<DataChunk> = std::iter::once(data_map_content)
+            .chain(encrypted_chunks.into_iter().map(|chunk| chunk.content))
+            .map(DataChunk::from_content)
+            .collect();
+        Ok((chunks[0].address, chunks))
     }
 
     fn cache_insert(&self, store_type: &StoreType, key: String, value: Vec<u8>) {
@@ -85,19 +89,6 @@ impl PublicDataCachingClient {
         } else {
             self.caching_client.get_hybrid_cache().memory().insert(key, value);
         }
-    }
-
-    fn cache_public_data_map(&self, store_type: &StoreType, data_map_chunk: &DataMap) -> Result<XorName, PublicDataError> {
-        let data_map_serialized = rmp_serde::to_vec(&data_map_chunk)
-            .map_err(|e| CreateError::Serialization(format!("Failed to serialize DataMap: {e}")))?;
-
-        let data_map_serialized_bytes = Bytes::from(data_map_serialized.clone());
-        let data_map_xor_name = compute_address(&data_map_serialized_bytes);
-        let data_map_address = hex::encode(data_map_xor_name);
-
-        info!("updating cache ({:?}) with data map chunk at address [{}]", store_type, data_map_address);
-        self.cache_insert(store_type, data_map_address, data_map_serialized);
-        Ok(data_map_xor_name)
     }
 
     pub async fn data_get_public(&self, addr: &XorName) -> Result<Bytes, PublicDataError> {
@@ -130,6 +121,11 @@ mod tests {
     use crate::client::MockCachingClient;
     use crate::client::MockStreamingClient;
     use actix_web::web::Data;
+    use ant_core::data::{compute_address, DataMap, EvmNetwork};
+    use clap::Parser;
+    use tokio::sync::Mutex;
+    use crate::client::client_harness::ClientHarness;
+    use crate::config::anttp_config::AntTpConfig;
     use foyer::{HybridCache, HybridCacheBuilder};
 
     const MB: usize = 1_000_000;
@@ -195,5 +191,43 @@ mod tests {
     async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_on_disk() {
         let data_map = assert_all_chunks_cached(13 * MB, StoreType::Disk).await;
         assert!(data_map.is_child());
+    }
+
+    #[tokio::test]
+    async fn test_encrypt_public_data_includes_root_data_map() {
+        for size in [3 * MB, 13 * MB] {
+            let data = test_blob(size);
+            let (address, chunks) = PublicDataCachingClient::encrypt_public_data(data.clone()).await.unwrap();
+            let (encrypted_chunks, data_map) = ChunkEncrypter::new().encrypt(true, data).await.unwrap();
+
+            let root = chunks.iter().find(|chunk| chunk.address == address).expect("root data map is not a chunk to store");
+            assert_eq!(rmp_serde::from_slice::<DataMap>(&root.content).unwrap(), data_map);
+            assert_eq!(chunks.len(), encrypted_chunks.len() + 1);
+            assert!(chunks.iter().all(|chunk| chunk.address == compute_address(&chunk.content)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_data_put_public_queues_every_chunk_for_network() {
+        let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
+        let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
+        let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config)));
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let mut caching_client = MockCachingClient::default();
+        caching_client.expect_get_hybrid_cache().return_const(hybrid_cache);
+        caching_client.expect_get_client_harness().return_const(harness);
+        let sent_commands = sent.clone();
+        caching_client.expect_send_create_command().times(1).returning(move |command| {
+            sent_commands.lock().unwrap().push(command.properties());
+            Ok(())
+        });
+        let client = PublicDataCachingClient::new(caching_client, MockStreamingClient::default());
+
+        let address = client.data_put_public(test_blob(3 * MB), StoreType::Network).await.unwrap();
+
+        // 3 content chunks and the root data map, which the address refers to
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0].get("address").unwrap(), &hex::encode(address));
+        assert_eq!(sent[0].get("chunks").unwrap(), "4");
     }
 }

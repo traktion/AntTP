@@ -93,6 +93,11 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 4)]
     pub command_threads: usize,
 
+    /// Most chunk writes gathered into one batch, paid for in one transaction (at most 64).
+    /// Needs more than one command thread; 1 pays for each chunk on its own.
+    #[arg(long, default_value_t = 64)]
+    pub chunk_batch_size: usize,
+
     #[arg(long, default_value = "")]
     pub access_list_address: String,
 }
@@ -127,6 +132,7 @@ impl AntTpConfig {
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Command threads: [{}]", ant_tp_config.command_threads);
+        info!("Chunk batch size: [{}]", ant_tp_config.chunk_batch_size);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         ant_tp_config

@@ -28,7 +28,7 @@ AntTP can be configured using command-line arguments.
 | `-i, --idle-disconnect` | Seconds of inactivity before disconnecting from Autonomi. | `30` |
 | `--command-buffer-size` | Size of the async command buffer in slots. | `128` |
 | `--command-threads` | Number of lanes running network write commands. Writes to the same pointer or chunk keep their order; with more than one lane, one is kept for whole uploads. `1` runs every command one at a time. | `4` |
-| `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). Needs more than one command thread. `1` pays for each chunk on its own. | `64` |
+| `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. `1` pays for each chunk on its own. | `64` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
 
 ---

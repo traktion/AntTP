@@ -11,6 +11,7 @@
 mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ant_core::data::{Client, ClientConfig};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use reqwest::multipart::{Form, Part};
@@ -103,6 +104,10 @@ async fn publish_public_data() {
 
     let response = send(api.get(&format!("/anttp-0/binary/public_data/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
+
+    // the server's cache holds everything it uploads, so check the network has it all too
+    let downloaded = download_from_network(str_field(&created, "address")).await;
+    assert_eq!(downloaded, content.as_bytes());
 }
 
 #[tokio::test]
@@ -155,6 +160,16 @@ async fn publish_mutable_pnr() {
 
     let resolved = send_json(api.get(&format!("/anttp-0/resolve/{}", name)), 200).await;
     assert_eq!(str_field(&resolved, "content"), home);
+}
+
+/// Downloads public data with a client of its own, bypassing the server and its cache. Finds the
+/// data from its address alone, so the root data map must be on the network too.
+async fn download_from_network(address: &str) -> Vec<u8> {
+    let peers = ant_core::config::load_bootstrap_peers().unwrap().expect("no bootstrap peers configured");
+    let client = Client::connect(&peers, ClientConfig::default()).await.unwrap();
+    let address: [u8; 32] = hex::decode(address).unwrap().try_into().unwrap();
+    let data_map = client.data_map_fetch(&address).await.expect("root data map is not on the network");
+    client.data_download(&data_map).await.unwrap().to_vec()
 }
 
 fn now_millis() -> u64 {

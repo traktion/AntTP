@@ -2,20 +2,24 @@ use std::fmt::Debug;
 use ant_core::data::error::Error;
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+#[derive(Error, Clone, Debug)]
 pub enum CommandError {
     #[error("unrecoverable error: {0}")]
     Unrecoverable(String),
     #[error("recoverable error: {0}")]
     Recoverable(String),
+    /// Paid for, or possibly paid for, but not stored. Not retried for now, but kept on disk so
+    /// that it can be finished later without paying again.
+    #[error("unresolved error: {0}")]
+    Unresolved(String),
 }
 
 impl CommandError {
     /// Classifies an error raised before anything is paid. Transient network conditions are
     /// retried, as a retry cannot pay twice; anything else would fail the same way again.
     ///
-    /// Errors raised once payment may have started must not use this: they stay
-    /// unrecoverable (see the `From` conversion), so a write is never paid for twice.
+    /// Must not be used once the payment journal holds a signed transaction, as the write may
+    /// then have been paid for.
     pub fn before_payment(error: Error) -> Self {
         match error {
             Error::Network(_)
@@ -23,22 +27,6 @@ impl CommandError {
             | Error::InsufficientPeers(_)
             | Error::CloseGroupShortfall(_)
             | Error::StorerUpdateRequired(_) => Self::Recoverable(error.to_string()),
-            _ => Self::Unrecoverable(error.to_string()),
-        }
-    }
-
-    /// Classifies an error from a call that pays (e.g. `pointer_put`, `chunk_put`). Its errors
-    /// cannot be told apart by phase, so only a transient error that ant-core states was raised
-    /// before paying is retried, e.g. too few close-group peers found to take the write. Anything
-    /// else is not retried, so a write is never paid for twice; should ant-core's wording change,
-    /// this falls back to not retrying.
-    pub fn from_paid_call(error: Error) -> Self {
-        let before_payment = |message: &str| message.contains("nothing was paid") || message.contains("before payment");
-        match &error {
-            Error::Network(message)
-            | Error::Timeout(message)
-            | Error::InsufficientPeers(message)
-            | Error::CloseGroupShortfall(message) if before_payment(message) => Self::Recoverable(error.to_string()),
             _ => Self::Unrecoverable(error.to_string()),
         }
     }
@@ -82,26 +70,6 @@ mod tests {
             Error::Payment("no funds".to_string()),
         ] {
             assert!(matches!(CommandError::before_payment(error), CommandError::Unrecoverable(_)));
-        }
-    }
-
-    #[test]
-    fn test_from_paid_call_retries_only_refusals_before_payment() {
-        for refused in [
-            Error::CloseGroupShortfall("found 3 close-group peers for pointer abc, and a write needs 5; nothing was paid".to_string()),
-            Error::InsufficientPeers("Witnessed close group lookup failed before payment for target abc: network error".to_string()),
-        ] {
-            assert!(matches!(CommandError::from_paid_call(refused), CommandError::Recoverable(_)));
-        }
-        for error in [
-            Error::CloseGroupShortfall("stored on 2 of 5 peers".to_string()),
-            Error::Network("down".to_string()),
-            Error::Payment("no funds".to_string()),
-            // permanent, even though raised before payment
-            Error::ClientUpdateRequired("Settlement refusal corroborated by 3 distinct peers; aborting before payment".to_string()),
-            Error::InvalidData("bound quote did not ship its commitment; the quote is dropped before payment".to_string()),
-        ] {
-            assert!(matches!(CommandError::from_paid_call(error), CommandError::Unrecoverable(_)));
         }
     }
 

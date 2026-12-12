@@ -1,4 +1,5 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
+use std::io;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use crate::client::command::error::CommandError;
@@ -42,6 +43,16 @@ pub trait Command: Send {
     fn depends_on(&self) -> Vec<Vec<u8>> {
         vec![]
     }
+
+    /// Saves the command to disk before it is queued, so it is not lost if AntTP stops. Called on
+    /// the blocking pool; by default, nothing is saved.
+    fn save(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Called on the blocking pool once the command will not run again, with the error if it
+    /// failed, to delete what [`Command::save`] saved.
+    fn finished(&self, _error: Option<&CommandError>) {}
 }
 
 pub mod pointer;

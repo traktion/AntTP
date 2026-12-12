@@ -6,6 +6,7 @@ use evmlib::Network;
 use evmlib::wallet::Wallet;
 use log::{debug, info, warn};
 use crate::client::chunk_batcher::ChunkBatcher;
+use crate::client::queue_store::QueueStore;
 use crate::config::anttp_config::AntTpConfig;
 
 pub struct ClientHarness {
@@ -14,19 +15,21 @@ pub struct ClientHarness {
     maybe_client: Option<Data<Client>>,
     last_accessed_time: u64,
     chunk_batcher: Option<Arc<ChunkBatcher>>,
+    queue_store: Arc<QueueStore>,
 }
 
 impl ClientHarness {
-    pub fn new(network: Network, ant_tp_config: AntTpConfig) -> Self {
+    pub fn new(network: Network, ant_tp_config: AntTpConfig, queue_store: Arc<QueueStore>) -> Self {
         let last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        ClientHarness { network, ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None }
+        ClientHarness { network, ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None, queue_store }
     }
 
     /// The batcher gathering chunk writes into batches paid for in one transaction. Started on
     /// first use, as it needs a running tokio runtime.
     pub fn chunk_batcher(&mut self) -> Arc<ChunkBatcher> {
         let batch_size = self.ant_tp_config.chunk_batch_size;
-        self.chunk_batcher.get_or_insert_with(|| Arc::new(ChunkBatcher::start(batch_size))).clone()
+        let queue_store = self.queue_store.clone();
+        self.chunk_batcher.get_or_insert_with(|| Arc::new(ChunkBatcher::start(batch_size, queue_store))).clone()
     }
 
     pub async fn get_client(&mut self) -> Result<Data<Client>, Error> {
@@ -116,7 +119,7 @@ mod tests {
 
     fn harness(args: &[&str]) -> ClientHarness {
         let config = AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap();
-        ClientHarness::new(Network::ArbitrumOne, config)
+        ClientHarness::new(Network::ArbitrumOne, config, Arc::new(QueueStore::open("unused")))
     }
 
     fn fill(cache: &ChunkCache, count: u8) {

@@ -9,7 +9,7 @@ endpoints at the HTTP protocol level. They replace the former Postman/Newman col
   of its tests), on its own thread, with:
   - free local ports for HTTP and HTTPS, and gRPC disabled
   - no wallet private key
-  - a cache directory under `target/tmp`, wiped before each run
+  - a cache directory (which also holds the queue directory) under `target/tmp`, wiped before each run
   - a random app private seed, so pointer and PNR names never clash with earlier runs
 
   It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request.

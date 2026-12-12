@@ -154,7 +154,9 @@ impl Executor {
         while let Some(QueuedCommand { sequence, lane, command }) = receiver.recv().await {
             let command_action_hash = command.action_hash();
             if last_hash == command_action_hash {
-                Self::update_executor_map(&executor_map, buffer_size, command.id(), ABORTED, None).await;
+                let command_id = command.id();
+                Self::finish(command, Ok(())).await.ok();
+                Self::update_executor_map(&executor_map, buffer_size, command_id, ABORTED, None).await;
             } else {
                 let dependencies = command.depends_on();
                 if !dependencies.is_empty()
@@ -207,12 +209,12 @@ impl Executor {
         let mut attempt = 1;
         loop {
             match command.execute().await {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Self::finish(command, Ok(())).await,
                 Err(error) => {
                     match error {
-                        CommandError::Unrecoverable(_) => {
+                        CommandError::Unrecoverable(_) | CommandError::Unresolved(_) => {
                             error!("failed to execute command [{}] with single attempt (skipping): [{:?}]", command.id(), error);
-                            return Err(error);
+                            return Self::finish(command, Err(error)).await;
                         },
                         CommandError::Recoverable(_) => {
                             if attempt <= 5 {
@@ -222,13 +224,21 @@ impl Executor {
                                 attempt += 1;
                             } else {
                                 error!("failed to execute command [{}] after attempt [{}] (skipping): [{:?}]", command.id(), attempt, error);
-                                return Err(error);
+                                return Self::finish(command, Err(error)).await;
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Tells the command its final outcome, then passes the outcome on.
+    async fn finish(command: Box<dyn Command>, result: Result<(), CommandError>) -> Result<(), CommandError> {
+        tokio::task::spawn_blocking(move || {
+            command.finished(result.as_ref().err());
+            result
+        }).await.unwrap_or_else(|e| Err(CommandError::Unrecoverable(format!("command failed to finish: {}", e))))
     }
 
     /*async fn log_executor_map(executor_map: &Data<Mutex<IndexMap<u128, CommandDetails>>>) {
@@ -282,6 +292,8 @@ mod tests {
         gate: Option<Arc<Semaphore>>,
         // ids of executed commands, in the order they started
         started: Arc<std::sync::Mutex<Vec<u128>>>,
+        // ids of commands told they have finished, and whether they succeeded
+        finished: Arc<std::sync::Mutex<Vec<(u128, bool)>>>,
     }
 
     impl MockCommand {
@@ -294,6 +306,7 @@ mod tests {
                 depends_on: vec![],
                 gate: None,
                 started: Arc::new(std::sync::Mutex::new(vec![])),
+                finished: Arc::new(std::sync::Mutex::new(vec![])),
             }
         }
 
@@ -359,6 +372,10 @@ mod tests {
         fn depends_on(&self) -> Vec<Vec<u8>> {
             self.depends_on.clone()
         }
+
+        fn finished(&self, error: Option<&CommandError>) {
+            self.finished.lock().unwrap().push((self.id, error.is_none()));
+        }
     }
 
     async fn wait_for_state(executor_map: &Data<Mutex<IndexMap<u128, CommandDetails>>>, command_id: u128, expected_state: CommandState) {
@@ -398,6 +415,25 @@ mod tests {
         assert!((1..4).contains(&index));
         assert_eq!(Executor::lane_index(&key, 4), index);
         assert_eq!(Executor::lane_index(&CommandLane::Unordered, 1), 0);
+    }
+
+    #[tokio::test]
+    async fn test_commands_are_told_once_they_have_finished() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let finished = Arc::new(std::sync::Mutex::new(vec![]));
+        let unresolved = Err(CommandError::Unresolved("paid for".to_string()));
+        let retried = Err(CommandError::Recoverable("try again".to_string()));
+        // results are taken from the end; 3 repeats 2, so it is skipped
+        for (id, action, results) in [(1, 1, vec![unresolved]), (2, 2, vec![Ok(()), retried]), (3, 2, vec![])] {
+            let mut command = MockCommand::new(id, vec![action], results);
+            command.finished = finished.clone();
+            sender.send(Box::new(command)).await.unwrap();
+        }
+        wait_for_state(&executor_map, 1, FAILED).await;
+        wait_for_state(&executor_map, 2, COMPLETED).await;
+        wait_for_state(&executor_map, 3, ABORTED).await;
+        assert_eq!(*finished.lock().unwrap(), vec![(1, false), (2, true), (3, true)]);
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@ impl ChunkCachingClient {
         debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
         if store_type == StoreType::Network {
             let command = Box::new(
-                CreateChunkCommand::new(self.caching_client.get_client_harness().clone(), chunk.clone())
+                CreateChunkCommand::new(self.caching_client.get_client_harness().clone(), chunk.clone(), self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_create_command(command).await?;
         }

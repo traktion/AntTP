@@ -55,7 +55,7 @@ impl PublicDataCachingClient {
         }
         if store_type == StoreType::Network {
             let command = Box::new(
-                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks)
+                CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks, self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_create_command(command).await?;
         }
@@ -125,6 +125,7 @@ mod tests {
     use clap::Parser;
     use tokio::sync::Mutex;
     use crate::client::client_harness::ClientHarness;
+    use crate::client::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
     use foyer::{HybridCache, HybridCacheBuilder};
 
@@ -211,11 +212,13 @@ mod tests {
     async fn test_data_put_public_queues_every_chunk_for_network() {
         let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
-        let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config)));
+        let queue_store = std::sync::Arc::new(QueueStore::open("unused"));
+        let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config, queue_store.clone())));
         let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let mut caching_client = MockCachingClient::default();
         caching_client.expect_get_hybrid_cache().return_const(hybrid_cache);
         caching_client.expect_get_client_harness().return_const(harness);
+        caching_client.expect_get_queue_store().return_const(queue_store);
         let sent_commands = sent.clone();
         caching_client.expect_send_create_command().times(1).returning(move |command| {
             sent_commands.lock().unwrap().push(command.properties());

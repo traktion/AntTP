@@ -1,3 +1,5 @@
+use std::io;
+use std::sync::Arc;
 use actix_web::web::Data;
 use ant_core::data::DataChunk;
 use async_trait::async_trait;
@@ -8,17 +10,21 @@ use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::error::CommandError;
+use crate::client::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 pub struct CreateChunkCommand {
     id: u128,
     client_harness: Data<Mutex<ClientHarness>>,
     chunk: DataChunk,
+    queue_store: Arc<QueueStore>,
+    saved: SavedCommand,
 }
 
 impl CreateChunkCommand {
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, chunk: DataChunk) -> Self {
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, chunk: DataChunk, queue_store: Arc<QueueStore>) -> Self {
         let id = rand::random::<u128>();
-        Self { id, client_harness, chunk }
+        let saved = SavedCommand::new(id, SavedWrite::Chunk { address: chunk.address });
+        Self { id, client_harness, chunk, queue_store, saved }
     }
 }
 
@@ -34,8 +40,8 @@ impl Command for CreateChunkCommand {
         };
         let chunk_address_hex = hex::encode(self.chunk.address);
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
-        // the chunk joins the next batch, paid for in one transaction; only refusals raised
-        // before paying are retried, so the chunk is never paid for twice
+        // the chunk joins the next batch, paid for in one transaction; only a chunk that nothing
+        // was paid for is sent again, so the chunk is never paid for twice
         batcher.put(client, self.chunk.clone()).await?;
         info!("chunk at address [{}] created successfully", chunk_address_hex);
         Ok(())
@@ -56,6 +62,17 @@ impl Command for CreateChunkCommand {
     /// the batcher gather them.
     fn lane(&self) -> CommandLane {
         CommandLane::Unordered
+    }
+
+    fn save(&self) -> io::Result<()> {
+        self.queue_store.add_command(&self.saved, std::slice::from_ref(&self.chunk))
+    }
+
+    fn finished(&self, error: Option<&CommandError>) {
+        // an unresolved write stays on disk, along with the batch that paid for it
+        if !matches!(error, Some(CommandError::Unresolved(_))) {
+            self.queue_store.remove_command(&self.saved);
+        }
     }
 
     fn name(&self) -> String {

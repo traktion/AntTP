@@ -7,21 +7,23 @@ pub mod paid_pointer_write;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::create_pointer_command::CreatePointerCommand;
     use super::finalize_pointer_command::FinalizePointerCommand;
     use super::update_pointer_command::UpdatePointerCommand;
     use crate::client::client_harness::ClientHarness;
     use crate::client::command::Command;
+    use crate::client::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
     use actix_web::web::Data;
-    use ant_core::data::{ml_dsa_65, pointer_address, PointerTarget, PointerTargetKind, XorName};
+    use ant_core::data::{ml_dsa_65, pointer_address, Pointer, PointerTarget, PointerTargetKind, XorName};
     use clap::Parser;
     use evmlib::Network;
     use tokio::sync::Mutex;
 
-    fn harness() -> Data<Mutex<ClientHarness>> {
+    fn harness(store: &Arc<QueueStore>) -> Data<Mutex<ClientHarness>> {
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
-        Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config)))
+        Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone())))
     }
 
     #[test]
@@ -31,9 +33,11 @@ mod tests {
         let address_hex = hex::encode(pointer_address(&owner));
         let secret_hex = hex::encode(secret_key.to_bytes());
 
-        let create = CreatePointerCommand::new(harness(), secret_key.clone(), owner.clone(), target);
-        let update = UpdatePointerCommand::new(harness(), secret_key.clone(), owner.clone(), target);
-        let finalize = FinalizePointerCommand::new(harness(), secret_key, owner, target);
+        let pointer = Pointer::create(&secret_key, &owner, target).unwrap();
+        let store = Arc::new(QueueStore::open("unused"));
+        let create = CreatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
+        let update = UpdatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
+        let finalize = FinalizePointerCommand::new(harness(&store), secret_key, &pointer, store.clone());
         for (name, props) in [(create.name(), create.properties()), (update.name(), update.properties()), (finalize.name(), finalize.properties())] {
             assert_eq!(props.get("address").unwrap(), &address_hex, "{}", name);
             assert_eq!(props.get("target").unwrap(), &hex::encode([2u8; 32]), "{}", name);

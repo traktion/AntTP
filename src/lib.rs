@@ -53,6 +53,7 @@ use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::ClientHarness;
+use crate::client::queue_store::QueueStore;
 use client::command::executor::Executor;
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
 use crate::client::command::bookmark_resolver::update_bookmark_resolver_command::UpdateBookmarkResolverCommand;*/
@@ -166,7 +167,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         _ => ArbitrumOne
     };
 
-    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone())));
+    let queue_store = Arc::new(QueueStore::open(&ant_tp_config.queue_directory));
+    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone(), queue_store.clone())));
 
     let evm_wallet_data = if !wallet_private_key.is_empty() {
         Data::new(Wallet::new_from_private_key(evm_network, wallet_private_key.as_str())
@@ -181,7 +183,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let command_executor = Executor::start(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone()).await;
     let command_executor_data = Data::new(command_executor.clone());
 
-    let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone());
+    let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone(), queue_store);
     let caching_client_data = Data::new(caching_client.clone());
 
     let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());

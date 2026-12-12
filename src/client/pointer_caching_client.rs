@@ -74,7 +74,7 @@ impl PointerCachingClient {
 
         if store_type == StoreType::Network {
             let command = Box::new(
-                CreatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), owner.clone(), target)
+                CreatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_create_command(command).await?;
         }
@@ -102,7 +102,7 @@ impl PointerCachingClient {
 
         if store_type == StoreType::Network {
             let command = Box::new(
-                UpdatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), owner.clone(), target)
+                UpdatePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_update_command(command).await?;
         }
@@ -131,7 +131,7 @@ impl PointerCachingClient {
 
         if store_type == StoreType::Network {
             let command = Box::new(
-                FinalizePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), owner.clone(), target)
+                FinalizePointerCommand::new(self.caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_update_command(command).await?;
         }

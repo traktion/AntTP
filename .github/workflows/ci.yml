@@ -5,11 +5,54 @@ on:
   pull_request:
     branches: [ master ]
   workflow_dispatch:
+    inputs:
+      release_build:
+        description: Also build the release binaries for all targets
+        type: boolean
+        default: false
+# a newer push to the same PR cancels the older run; master runs always finish
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
 jobs:
+  test:
+    name: Test (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      # tests use the dev profile; skipping debug info keeps linking fast and the cache small
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # optimise dependencies (crypto, self-encryption, ...), which are cached, while AntTP itself
+      # stays quick to compile; a fully unoptimised server is too slow on CI runners and its
+      # requests time out (HTTP 408)
+      OPT_DEPS: --config profile.dev.package."*".opt-level=3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - name: Install Protoc and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake musl-tools
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          # only master saves, so PR runs cannot evict the shared cache
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Run unit and HTTP integration tests
+        # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
+        run: cargo test --locked $OPT_DEPS --target $TARGET --lib --bins --test http --test http_paid
+      - name: Run unit tests without gRPC feature
+        # guards against tonic/prost usage leaking outside the grpc feature gate
+        run: cargo test --locked $OPT_DEPS --target $TARGET --no-default-features --lib --bins
   build:
-    name: Build and Test
+    name: Build (${{ matrix.target }})
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.release_build
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -19,7 +62,6 @@ jobs:
           - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -30,45 +72,34 @@ jobs:
           sudo apt-get install -y protobuf-compiler cmake
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-musl" ]]; then
             sudo apt-get install -y musl-tools
-          fi
-      - name: Install cross-compilation tools
-        if: matrix.target != 'x86_64-unknown-linux-musl'
-        run: |
-          if [[ "${{ matrix.target }}" == "x86_64-pc-windows-gnu" ]]; then
+          elif [[ "${{ matrix.target }}" == "x86_64-pc-windows-gnu" ]]; then
             sudo apt-get install -y mingw-w64
-          elif [[ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]]; then
-            # Using zig as a more reliable cross-compiler for musl targets
-            # This avoids dependency on external tarballs from musl.cc which might be blocked
-            sudo snap install zig --classic --beta
-            echo "ZIG_CC=zig cc -target aarch64-linux-musl" >> $GITHUB_ENV
-            echo "ZIG_AR=zig ar" >> $GITHUB_ENV
           fi
       - name: Setup Zig
         if: matrix.target == 'aarch64-unknown-linux-musl'
         uses: goto-bus-stop/setup-zig@v2
         with:
           zig-version: 0.12.0
+      - name: Install cargo-zigbuild
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build
         run: |
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]]; then
-            # Using cargo-zigbuild for reliable cross-compilation
-            # We install it without sudo to avoid permission issues and speed up
-            cargo install cargo-zigbuild
-            cargo zigbuild --release --target ${{ matrix.target }}
+            cargo zigbuild --locked --release --target ${{ matrix.target }}
           else
-            cargo build --release --target ${{ matrix.target }}
+            cargo build --locked --release --target ${{ matrix.target }}
           fi
-      - name: Run unit tests
+      - name: Smoke test
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: cargo test --release --target ${{ matrix.target }} --lib --bins
-      - name: Run HTTP integration tests
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
-        run: cargo test --release --target ${{ matrix.target }} --test http --test http_paid
-      - name: Build and test without gRPC feature
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        # guards against tonic/prost usage leaking outside the grpc feature gate
-        run: cargo test --release --target ${{ matrix.target }} --no-default-features --lib --bins
+        run: target/${{ matrix.target }}/release/anttp --version
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

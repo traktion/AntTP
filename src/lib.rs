@@ -8,6 +8,7 @@ pub mod error;
 pub mod tool;
 pub mod grpc;
 
+use crate::client::disk_cache_generation::{wipe_if_stale, CACHE_GENERATION};
 use crate::controller::*;
 use actix_files::Files;
 use actix_multipart::form::MultipartFormConfig;
@@ -583,6 +584,8 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     let builder = memory_builder.storage();
 
     if app_config.immutable_disk_cache_size > 0 {
+        wipe_if_stale(Path::new(cache_dir.as_str()), CACHE_GENERATION)
+            .expect("Failed to wipe disk cache from another cache generation");
         let device = FsDeviceBuilder::new(Path::new(cache_dir.as_str()))
             .with_capacity(app_config.immutable_disk_cache_size * 1024 * 1024)
             .build().expect("Failed to build FsDevice");
@@ -756,6 +759,48 @@ mod tests {
         assert_eq!(reads.fetches, 2);
         // two 4 MB entries, plus block and metadata overhead
         assert!(reads.disk_bytes_written < 16 * 1024 * 1024, "wrote {} bytes to disk", reads.disk_bytes_written);
+    }
+
+    /// Opens a cache in `cache_dir`, stores "chunk" if it isn't cached, and closes the cache
+    /// again. Returns whether "chunk" was already cached.
+    async fn cached_across_restart(cache_dir: &std::path::Path, disk_cache_size: &str) -> bool {
+        let cache = build_foyer_cache(&AntTpConfig::try_parse_from([
+            "anttp", "--map-cache-directory", cache_dir.to_str().unwrap(), "--immutable-disk-cache-size", disk_cache_size,
+        ]).unwrap()).await;
+        let cached = cache.get("chunk").await.unwrap().is_some();
+        if !cached {
+            cache.insert("chunk".to_string(), vec![1u8; 1024]);
+        }
+        cache.close().await.unwrap();
+        cached
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_is_wiped_when_generation_changes() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let marker = cache_dir.path().join(".anttp-cache-generation");
+
+        assert!(!cached_across_restart(cache_dir.path(), "64").await);
+        assert!(cached_across_restart(cache_dir.path(), "64").await);
+
+        std::fs::write(&marker, "0").unwrap();
+        assert!(!cached_across_restart(cache_dir.path(), "64").await);
+        assert!(cached_across_restart(cache_dir.path(), "64").await);
+
+        // a cache from before the marker existed
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!cached_across_restart(cache_dir.path(), "64").await);
+    }
+
+    #[tokio::test]
+    async fn test_foyer_cache_is_not_wiped_when_disk_cache_is_disabled() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let foyer_file = cache_dir.path().join("foyer-storage-direct-fs-00000000");
+        std::fs::write(&foyer_file, "cached").unwrap();
+
+        cached_across_restart(cache_dir.path(), "0").await;
+        assert!(foyer_file.exists());
+        assert!(!cache_dir.path().join(".anttp-cache-generation").exists());
     }
 
     #[test]

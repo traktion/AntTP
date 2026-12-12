@@ -102,6 +102,14 @@ sequenceDiagram
     AntTP-->>Client: Data
 ```
 
+## Disk cache wipes on upgrade
+
+The disk cache is kept across restarts and most upgrades. When a release must start from an empty disk cache, for example because an earlier version could cache bad data, AntTP wipes it the first time the new version starts, and logs that it did.
+
+AntTP records the cache's generation in `.anttp-cache-generation` in `--map-cache-directory`. If it is missing, or differs from the generation built into AntTP, the cache files are deleted. Other files in the directory are kept. Nothing is checked or deleted while the disk cache is disabled (`--immutable-disk-cache-size 0`).
+
+A wipe also deletes data stored with `x-store-type: disk`, which has no copy on the network. Keep your own copy of anything you can't recreate.
+
 ## Tuning
 
 *   **Memory cache size (`--immutable-memory-cache-size`):** each slot holds up to one 4 MB chunk. Allow for slots × 4 MB of memory, plus the streaming buffers (see peak memory below). If you often re-read media, size it to hold the files you re-read most. The hybrid cache evicts the least frequently used entries (LFU), which held up well under seeking in the benchmarks.

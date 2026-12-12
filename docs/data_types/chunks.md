@@ -61,7 +61,7 @@ sequenceDiagram
 ## Storage Options (`x-store-type`)
 When uploading chunks, you can use the `x-store-type` header (`memory`, `disk` or `network`) to control persistence:
 *   `network`: (Default) Upload to the Autonomi Network.
-*   `disk`: Store only in the local AntTP disk cache.
+*   `disk`: Store only in the local AntTP disk cache. This is not permanent storage: entries can be evicted, and some AntTP upgrades [wipe the cache](../performance.md#disk-cache-wipes-on-upgrade).
 *   `memory`: Store only in the local AntTP memory cache. As above, but resets on restart.
 
 ---

@@ -1,25 +1,78 @@
+use std::collections::HashSet;
+use std::sync::Mutex as StdMutex;
 use actix_web::web::Data;
+use ant_core::data::{DataChunk, XorName};
 use async_trait::async_trait;
-use bytes::Bytes;
-use hex::ToHex;
+use futures_util::future::join_all;
 use indexmap::IndexMap;
-use log::info;
+use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 
+/// Stores public data that is already encrypted: its content chunks, any child data map chunks
+/// and the root data map chunk, which `data_address` refers to.
+///
+/// The chunks go through the chunk batcher, so they are paid for together, up to the batch size.
 pub struct CreatePublicDataCommand {
     id: u128,
     client_harness: Data<Mutex<ClientHarness>>,
-    data: Bytes,
+    data_address: XorName,
+    chunk_count: usize,
+    progress: StdMutex<UploadProgress>,
 }
 
 impl CreatePublicDataCommand {
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, data: Bytes) -> Self {
+    /// `chunks` must include the root data map chunk, or the data cannot be read back.
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, data_address: XorName, chunks: Vec<DataChunk>) -> Self {
         let id = rand::random::<u128>();
-        Self { id, client_harness, data }
+        let progress = UploadProgress::new(chunks);
+        Self { id, client_harness, data_address, chunk_count: progress.pending.len(), progress: StdMutex::new(progress) }
+    }
+}
+
+/// Which chunks of an upload are still to be stored, kept between attempts so a retry only sends
+/// chunks that nothing was paid for.
+struct UploadProgress {
+    pending: Vec<DataChunk>,
+    /// Why chunks that must not be retried failed, e.g. paid for but not stored.
+    failures: Vec<String>,
+}
+
+impl UploadProgress {
+    /// Chunks with the same address have the same content, so each is only stored once.
+    fn new(chunks: Vec<DataChunk>) -> Self {
+        let mut seen = HashSet::new();
+        let pending = chunks.into_iter().filter(|chunk| seen.insert(chunk.address)).collect();
+        Self { pending, failures: vec![] }
+    }
+
+    /// Records the outcome of sending each pending chunk, in order. Returns a recoverable error
+    /// while chunks are left to retry, then an unrecoverable one if any chunk failed for good.
+    fn settle(&mut self, outcomes: Vec<Result<(), CommandError>>) -> Result<(), CommandError> {
+        let mut retry_reason = None;
+        let mut retry = vec![];
+        for (chunk, outcome) in std::mem::take(&mut self.pending).into_iter().zip(outcomes) {
+            match outcome {
+                Ok(()) => {}
+                Err(CommandError::Recoverable(reason)) => {
+                    retry.push(chunk);
+                    retry_reason = Some(reason);
+                }
+                Err(CommandError::Unrecoverable(reason)) => self.failures.push(reason),
+            }
+        }
+        self.pending = retry;
+
+        if let Some(reason) = retry_reason {
+            return Err(CommandError::Recoverable(format!("[{}] chunks not stored yet: {}", self.pending.len(), reason)));
+        }
+        match self.failures.first() {
+            Some(reason) => Err(CommandError::Unrecoverable(format!("[{}] chunks failed: {}", self.failures.len(), reason))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -28,19 +81,25 @@ const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 #[async_trait]
 impl Command for CreatePublicDataCommand {
     async fn execute(&self) -> Result<(), CommandError> {
-        let client = self.client_harness.get_ref().lock().await.get_client().await
-            .map_err(CommandError::before_payment)?;
-        // data_upload takes the wallet lock itself while paying, so it is not taken here
-        let result = client.data_upload(self.data.clone()).await?;
-        let data_address = result.data_map.infos().get(0).unwrap().dst_hash;
-        info!("chunk at address [{}] created successfully", data_address.encode_hex::<String>());
+        let (client, batcher) = {
+            let mut client_harness = self.client_harness.get_ref().lock().await;
+            let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
+            (client, client_harness.chunk_batcher())
+        };
+        let data_address_hex = hex::encode(self.data_address);
+        let chunks = self.progress.lock().unwrap().pending.clone();
+        debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, chunks.len(), self.chunk_count);
+        let outcomes = join_all(chunks.into_iter().map(|chunk| batcher.put(client.clone(), chunk))).await;
+        self.progress.lock().unwrap().settle(outcomes)?;
+        info!("public data at address [{}] created successfully with [{}] chunks", data_address_hex, self.chunk_count);
         Ok(())
     }
 
     fn action_hash(&self) -> Vec<u8> {
         let mut hasher = sha2::Sha256::new();
         hasher.update(STRUCT_NAME);
-        hasher.update(self.data.clone());
+        // the address is the hash of the root data map, so it identifies the data
+        hasher.update(hex::encode(self.data_address));
         hasher.finalize().to_ascii_lowercase()
     }
 
@@ -58,7 +117,53 @@ impl Command for CreatePublicDataCommand {
 
     fn properties(&self) -> IndexMap<String, String> {
         let mut properties = IndexMap::new();
-        properties.insert("data".to_string(), "tbc".to_string()); // todo: improve
+        properties.insert("address".to_string(), hex::encode(self.data_address));
+        properties.insert("chunks".to_string(), self.chunk_count.to_string());
         properties
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn chunk(byte: u8) -> DataChunk {
+        DataChunk::from_content(Bytes::from(vec![byte; 8]))
+    }
+
+    fn recoverable() -> Result<(), CommandError> {
+        Err(CommandError::Recoverable("nothing was paid".to_string()))
+    }
+
+    fn unrecoverable() -> Result<(), CommandError> {
+        Err(CommandError::Unrecoverable("not stored after paying".to_string()))
+    }
+
+    #[test]
+    fn test_repeated_chunks_are_stored_once() {
+        let progress = UploadProgress::new(vec![chunk(1), chunk(2), chunk(1)]);
+        assert_eq!(progress.pending.len(), 2);
+    }
+
+    #[test]
+    fn test_settle_succeeds_once_every_chunk_is_stored() {
+        let mut progress = UploadProgress::new(vec![chunk(1), chunk(2)]);
+        assert!(progress.settle(vec![Ok(()), Ok(())]).is_ok());
+        assert!(progress.pending.is_empty());
+    }
+
+    #[test]
+    fn test_settle_retries_only_chunks_nothing_was_paid_for() {
+        let mut progress = UploadProgress::new(vec![chunk(1), chunk(2), chunk(3)]);
+
+        // the failed chunk does not stop the unpaid one from being retried
+        assert!(matches!(progress.settle(vec![Ok(()), recoverable(), unrecoverable()]), Err(CommandError::Recoverable(_))));
+        let pending: Vec<XorName> = progress.pending.iter().map(|chunk| chunk.address).collect();
+        assert_eq!(pending, vec![chunk(2).address]);
+
+        // the upload is incomplete, so it still fails once nothing is left to retry
+        assert!(matches!(progress.settle(vec![Ok(())]), Err(CommandError::Unrecoverable(message)) if message.contains("after paying")));
+        assert!(progress.pending.is_empty());
     }
 }

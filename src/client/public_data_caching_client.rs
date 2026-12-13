@@ -213,7 +213,7 @@ mod tests {
     async fn test_data_put_public_queues_every_chunk_for_network() {
         let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
-        let queue_store = std::sync::Arc::new(QueueStore::open("unused"));
+        let queue_store = std::sync::Arc::new(QueueStore::closed("unused"));
         let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config, queue_store.clone())));
         let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let mut caching_client = MockCachingClient::default();

@@ -60,6 +60,7 @@ pub mod executor;
 pub mod chunk;
 pub mod public_data;
 pub mod error;
+pub mod resume;
 pub mod command_details;
 //pub mod access_checker;
 //pub mod bookmark_resolver;

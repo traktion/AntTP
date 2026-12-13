@@ -2,7 +2,7 @@ use ant_core::data::{DataChunk, XorName};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chunk_streamer::chunk_streamer::ChunkGetter;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use mockall::mock;
 use mockall_double::double;
 #[double]
@@ -62,8 +62,18 @@ impl ChunkCachingClient {
         let local_address = address.clone();
         // only connect to the network on a cache miss, so cached data can be served offline
         let client_harness = self.caching_client.get_client_harness().clone();
+        let queue_store = self.caching_client.get_queue_store().clone();
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&hex::encode(local_address), {
             || async move {
+                // a queued chunk may not be on the network yet
+                match queue_store.run(move |store| store.chunk(&local_address)).await {
+                    Ok(Some(chunk)) => {
+                        info!("retrieved chunk for [{}] from the write queue", hex::encode(local_address));
+                        return Ok(Vec::from(chunk.content));
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!("cannot read queued chunk [{}]: {}", hex::encode(local_address), e),
+                }
                 let client = client_harness.get_ref().lock().await.get_client().await?;
                 match client.chunk_get(&local_address).await {
                     Ok(Some(chunk)) => {
@@ -93,5 +103,38 @@ impl ChunkGetter for ChunkCachingClient {
             Ok(chunk) => Ok(Some(chunk)),
             Err(_) => Err(ant_core::data::error::Error::InvalidData("error getting chunk".to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use actix_web::web::Data;
+    use clap::Parser;
+    use foyer::HybridCacheBuilder;
+    use tokio::sync::Mutex;
+    use crate::client::client_harness::ClientHarness;
+    use crate::client::command::Command;
+    use crate::client::queue_store::QueueStore;
+    use crate::config::anttp_config::AntTpConfig;
+
+    #[tokio::test]
+    async fn test_queued_chunk_is_read_from_disk_when_it_is_not_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let config = AntTpConfig::parse_from(&["anttp"]);
+        let harness = Data::new(Mutex::new(ClientHarness::new(evmlib::Network::ArbitrumOne, config, store.clone())));
+        let chunk = DataChunk::from_content(Bytes::from_static(b"queued"));
+        CreateChunkCommand::new(harness.clone(), chunk.clone(), store.clone()).save().unwrap();
+
+        // as after a restart: the cache is empty
+        let cache = Data::new(HybridCacheBuilder::new().memory(16).storage().build().await.unwrap());
+        let mut caching_client = CachingClient::default();
+        caching_client.expect_get_hybrid_cache().return_const(cache);
+        caching_client.expect_get_client_harness().return_const(harness);
+        caching_client.expect_get_queue_store().return_const(store);
+        let read = ChunkCachingClient::new(caching_client).chunk_get_internal(&chunk.address).await.unwrap();
+        assert_eq!(read.content, chunk.content);
     }
 }

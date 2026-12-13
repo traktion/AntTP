@@ -21,7 +21,8 @@ AntTP can be configured using command-line arguments.
 | `-c, --cached-mutable-ttl` | TTL in seconds for cached mutable data (pointers). | `5` |
 | `-p, --peers` | Multiaddresses for initial network peers (comma-separated). | (empty) |
 | `-m, --map-cache-directory` | Directory for storing cache files. Some upgrades [wipe the disk cache](performance.md#disk-cache-wipes-on-upgrade); other files in the directory are kept. | `/tmp/anttp/cache/` (or OS temp dir) |
-| `--queue-directory` | Directory where network writes are kept until they finish, along with what they have paid for. Don't delete it while writes are queued. Use a different one for each AntTP instance. | `~/.local/share/anttp/queue` (Linux), `~/Library/Application Support/anttp/queue` (macOS), `%LOCALAPPDATA%\anttp\queue` (Windows) |
+| `--queue-directory` | Directory where network writes are kept until they finish, along with what they have paid for. Unfinished writes are resumed at the next start. Don't delete it while writes are queued. Use a different one for each AntTP instance: one that finds it in use still starts, but refuses network writes. | `~/.local/share/anttp/queue` (Linux), `~/Library/Application Support/anttp/queue` (macOS), `%LOCALAPPDATA%\anttp\queue` (Windows) |
+| `--queue-size` | Most space queued chunks may take in the queue directory, in MB. A network write that does not fit is refused: with `503` if there may be room later, or `413` if it is larger than the whole queue. | `4096` |
 | `-e, --evm-network` | EVM network to use (e.g., `evm-arbitrum-one`). | `evm-arbitrum-one` |
 | `--immutable-disk-cache-size` | Size of the immutable disk cache in MB. `0` disables the disk cache. | `1024` |
 | `--immutable-memory-cache-size` | Size of the immutable memory cache in slots (one chunk, up to 4 MB, per slot). `0` disables the memory cache; with both cache sizes at `0`, nothing is cached and data stored with `x-store-type: memory` is not kept. | `32` |

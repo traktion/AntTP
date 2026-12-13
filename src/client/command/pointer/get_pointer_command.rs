@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use actix_web::web::Data;
 use ant_core::data::{Pointer, XorName};
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 use crate::client::POINTER_CACHE_KEY;
+use crate::client::queue_store::QueueStore;
 
 /// Refreshes the cached pointer record from the network. The record is cached in its
 /// signed wire form (`Pointer::to_bytes`), as `Pointer` does not implement serde.
@@ -20,12 +22,13 @@ pub struct GetPointerCommand {
     hybrid_cache: Data<HybridCache<String, Vec<u8>>>,
     pointer_address: XorName,
     ttl: u64,
+    queue_store: Arc<QueueStore>,
 }
 
 impl GetPointerCommand {
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, hybrid_cache: Data<HybridCache<String, Vec<u8>>>, pointer_address: XorName, ttl: u64) -> Self {
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, hybrid_cache: Data<HybridCache<String, Vec<u8>>>, pointer_address: XorName, ttl: u64, queue_store: Arc<QueueStore>) -> Self {
         let id = rand::random::<u128>();
-        Self { id, client_harness, hybrid_cache, pointer_address, ttl }
+        Self { id, client_harness, hybrid_cache, pointer_address, ttl, queue_store }
     }
 }
 
@@ -74,7 +77,9 @@ impl Command for GetPointerCommand {
                 .and_then(|pointer_bytes| Pointer::from_bytes(&pointer_bytes).ok()),
             _ => None,
         };
-        let new_cache_item = refreshed_cache_item(&pointer_address_hex, cached_pointer, network_pointer, self.ttl);
+        // the cache may have dropped the state of a queued write
+        let known_pointer = cached_pointer.into_iter().chain(self.queue_store.pointer(&self.pointer_address)).max_by_key(Pointer::counter);
+        let new_cache_item = refreshed_cache_item(&pointer_address_hex, known_pointer, network_pointer, self.ttl);
         self.hybrid_cache.insert(cache_key, rmp_serde::to_vec(&new_cache_item)?);
         Ok(())
     }

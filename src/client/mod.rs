@@ -10,6 +10,7 @@ pub mod chunk_batcher;
 pub mod chunk_upload;
 pub mod payment_journal;
 pub mod queue_store;
+pub mod unfinished_batches;
 pub mod chunk_caching_client;
 pub mod pointer_caching_client;
 pub mod archive_caching_client;

@@ -4,6 +4,7 @@ pub mod finalize_pointer_command;
 pub mod update_pointer_command;
 pub mod get_pointer_command;
 pub mod paid_pointer_write;
+pub mod resume_pointer_command;
 
 #[cfg(test)]
 mod tests {
@@ -34,7 +35,7 @@ mod tests {
         let secret_hex = hex::encode(secret_key.to_bytes());
 
         let pointer = Pointer::create(&secret_key, &owner, target).unwrap();
-        let store = Arc::new(QueueStore::open("unused"));
+        let store = Arc::new(QueueStore::closed("unused"));
         let create = CreatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
         let update = UpdatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
         let finalize = FinalizePointerCommand::new(harness(&store), secret_key, &pointer, store.clone());

@@ -202,7 +202,8 @@ impl PointerCachingClient {
                 self.caching_client.get_client_harness().clone(),
                 self.caching_client.get_hybrid_cache().clone(),
                 address.clone(),
-                self.caching_client.get_ant_tp_config().cached_mutable_ttl
+                self.caching_client.get_ant_tp_config().cached_mutable_ttl,
+                self.caching_client.get_queue_store().clone()
             );
             tokio::spawn(async move {
                 let _ = command.execute().await;
@@ -260,8 +261,14 @@ impl PointerCachingClient {
         let local_ttl = self.caching_client.get_ant_tp_config().cached_mutable_ttl;
         // only connect to the network on a cache miss, so cached pointers can be served offline
         let client_harness = self.caching_client.get_client_harness().clone();
+        let queue_store = self.caching_client.get_queue_store().clone();
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&Self::cache_key(address), {
             || async move {
+                if let Some(pointer) = queue_store.pointer(&local_address) {
+                    // newer than what the network holds, or about to be refreshed from it
+                    debug!("found queued pointer for address [{}] with counter [{}]", hex::encode(local_address), pointer.counter());
+                    return Ok(rmp_serde::to_vec(&CacheItem::new(Some(pointer.to_bytes()), local_ttl))?);
+                }
                 let client = client_harness.get_ref().lock().await.get_client().await?;
                 let address_hex = hex::encode(local_address);
                 let cache_item = match client.pointer_get(&local_address).await {
@@ -308,12 +315,15 @@ mod tests {
     /// A caching client that records the targets of queued pointers, or refuses them all. The
     /// first command takes longer to queue than the others.
     fn caching_client(cache: Data<HybridCache<String, Vec<u8>>>, queued: Targets, refuse: bool) -> MockCachingClient {
+        caching_client_with(cache, queued, refuse, Arc::new(QueueStore::closed("unused")))
+    }
+
+    fn caching_client_with(cache: Data<HybridCache<String, Vec<u8>>>, queued: Targets, refuse: bool, store: Arc<QueueStore>) -> MockCachingClient {
         let config = AntTpConfig::parse_from(&["anttp"]);
-        let store = Arc::new(QueueStore::open("unused"));
         let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config.clone(), store.clone())));
         let mut client = MockCachingClient::default();
         client.expect_get_hybrid_cache().return_const(cache.clone());
-        client.expect_get_queue_store().return_const(store);
+        client.expect_get_queue_store().return_const(store.clone());
         client.expect_get_client_harness().return_const(harness);
         client.expect_get_ant_tp_config().return_const(config);
         let targets = queued.clone();
@@ -327,8 +337,24 @@ mod tests {
             targets.lock().unwrap().push(command.properties()["target"].clone());
             Ok(())
         });
-        client.expect_clone().returning(move || caching_client(cache.clone(), queued.clone(), refuse));
+        client.expect_clone().returning(move || caching_client_with(cache.clone(), queued.clone(), refuse, store.clone()));
         client
+    }
+
+    #[tokio::test]
+    async fn test_queued_pointer_is_read_when_it_is_not_cached() {
+        use crate::client::command::Command;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
+        let pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [2; 32])).unwrap();
+        // as after a restart: the cache is empty
+        let cache = Data::new(HybridCacheBuilder::new().memory(16).storage().build().await.unwrap());
+        let caching_client = caching_client_with(cache, Targets::default(), false, store.clone());
+        CreatePointerCommand::new(caching_client.get_client_harness().clone(), secret_key, &pointer, store).save().unwrap();
+
+        let read = PointerCachingClient::new(caching_client).pointer_get(&pointer.address()).await.unwrap();
+        assert_eq!(read.state_id(), pointer.state_id());
     }
 
     async fn pointer_client(refuse: bool) -> (PointerCachingClient, Targets) {

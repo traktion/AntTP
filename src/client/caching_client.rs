@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::sync::Arc;
 use actix_web::web::Data;
 use async_job::{Job, Schedule};
@@ -70,7 +71,11 @@ enum QueueError {
 impl From<QueueError> for CreateError {
     fn from(value: QueueError) -> Self {
         match value {
-            QueueError::Save(e) => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            QueueError::Save(e) => match e.kind() {
+                ErrorKind::QuotaExceeded => Self::QueueFull(e.to_string()),
+                ErrorKind::FileTooLarge => Self::TooLarge(e.to_string()),
+                _ => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            },
             QueueError::Stopped(e) => Self::Command(e),
         }
     }
@@ -193,7 +198,7 @@ mod tests {
         ]);
 
         let (tx, _) = mpsc::channel(1);
-        let queue_store = Arc::new(QueueStore::open(temp_dir.path().join("queue")));
+        let queue_store = Arc::new(QueueStore::open(temp_dir.path().join("queue"), 1024));
         let client_harness = ClientHarness::new(ArbitrumOne, ant_tp_config.clone(), queue_store.clone());
         let hybrid_cache = HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap();
 
@@ -238,7 +243,7 @@ mod tests {
     async fn caching_client(directory: &tempfile::TempDir) -> (CachingClient, mpsc::Receiver<Box<dyn Command>>) {
         let cache_dir = directory.path().join("cache").to_string_lossy().into_owned();
         let config = AntTpConfig::parse_from(&["anttp", "--map-cache-directory", &cache_dir]);
-        let queue_store = Arc::new(QueueStore::open(directory.path().join("queue")));
+        let queue_store = Arc::new(QueueStore::open(directory.path().join("queue"), 1024));
         let client_harness = Data::new(tokio::sync::Mutex::new(ClientHarness::new(ArbitrumOne, config.clone(), queue_store.clone())));
         let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
         let (sender, receiver) = mpsc::channel(1);
@@ -273,6 +278,15 @@ mod tests {
         let command = Box::new(SlowCommand { saves: Default::default(), can_save: false });
         assert!(matches!(client.send_create_command(command).await, Err(CreateError::TemporaryStorage(_))));
         assert_eq!(receiver.len(), 0);
+    }
+
+    #[test]
+    fn test_writes_with_no_room_get_their_own_status() {
+        use actix_web::ResponseError;
+        let status = |kind| CreateError::from(QueueError::Save(std::io::Error::from(kind))).status_code().as_u16();
+        assert_eq!(status(ErrorKind::QuotaExceeded), 503);
+        assert_eq!(status(ErrorKind::FileTooLarge), 413);
+        assert_eq!(status(ErrorKind::PermissionDenied), 507);
     }
 
     #[tokio::test]

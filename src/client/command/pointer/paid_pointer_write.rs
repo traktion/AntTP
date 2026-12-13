@@ -35,6 +35,20 @@ impl PaidPointerWrite {
         Self { queue_store, command, pointer: Mutex::new(pointer) }
     }
 
+    /// Carries on with a write saved by an earlier run.
+    pub fn resume(command: SavedCommand, mut pointer: SavedPointer, queue_store: Arc<QueueStore>) -> Self {
+        if pointer.payment.as_ref().is_some_and(|payment| payment.transaction.is_none()) {
+            // quoted, but nothing was paid, so start over
+            pointer.payment = None;
+        }
+        Self { queue_store, command, pointer: Mutex::new(pointer) }
+    }
+
+    /// Whether a payment was signed for the record, so that it must be stored with that payment.
+    pub fn may_be_paid(&self) -> bool {
+        self.payment().is_some_and(|payment| payment.transaction.is_some())
+    }
+
     /// Saves the write to disk. Blocks, so call it from the blocking pool.
     pub fn save(&self) -> io::Result<()> {
         self.queue_store.add_command(&self.command, &[])
@@ -43,9 +57,8 @@ impl PaidPointerWrite {
     /// Deletes the write from disk, unless it failed after paying, or possibly paying. A write that
     /// can never be stored must be abandoned first (see [`Self::abandon`]).
     pub fn finished(&self, error: Option<&CommandError>) {
-        let may_be_paid = self.payment().is_some_and(|payment| payment.transaction.is_some());
         match error {
-            Some(_) if may_be_paid =>
+            Some(_) if self.may_be_paid() =>
                 warn!("pointer write [{}] is paid for, or may be, but is not stored: keeping it on disk", self.command.id),
             _ => self.queue_store.remove_command(&self.command),
         }
@@ -205,7 +218,7 @@ mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, plan, FakeChain};
+    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
 
     fn pointer() -> Pointer {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
@@ -228,14 +241,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_pointer_is_paid_for_once_if_killed_at_any_step() {
+        let pay = async |directory: &std::path::Path, chain: &CrashingChain| {
+            let write = quoted_write(&Arc::new(QueueStore::open(directory, 1024)));
+            write.pay(chain).await.unwrap();
+            chain.reached("paid");
+        };
+        kill_at_each_step("client::command::pointer::paid_pointer_write::tests::test_pointer_is_paid_for_once_if_killed_at_any_step", pay, async |directory, chain, step| {
+            let store = Arc::new(QueueStore::open(directory, 1024));
+            let command = store.resumable().pop().unwrap();
+            let saved = saved_pointer(&store);
+            let write = PaidPointerWrite::resume(command, saved, store.clone());
+            assert_eq!(write.may_be_paid(), !["signing", "signed"].contains(&step), "at step [{}]", step);
+            if !write.may_be_paid() {
+                let plan = plan(pointer().state_id(), SystemTime::now());
+                write.pointer.lock().unwrap().payment = Some(PointerPayment { plan, transaction: None, proof: None });
+            }
+            assert_eq!(write.payment().unwrap().proof.is_some(), step == "paid");
+            if step != "paid" {
+                write.pay(chain).await.unwrap();
+            }
+            write.finished(None);
+            assert!(store.commands().is_empty());
+        });
+    }
+
     #[tokio::test]
     async fn test_saved_write_holds_the_signed_record_but_not_the_key() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path()));
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&FakeChain::new(vec![], vec![confirmed(30)])).await.unwrap();
 
-        let saved = saved_pointer(&QueueStore::open(directory.path()));
+        let saved = saved_pointer(&store);
         assert_eq!(Pointer::from_bytes(&saved.record).unwrap().state_id(), pointer().state_id());
         assert!(saved.payment.unwrap().proof.is_some());
 
@@ -255,7 +294,7 @@ mod tests {
     #[tokio::test]
     async fn test_unclear_payment_is_saved_and_followed_up() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path()));
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         let chain = FakeChain::new(vec![Err("connection reset")], vec![confirmed(30)]);
 
@@ -278,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn test_used_nonce_is_followed_up_until_the_outcome_is_final() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path()));
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         // the payment took a nonce that was already used: not known to be unpaid until that is final
         let chain = FakeChain::new(
@@ -295,7 +334,7 @@ mod tests {
     #[tokio::test]
     async fn test_pointer_that_can_never_be_stored_is_not_kept() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path()));
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&FakeChain::new(vec![], vec![confirmed(30)])).await.unwrap();
         write.abandon();
@@ -306,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn test_refused_payment_starts_over_and_is_not_kept() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path()));
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         let chain = FakeChain { prepare_error: Some("no funds".to_string()), ..Default::default() };
 

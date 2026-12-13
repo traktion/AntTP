@@ -282,6 +282,110 @@ pub mod tests {
         }
     }
 
+    /// Points in a payment where [`CrashingChain`] can kill the process, in order.
+    pub const CRASH_STEPS: [&str; 6] = ["signing", "signed", "sending", "sent", "confirmed", "paid"];
+    const CRASH_STEP: &str = "ANTTP_TEST_CRASH_STEP";
+    const CRASH_DIRECTORY: &str = "ANTTP_TEST_CRASH_DIRECTORY";
+
+    /// A chain kept in files, so it outlives the process: like the real one, it remembers what was
+    /// sent after AntTP is killed. Every transaction takes the same nonce, so only one can be mined.
+    pub struct CrashingChain {
+        directory: std::path::PathBuf,
+        crash_step: Option<String>,
+    }
+
+    impl CrashingChain {
+        pub fn new(directory: &std::path::Path, crash_step: Option<String>) -> Self {
+            Self { directory: directory.to_path_buf(), crash_step }
+        }
+
+        /// Kills the process, with no clean-up, if it is to stop at `step`.
+        pub fn reached(&self, step: &str) {
+            if self.crash_step.as_deref() == Some(step) {
+                std::process::abort();
+            }
+        }
+
+        fn numbers(&self, file: &str) -> Vec<u8> {
+            std::fs::read(self.directory.join(file)).unwrap_or_default()
+        }
+
+        /// The transactions that were signed.
+        pub fn signed(&self) -> Vec<u8> {
+            self.numbers("chain-signed")
+        }
+
+        /// The transactions that were sent, without repeats.
+        pub fn sent(&self) -> Vec<u8> {
+            self.numbers("chain-sent")
+        }
+    }
+
+    #[async_trait]
+    impl PaymentChain for CrashingChain {
+        async fn prepare(&self, _: &PaymentRequest) -> Result<SignedPayment, String> {
+            self.reached("signing");
+            let mut signed = self.signed();
+            let number = signed.len() as u8 + 1;
+            signed.push(number);
+            std::fs::write(self.directory.join("chain-signed"), signed).unwrap();
+            self.reached("signed");
+            Ok(transaction(number))
+        }
+
+        async fn broadcast(&self, payment: &SignedPayment, _: &PaymentRequest) -> Result<(), String> {
+            self.reached("sending");
+            let mut sent = self.sent();
+            if !sent.contains(&number(payment)) {
+                sent.push(number(payment));
+                std::fs::write(self.directory.join("chain-sent"), sent).unwrap();
+            }
+            self.reached("sent");
+            Ok(())
+        }
+
+        async fn observe(&self, payment: &SignedPayment, _: &PaymentRequest) -> Result<PaymentStatus, String> {
+            match self.sent().first() {
+                Some(sent) if *sent == number(payment) => {
+                    self.reached("confirmed");
+                    confirmed(30)
+                }
+                Some(_) => Ok(PaymentStatus::Replaced { transaction_hash: TxHash::from([1; 32]) }),
+                None => Ok(PaymentStatus::Pending),
+            }
+        }
+    }
+
+    /// Kills a process at each step of a payment, then checks what a restart makes of it.
+    ///
+    /// `test` is the full name of the test calling this. It is run again in a process of its own for
+    /// each step, where `pay` is called and killed. `resume` then has to finish the payment.
+    pub fn kill_at_each_step(test: &str, pay: impl AsyncFn(&std::path::Path, &CrashingChain), resume: impl AsyncFn(&std::path::Path, &CrashingChain, &str)) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        if let (Ok(step), Ok(directory)) = (std::env::var(CRASH_STEP), std::env::var(CRASH_DIRECTORY)) {
+            let directory = std::path::PathBuf::from(directory);
+            runtime.block_on(pay(&directory, &CrashingChain::new(&directory, Some(step.clone()))));
+            panic!("did not crash at step [{}]", step);
+        }
+        for step in CRASH_STEPS {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CRASH_STEP, step).env(CRASH_DIRECTORY, directory.path())
+                .output().unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && !text.contains("panicked"), "not killed at step [{}]: {}", step, text);
+            assert_eq!(String::from_utf8_lossy(&output.stdout).matches("running 1 test").count(), 1, "wrong test name");
+
+            let chain = CrashingChain::new(directory.path(), None);
+            runtime.block_on(resume(directory.path(), &chain, step));
+            assert_eq!(chain.sent().len(), 1, "must be paid exactly once after a crash at step [{}]", step);
+            // a transaction that was signed but not saved is lost, which is safe as it was not sent
+            let signed = if step == "signed" { 2 } else { 1 };
+            assert_eq!(chain.signed().len(), signed, "after a crash at step [{}]", step);
+        }
+    }
+
     struct MemoryJournal {
         transaction: Option<SignedPayment>,
         fresh: bool,

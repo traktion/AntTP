@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use actix_web::web::Data;
 use ant_core::data::client::batch::ChunkPaymentPlan;
 use ant_core::data::client::merkle::PaymentMode;
 use ant_core::data::client::upload::{UploadAdapter, UploadPayment, UploadRecord};
@@ -20,7 +19,6 @@ use crate::client::queue_store::{QueueStore, SavedBatch};
 /// the proofs, so running the upload again carries on from where it stopped, and only pays for
 /// chunks that were not paid for before.
 pub struct ChunkUpload {
-    client: Data<Client>,
     chunks: Vec<DataChunk>,
     state: UploadState,
     journal: BatchJournal,
@@ -28,24 +26,47 @@ pub struct ChunkUpload {
 
 impl ChunkUpload {
     /// `chunks` must not repeat an address.
-    pub fn new(client: Data<Client>, chunks: Vec<DataChunk>, store: Arc<QueueStore>) -> Self {
+    pub fn new(chunks: Vec<DataChunk>, store: Arc<QueueStore>) -> Self {
         let journal = BatchJournal::new(store, chunks.iter().map(|chunk| chunk.address).collect());
-        Self { client, chunks, state: UploadState::default(), journal }
+        Self { chunks, state: UploadState::default(), journal }
+    }
+
+    /// Carries on with a saved batch, to store `chunks` of it.
+    pub fn resume(id: String, saved: SavedBatch, chunks: Vec<DataChunk>, store: Arc<QueueStore>) -> Self {
+        let SavedBatch { addresses, paid, state } = saved;
+        let journal = BatchJournal { id, paid: Mutex::new(paid), ..BatchJournal::new(store, addresses) };
+        let mut upload = Self { chunks, state, journal };
+        upload.forget_unsigned_payment();
+        upload
+    }
+
+    /// Drops a payment that was started but not signed, as there is nothing to follow up. ant-core
+    /// would otherwise make it first, whatever chunks are asked for.
+    fn forget_unsigned_payment(&mut self) {
+        if signed_transaction(&self.state).is_none() {
+            self.state.pending_payment = None;
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.journal.id
+    }
+
+    /// The batch as it is saved to disk.
+    pub fn saved(&self) -> SavedBatch {
+        self.journal.saved(&self.state)
     }
 
     /// Uploads the chunks at `addresses`, or carries on doing so.
-    pub async fn run(&mut self, addresses: &HashSet<XorName>) -> Result<(), Error> {
+    pub async fn run(&mut self, client: &Client, addresses: &HashSet<XorName>) -> Result<(), Error> {
         let records = self.chunks.iter().enumerate()
             .filter(|(_, chunk)| addresses.contains(&chunk.address))
             .map(|(index, chunk)| UploadRecord { address: chunk.address, size: chunk.content.len() as u64, index })
             .collect();
         *self.journal.refusal.lock().unwrap() = None;
-        let adapter = JournaledAdapter { client: &self.client, chunks: &self.chunks, journal: &self.journal };
-        let result = self.client.upload_records(records, &mut self.state, &adapter, PaymentMode::Single).await.map(|_| ());
-        if self.state.pending_payment.is_some() && signed_transaction(&self.state).is_none() {
-            // the upload stopped before signing a payment, so there is none to follow up
-            self.state.pending_payment = None;
-        }
+        let adapter = JournaledAdapter { client, chunks: &self.chunks, journal: &self.journal };
+        let result = client.upload_records(records, &mut self.state, &adapter, PaymentMode::Single).await.map(|_| ());
+        self.forget_unsigned_payment();
         result
     }
 
@@ -77,20 +98,22 @@ struct BatchJournal {
     id: String,
     addresses: Vec<XorName>,
     paid: Mutex<HashSet<XorName>>,
+    /// Chunks that were paid for too long ago to store.
+    expired: Mutex<HashSet<XorName>>,
     refusal: Mutex<Option<String>>,
 }
 
 impl BatchJournal {
     fn new(store: Arc<QueueStore>, addresses: Vec<XorName>) -> Self {
-        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Mutex::new(HashSet::new()), refusal: Mutex::new(None) }
+        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Default::default(), expired: Default::default(), refusal: Default::default() }
+    }
+
+    fn saved(&self, state: &UploadState) -> SavedBatch {
+        SavedBatch { addresses: self.addresses.clone(), paid: self.paid.lock().unwrap().clone(), state: state.clone() }
     }
 
     async fn save(&self, state: &UploadState) -> Result<(), String> {
-        let batch = SavedBatch {
-            addresses: self.addresses.clone(),
-            paid: self.paid.lock().unwrap().clone(),
-            state: state.clone(),
-        };
+        let batch = self.saved(state);
         let id = self.id.clone();
         self.store.run(move |store| store.save_batch(&id, &batch)).await.map_err(|e| e.to_string())
     }
@@ -101,9 +124,7 @@ impl BatchJournal {
     }
 
     fn may_be_paid(&self, state: &UploadState, address: &XorName) -> bool {
-        self.paid.lock().unwrap().contains(address)
-            || (signed_transaction(state).is_some()
-                && state.pending_payment.as_ref().is_some_and(|payment| payment.addresses.contains(address)))
+        !self.expired.lock().unwrap().contains(address) && self.saved(state).may_be_paid(address)
     }
 
     /// A payment error that trying again would not fix.
@@ -114,11 +135,14 @@ impl BatchJournal {
 
     /// Pays for `plans`, or follows up the payment already signed for them.
     async fn pay(&self, chain: &impl PaymentChain, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
-        let paid_before = plans.iter().find(|plan| self.paid.lock().unwrap().contains(&plan.address));
-        if let (Some(plan), None) = (paid_before, signed_transaction(state)) {
+        let paid_before: Vec<XorName> = plans.iter().map(|plan| plan.address)
+            .filter(|address| self.paid.lock().unwrap().contains(address)).collect();
+        if !paid_before.is_empty() && signed_transaction(state).is_none() {
             // ant-core would pay again for a chunk whose payment is too old to use
+            let count = paid_before.len();
+            self.expired.lock().unwrap().extend(paid_before);
             return Err(self.refuse(format!(
-                "chunk [{}] was already paid for, but too long ago to store: not paying again", hex::encode(plan.address))));
+                "[{}] chunks were already paid for, but too long ago to store: not paying again unless they are sent again", count)));
         }
 
         let mut transaction = StateJournal { journal: self, state, plans };
@@ -142,7 +166,7 @@ impl BatchJournal {
 }
 
 /// The signed transaction in ant-core's upload state, kept as its payment's only submission.
-fn signed_transaction(state: &UploadState) -> Option<SignedPayment> {
+pub fn signed_transaction(state: &UploadState) -> Option<SignedPayment> {
     let submission = state.pending_payment.as_ref()?.submissions.first()?;
     serde_json::from_value(submission.clone()).ok()
 }
@@ -227,7 +251,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use ant_core::data::client::upload_state::PaymentAttempt;
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, number, plan, FakeChain};
+    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
+    use crate::client::queue_store::{SavedCommand, SavedWrite};
 
     const A: XorName = [1; 32];
     const B: XorName = [2; 32];
@@ -246,7 +271,7 @@ mod tests {
     }
 
     fn journal(directory: &tempfile::TempDir) -> BatchJournal {
-        BatchJournal::new(Arc::new(QueueStore::open(directory.path())), vec![A, B])
+        BatchJournal::new(Arc::new(QueueStore::open(directory.path(), 1024)), vec![A, B])
     }
 
     #[tokio::test]
@@ -265,30 +290,63 @@ mod tests {
         assert!(journal.may_be_paid(&state, &A) && journal.may_be_paid(&state, &B));
     }
 
-    #[tokio::test]
-    async fn test_payment_is_saved_before_it_is_sent_and_followed_up_after_a_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let plans = [plan(A, SystemTime::now()), plan(B, SystemTime::now())];
-        {
-            // AntTP stops with the transaction sent, but not confirmed
-            let journal = journal(&directory);
-            let chain = FakeChain::new(vec![Err("connection reset")], vec![]);
-            let mut state = awaiting_payment(&plans);
-            assert!(journal.pay(&chain, &plans, &mut state).await.is_err());
-            assert!(journal.may_be_paid(&state, &A));
+    /// Pays for a batch of two queued chunks, as a fresh upload does.
+    async fn pay_for_queued_chunks(directory: &std::path::Path, chain: &CrashingChain) {
+        let store = Arc::new(QueueStore::open(directory, 1024));
+        let chunks = [1, 2].map(|byte| DataChunk::from_content(Bytes::from(vec![byte; 8])));
+        let addresses = chunks.iter().map(|chunk| chunk.address).collect::<Vec<_>>();
+        if store.commands().is_empty() {
+            let write = SavedWrite::PublicData { address: addresses[0], chunks: addresses.clone() };
+            store.add_command(&SavedCommand::new(1, write), &chunks).unwrap();
         }
+        let journal = BatchJournal::new(store, addresses.clone());
+        let plans: Vec<_> = addresses.iter().map(|address| plan(*address, SystemTime::now())).collect();
+        pay_and_record(&journal, chain, &plans, awaiting_payment(&plans)).await;
+    }
 
-        let store = Arc::new(QueueStore::open(directory.path()));
-        let mut batches = store.batches();
-        let SavedBatch { addresses, paid, mut state } = batches.pop().unwrap();
-        assert_eq!((addresses.clone(), paid.len()), (vec![A, B], 0));
-        assert_eq!(signed_transaction(&state).as_ref().map(number), Some(1));
+    /// Pays, then saves the proofs, as ant-core does.
+    async fn pay_and_record(journal: &BatchJournal, chain: &CrashingChain, plans: &[ChunkPaymentPlan], mut state: UploadState) {
+        let payment = journal.pay(chain, plans, &mut state).await.unwrap();
+        state.confirm(&journal.addresses, &payment.transactions, SystemTime::now()).unwrap();
+        state.pending_payment = None;
+        journal.save(&state).await.unwrap();
+        chain.reached("paid");
+    }
 
-        let journal = BatchJournal::new(store, addresses);
-        let chain = FakeChain::new(vec![], vec![confirmed(60)]);
-        assert!(journal.pay(&chain, &plans, &mut state).await.is_ok());
-        assert_eq!(*chain.prepared.lock().unwrap(), 0, "must not sign a second payment");
-        assert!(chain.broadcast_numbers().is_empty());
+    #[test]
+    fn test_batch_is_paid_for_once_if_killed_at_any_step() {
+        kill_at_each_step("client::chunk_upload::tests::test_batch_is_paid_for_once_if_killed_at_any_step", pay_for_queued_chunks, async |directory, chain, step| {
+            let store = Arc::new(QueueStore::open(directory, 1024));
+            let command = store.resumable().pop().unwrap();
+            let SavedWrite::PublicData { chunks: addresses, .. } = command.write else { panic!("wrong write") };
+            let Some(batch) = store.unfinished.get(&addresses[0]) else {
+                // no payment was saved, so the chunks go in a new batch
+                assert!(["signing", "signed"].contains(&step), "lost track of a payment at step [{}]", step);
+                drop(store);
+                return pay_for_queued_chunks(directory, chain).await;
+            };
+
+            assert!(Arc::ptr_eq(&batch, &store.unfinished.get(&addresses[1]).unwrap()));
+            let progress = batch.progress.lock().await;
+            let upload = ChunkUpload::resume(batch.id.clone(), progress.saved.clone(), vec![], store.clone());
+            if signed_transaction(&upload.state).is_some() {
+                let plans: Vec<_> = addresses.iter().map(|address| upload.state.retained_plan(address, 8, SystemTime::now()).unwrap()).collect();
+                pay_and_record(&upload.journal, chain, &plans, upload.state.clone()).await;
+            } else {
+                assert_eq!(step, "paid");
+                assert!(addresses.iter().all(|address| upload.state.is_paid(address, SystemTime::now())), "must have kept the proofs");
+            }
+            upload.finish().await;
+            assert!(std::fs::read_dir(directory.join("batches")).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn test_resumed_batch_forgets_a_payment_that_was_not_signed() {
+        let saved = SavedBatch { addresses: vec![A, B], paid: HashSet::from([A]), state: awaiting_payment(&[plan(B, SystemTime::now())]) };
+        let upload = ChunkUpload::resume("batch".to_string(), saved, vec![], Arc::new(QueueStore::closed("unused")));
+        assert!(upload.state.pending_payment.is_none());
+        assert!(upload.may_be_paid(&A) && !upload.may_be_paid(&B));
     }
 
     #[tokio::test]
@@ -324,16 +382,21 @@ mod tests {
         journal.pay(&chain, &plans, &mut awaiting_payment(&plans)).await.unwrap();
 
         // ant-core asks again, as it does once a proof has expired
-        assert!(journal.pay(&chain, &plans, &mut awaiting_payment(&plans)).await.is_err());
+        let mut state = awaiting_payment(&plans);
+        assert!(journal.may_be_paid(&state, &A));
+        assert!(journal.pay(&chain, &plans, &mut state).await.is_err());
         assert_eq!(chain.broadcast_numbers(), vec![1]);
+        // the payment is of no more use, so the chunk is given up on rather than kept for good
+        assert!(!journal.may_be_paid(&state, &A));
     }
 
     #[tokio::test]
     async fn test_nothing_is_paid_if_the_payment_cannot_be_saved() {
         let directory = tempfile::tempdir().unwrap();
-        // a file where the batches directory should be
-        std::fs::write(directory.path().join("batches"), b"").unwrap();
         let journal = journal(&directory);
+        // a file where the batches directory should be
+        std::fs::remove_dir(directory.path().join("batches")).unwrap();
+        std::fs::write(directory.path().join("batches"), b"").unwrap();
         let plans = [plan(A, SystemTime::now())];
         let mut state = awaiting_payment(&plans);
         let chain = FakeChain::new(vec![], vec![]);

@@ -20,7 +20,7 @@ AntTP can be configured using command-line arguments.
 | `--grpc-disabled` | Disable the gRPC API server. | `false` |
 | `-c, --cached-mutable-ttl` | TTL in seconds for cached mutable data (pointers). | `5` |
 | `-p, --peers` | Multiaddresses for initial network peers (comma-separated). | (empty) |
-| `-m, --map-cache-directory` | Directory for storing cache files. | `/tmp/anttp/cache/` (or OS temp dir) |
+| `-m, --map-cache-directory` | Directory for storing cache files. Some upgrades [wipe the disk cache](performance.md#disk-cache-wipes-on-upgrade); other files in the directory are kept. | `/tmp/anttp/cache/` (or OS temp dir) |
 | `--queue-directory` | Directory where network writes are kept until they finish, along with what they have paid for. Don't delete it while writes are queued. Use a different one for each AntTP instance. | `~/.local/share/anttp/queue` (Linux), `~/Library/Application Support/anttp/queue` (macOS), `%LOCALAPPDATA%\anttp\queue` (Windows) |
 | `-e, --evm-network` | EVM network to use (e.g., `evm-arbitrum-one`). | `evm-arbitrum-one` |
 | `--immutable-disk-cache-size` | Size of the immutable disk cache in MB. `0` disables the disk cache. | `1024` |

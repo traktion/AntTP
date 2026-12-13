@@ -48,6 +48,7 @@ mod tests {
 - Follow standard Rust idioms.
 - The project uses `actix-web` for the HTTP layer and `tonic` for gRPC.
 - Caching is a critical component; see `src/client/caching_client.rs` and the use of `foyer`.
+- If a change makes existing disk cache entries wrong or unreadable, bump `CACHE_GENERATION` in `src/client/disk_cache_generation.rs`, so the disk cache is wiped on upgrade. This also deletes data only stored with `x-store-type: disk`, so say so in the PR.
 - Many controllers and services use the `Command` pattern for asynchronous operations and updates (see `src/client/command/`).
 - REST API endpoints uses utoipa annotations in /src/controller/*_controller.rs files (and lib.rs) and use the URL prefix `/anttp-0/`
 - MCP API endpoints in /src/tool/*_tool.rs files (and lib.rs)

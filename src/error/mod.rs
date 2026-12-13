@@ -80,6 +80,8 @@ pub enum UpdateError {
     AppKeyMissing(String),
     #[error("source data missing: {0}")]
     TemporaryStorage(String),
+    #[error("write queue is full: {0}")]
+    QueueFull(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
     #[error("command creation failed: {0}")]
@@ -108,6 +110,7 @@ impl error::ResponseError for UpdateError {
             UpdateError::Command(_) => StatusCode::BAD_GATEWAY,
             UpdateError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             UpdateError::TemporaryStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
+            UpdateError::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             UpdateError::InvalidData(_) => StatusCode::BAD_REQUEST
         }
     }

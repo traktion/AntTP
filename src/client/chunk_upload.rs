@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use ant_core::data::client::batch::ChunkPaymentPlan;
 use ant_core::data::client::merkle::PaymentMode;
@@ -80,6 +81,11 @@ impl ChunkUpload {
         signed_transaction(&self.state).is_some()
     }
 
+    /// Whether the payment that is not known to have been made is too old for storers to accept.
+    pub fn payment_is_stale(&self) -> bool {
+        self.journal.payment_is_stale.load(Ordering::Relaxed)
+    }
+
     /// Why paying failed in the last run, if paying again would fail the same way. ant-core's own
     /// error does not always tell, e.g. if other chunks of the batch were already stored.
     pub fn payment_refusal(&self) -> Option<String> {
@@ -101,11 +107,12 @@ struct BatchJournal {
     /// Chunks that were paid for too long ago to store.
     expired: Mutex<HashSet<XorName>>,
     refusal: Mutex<Option<String>>,
+    payment_is_stale: AtomicBool,
 }
 
 impl BatchJournal {
     fn new(store: Arc<QueueStore>, addresses: Vec<XorName>) -> Self {
-        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Default::default(), expired: Default::default(), refusal: Default::default() }
+        Self { store, id: format!("{:032x}", rand::random::<u128>()), addresses, paid: Default::default(), expired: Default::default(), refusal: Default::default(), payment_is_stale: Default::default() }
     }
 
     fn saved(&self, state: &UploadState) -> SavedBatch {
@@ -145,6 +152,7 @@ impl BatchJournal {
                 "[{}] chunks were already paid for, but too long ago to store: not paying again unless they are sent again", count)));
         }
 
+        self.payment_is_stale.store(!quotes_are_fresh(plans), Ordering::Relaxed);
         let mut transaction = StateJournal { journal: self, state, plans };
         let receipt = settle(chain, &quote_payment(plans), &mut transaction).await.map_err(|error| match error {
             // classed as a transient error by `CommandError::before_payment`
@@ -251,7 +259,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use ant_core::data::client::upload_state::PaymentAttempt;
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
+    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
     use crate::client::queue_store::{SavedCommand, SavedWrite};
 
     const A: XorName = [1; 32];
@@ -339,6 +347,23 @@ mod tests {
             upload.finish().await;
             assert!(std::fs::read_dir(directory.join("batches")).unwrap().next().is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn test_old_payment_that_was_never_sent_is_stale() {
+        let directory = tempfile::tempdir().unwrap();
+        for (age, is_stale) in [(Duration::ZERO, false), (Duration::from_secs(25 * 60 * 60), true)] {
+            let journal = journal(&directory);
+            let plans = [plan(A, SystemTime::now() - age)];
+            let mut state = awaiting_payment(&plans);
+            // signed by an earlier run
+            state.pending_payment.as_mut().unwrap().submissions = vec![serde_json::to_value(transaction(7)).unwrap()];
+            let chain = FakeChain::new(vec![Err("connection reset")], vec![]);
+            assert!(journal.pay(&chain, &plans, &mut state).await.is_err());
+            assert_eq!(journal.payment_is_stale.load(Ordering::Relaxed), is_stale);
+            assert_eq!(chain.broadcast_numbers().is_empty(), is_stale);
+            assert!(journal.may_be_paid(&state, &A));
+        }
     }
 
     #[test]

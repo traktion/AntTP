@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ant_core::data::client::batch::ChunkPaymentPlan;
@@ -151,6 +151,10 @@ pub struct QueueStore {
     pub unfinished: UnfinishedBatches,
     /// Whether there are batches that cannot be read, and so chunks that may be paid for unknown to us.
     batches_unreadable: bool,
+    /// Chunk writes of this run that failed after paying, and are kept to be finished later.
+    given_up: Mutex<Vec<SavedCommand>>,
+    /// Whether saved writes are waiting to be resumed, e.g. for the network. New ones wait for them.
+    pub resuming: AtomicBool,
 }
 
 impl QueueStore {
@@ -160,15 +164,15 @@ impl QueueStore {
     /// If the directory cannot be used, the store is closed (see [`Self::closed_reason`]).
     pub fn open(directory: impl Into<PathBuf>, max_size: u64) -> Self {
         let mut store = Self { directory: directory.into(), max_size, ..Self::closed("not opened yet") };
-        match store.claim() {
+        // if what was left cannot be listed, nothing may be deleted or paid for, so stay closed
+        match store.claim().and_then(|lock| store.load().map(|()| lock)) {
             Ok(lock) => {
                 store.closed = None;
                 store._lock = Some(lock);
-                store.load();
+                store
             }
-            Err(e) => store.closed = Some(e.to_string()),
+            Err(e) => Self::closed(&e.to_string()),
         }
-        store
     }
 
     /// A store that holds nothing and refuses writes, giving `reason`.
@@ -182,6 +186,8 @@ impl QueueStore {
             pointers: Default::default(),
             unfinished: Default::default(),
             batches_unreadable: false,
+            given_up: Default::default(),
+            resuming: AtomicBool::new(false),
         }
     }
 
@@ -190,7 +196,16 @@ impl QueueStore {
         self.closed.as_deref()
     }
 
-    /// Takes the lock on the directory, and checks that it can be written to.
+    /// Checks that writes can be saved. If not, they are refused until they can, e.g. once there is
+    /// space on the disk again.
+    pub fn check_writable(&self) -> io::Result<()> {
+        for kind in [CHUNKS, COMMANDS, BATCHES] {
+            temporary_file(&self.create_directory(kind)?)?.write_all(b"check")?;
+        }
+        Ok(())
+    }
+
+    /// Takes the lock on the directory.
     fn claim(&self) -> io::Result<File> {
         for kind in [CHUNKS, COMMANDS, BATCHES] {
             self.create_directory(kind)?;
@@ -203,14 +218,12 @@ impl QueueStore {
                 warn!("cannot lock [{}], as its file system has no locks: do not use it for another AntTP instance", self.directory.display()),
             Err(TryLockError::Error(e)) => return Err(e),
         }
-        for kind in [CHUNKS, COMMANDS, BATCHES] {
-            temporary_file(&self.directory.join(kind))?.write_all(b"check")?;
-        }
         Ok(lock)
     }
 
     /// Reads what an earlier run left, and deletes what nothing needs any more.
-    fn load(&mut self) {
+    fn load(&mut self) -> io::Result<()> {
+        let saved_chunks = self.saved_chunks()?;
         for kind in [CHUNKS, COMMANDS, BATCHES] {
             self.remove_temporary_files(kind);
         }
@@ -225,7 +238,7 @@ impl QueueStore {
         for address in commands.iter().flat_map(SavedCommand::chunks) {
             held.by_address.entry(address).or_default().holders += 1;
         }
-        for (address, size) in self.saved_chunks() {
+        for (address, size) in saved_chunks {
             if commands_unreadable {
                 // any chunk may belong to a command that cannot be read, so keep them all
                 held.by_address.entry(address).or_default().holders += 1;
@@ -242,7 +255,7 @@ impl QueueStore {
 
         let (batches, batches_unreadable) = self.records::<SavedBatch>(BATCHES);
         for (id, batch) in batches {
-            let is_needed = |address: &XorName| commands_unreadable || held.by_address.get(address).is_some_and(|chunk| chunk.saved);
+            let is_needed = |address: &XorName| commands_unreadable || held.by_address.contains_key(address);
             let unresolved: HashSet<XorName> = batch.addresses.iter()
                 .filter(|address| batch.may_be_paid(address) && is_needed(address)).copied().collect();
             if unresolved.is_empty() {
@@ -252,9 +265,11 @@ impl QueueStore {
                 self.unfinished.add(id, batch, unresolved);
             }
         }
+        // a chunk missing from disk still belongs to the batch that paid for it, in case it is sent again
         self.batches_unreadable = batches_unreadable;
         self.chunks = Mutex::new(held);
         commands.iter().for_each(|command| self.track_pointer(command));
+        Ok(())
     }
 
     /// The writes an earlier run left to finish, oldest first. Those that cannot be resumed safely
@@ -324,16 +339,20 @@ impl QueueStore {
     }
 
     /// The addresses and sizes of the chunks on disk.
-    fn saved_chunks(&self) -> Vec<(XorName, u64)> {
-        let Ok(entries) = fs::read_dir(self.directory.join(CHUNKS)) else { return vec![] };
-        entries.flatten()
-            .filter_map(|entry| {
-                let mut address = XorName::default();
-                hex::decode_to_slice(entry.file_name().to_str()?, &mut address).ok()?;
-                let metadata = entry.metadata().ok()?;
-                metadata.is_file().then_some((address, metadata.len()))
-            })
-            .collect()
+    fn saved_chunks(&self) -> io::Result<Vec<(XorName, u64)>> {
+        let mut chunks = vec![];
+        for entry in fs::read_dir(self.directory.join(CHUNKS))? {
+            let entry = entry?;
+            let mut address = XorName::default();
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| hex::decode_to_slice(name, &mut address).is_ok()) {
+                let metadata = entry.metadata()?;
+                if metadata.is_file() {
+                    chunks.push((address, metadata.len()));
+                }
+            }
+        }
+        Ok(chunks)
     }
 
     /// Deletes files left half written by a crash.
@@ -371,6 +390,37 @@ impl QueueStore {
         self.release_chunks(&command.chunks());
     }
 
+    /// Deletes a command that succeeded, along with earlier ones that failed after paying but have
+    /// nothing left to do now: chunk writes whose chunks this one stored, and older writes to its pointer.
+    pub fn complete_command(&self, command: &SavedCommand) {
+        let stored: HashSet<XorName> = command.chunks().into_iter().collect();
+        let done: Vec<SavedCommand> = self.given_up.lock().unwrap()
+            .extract_if(.., |failed| failed.id != command.id && failed.chunks().iter().all(|address| stored.contains(address)))
+            .collect();
+        done.iter().for_each(|failed| self.remove_command(failed));
+
+        // writes to a pointer finish in order, so any that are older have failed
+        let superseded: Vec<String> = {
+            let pointers = self.pointers.lock().unwrap();
+            match pointers.get(&command.id) {
+                Some((order, pointer)) => pointers.iter()
+                    .filter(|(_, (other_order, other))| other_order < order && other.address() == pointer.address())
+                    .map(|(id, _)| id.clone()).collect(),
+                None => vec![],
+            }
+        };
+        for id in superseded {
+            self.remove_record(COMMANDS, &id);
+            self.pointers.lock().unwrap().remove(&id);
+        }
+        self.remove_command(command);
+    }
+
+    /// Keeps a chunk write that failed after paying, or possibly paying, to be finished later.
+    pub fn keep_command(&self, command: &SavedCommand) {
+        self.given_up.lock().unwrap().push(command.clone());
+    }
+
     pub fn save_batch(&self, id: &str, batch: &SavedBatch) -> io::Result<()> {
         self.save_record(BATCHES, id, batch)
     }
@@ -389,20 +439,23 @@ impl QueueStore {
         if let Some(reason) = &self.closed {
             return Err(io::Error::other(reason.clone()));
         }
-        let unsaved: Vec<&DataChunk> = {
+        {
             let mut held = self.chunks.lock().unwrap();
             self.check_room(&held, chunks)?;
-            chunks.iter().filter(|chunk| {
+            for chunk in chunks {
                 let entry = held.by_address.entry(chunk.address).or_default();
                 entry.holders += 1;
-                let (saved, new_size) = (entry.saved, if entry.size == 0 { chunk.content.len() as u64 } else { 0 });
+                let new_size = if entry.size == 0 { chunk.content.len() as u64 } else { 0 };
                 entry.size += new_size;
                 held.size += new_size;
-                !saved
-            }).collect()
-        };
+            }
+        }
         // not under the lock, so one upload does not hold up another. Two commands saving the
-        // same chunk at once both write it, which is harmless as the content is the same.
+        // same chunk at once both write it, which is harmless as the content is the same. A chunk
+        // that is already queued is checked, as sending it again should repair a damaged one.
+        let unsaved: Vec<&DataChunk> = chunks.iter()
+            .filter(|chunk| !matches!(self.chunk(&chunk.address), Ok(Some(_))))
+            .collect();
         let saved = self.save_chunks(&unsaved);
         if saved.is_err() {
             self.release_chunks(&chunks.iter().map(|chunk| chunk.address).collect::<Vec<_>>());
@@ -411,7 +464,9 @@ impl QueueStore {
         let mut held = self.chunks.lock().unwrap();
         for chunk in unsaved {
             if let Some(entry) = held.by_address.get_mut(&chunk.address) {
-                entry.saved = true;
+                let (old_size, size) = (entry.size, chunk.content.len() as u64);
+                (entry.saved, entry.size) = (true, size);
+                held.size = held.size - old_size + size;
             }
         }
         Ok(())
@@ -498,7 +553,9 @@ impl QueueStore {
             }
         };
         let mut unreadable = false;
-        let records = entries.flatten()
+        // collected first, so that failing to list an entry is noticed
+        let entries: Vec<_> = entries.filter_map(|entry| entry.inspect_err(|_| unreadable = true).ok()).collect();
+        let records = entries.into_iter()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|extension| extension == "record"))
             .filter_map(|path| {
@@ -782,6 +839,102 @@ mod tests {
         let store = open(&directory);
         assert!(store.resumable().is_empty(), "its chunks may be paid for");
         assert_eq!((files(&store, CHUNKS), files(&store, COMMANDS), files(&store, BATCHES)), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_store_stays_closed_if_its_chunks_cannot_be_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        store.add_command(&upload(1, &[chunk(1)]), &[chunk(1)]).unwrap();
+        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashSet::from([chunk(1).address]), state: UploadState::default() };
+        store.save_batch("paid", &batch).unwrap();
+        drop(store);
+        let chunks = directory.path().join(CHUNKS);
+        fs::rename(&chunks, directory.path().join("moved")).unwrap();
+        fs::write(&chunks, b"").unwrap();
+        assert!(QueueStore::open(directory.path(), ROOM).closed_reason().is_some());
+
+        fs::remove_file(&chunks).unwrap();
+        fs::rename(directory.path().join("moved"), &chunks).unwrap();
+        let store = open(&directory);
+        assert_eq!((files(&store, CHUNKS), files(&store, COMMANDS), files(&store, BATCHES)), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_payment_is_kept_for_a_chunk_that_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        store.add_command(&upload(1, &[chunk(1)]), &[chunk(1)]).unwrap();
+        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashSet::from([chunk(1).address]), state: UploadState::default() };
+        store.save_batch("paid", &batch).unwrap();
+        fs::remove_file(store.chunk_path(&chunk(1).address)).unwrap();
+        drop(store);
+
+        let store = open(&directory);
+        assert!(store.unfinished.get(&chunk(1).address).is_some());
+        // sent again, it is there to be finished
+        store.add_command(&upload(2, &[chunk(1)]), &[chunk(1)]).unwrap();
+        assert!(store.chunk(&chunk(1).address).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_sending_a_chunk_again_repairs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        let first = upload(1, &[chunk(1)]);
+        store.add_command(&first, &[chunk(1)]).unwrap();
+        for damage in [Some(b"bad"), None] {
+            match damage {
+                Some(content) => fs::write(store.chunk_path(&chunk(1).address), content).unwrap(),
+                None => fs::remove_file(store.chunk_path(&chunk(1).address)).unwrap(),
+            }
+            let second = upload(2, &[chunk(1)]);
+            store.add_command(&second, &[chunk(1)]).unwrap();
+            assert!(store.chunk(&chunk(1).address).unwrap().is_some());
+            store.remove_command(&second);
+        }
+        assert_eq!(store.chunks.lock().unwrap().size, 8);
+        store.remove_command(&first);
+        assert_eq!(store.chunks.lock().unwrap().size, 0);
+    }
+
+    #[test]
+    fn test_success_removes_the_failed_write_it_repeats() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        let (failed, other) = (upload(1, &[chunk(1), chunk(2)]), upload(2, &[chunk(2), chunk(3)]));
+        store.add_command(&failed, &[chunk(1), chunk(2)]).unwrap();
+        store.add_command(&other, &[chunk(2), chunk(3)]).unwrap();
+        store.keep_command(&failed);
+        store.keep_command(&other);
+
+        let again = upload(3, &[chunk(1), chunk(2)]);
+        store.add_command(&again, &[chunk(1), chunk(2)]).unwrap();
+        store.complete_command(&again);
+        assert_eq!((files(&store, CHUNKS), files(&store, COMMANDS)), (2, 1), "only the other failed write is left");
+        assert_eq!(store.chunks.lock().unwrap().size, 16);
+    }
+
+    #[test]
+    fn test_success_removes_older_writes_to_the_same_pointer() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        let save = |id, seed, target| {
+            let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[seed; 32]);
+            let pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [target; 32])).unwrap();
+            let write = SavedWrite::Pointer(SavedPointer { action: PointerAction::Update, record: pointer.to_bytes(), payment: None });
+            let command = SavedCommand::new(id, write);
+            store.add_command(&command, &[]).unwrap();
+            (command, pointer)
+        };
+        let (failed, _) = save(1, 1, 1);
+        let (other, _) = save(2, 2, 1);
+        let (newer, _) = save(3, 1, 2);
+        let (latest, pointer) = save(4, 1, 3);
+        store.complete_command(&newer);
+        let left: Vec<String> = store.commands().into_iter().map(|command| command.id).collect();
+        assert_eq!(left, vec![other.id, latest.id], "[{}] must not be resumed over a newer write", failed.id);
+        assert_eq!(store.pointer(&pointer.address()).unwrap().state_id(), pointer.state_id());
     }
 
     #[test]

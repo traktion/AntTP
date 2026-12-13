@@ -101,17 +101,19 @@ const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 #[async_trait]
 impl Command for CreatePublicDataCommand {
     async fn execute(&self) -> Result<(), CommandError> {
+        let data_address_hex = hex::encode(self.data_address);
+        let addresses = self.progress.lock().unwrap().pending.clone();
+        // all read before any is sent, so that they are gathered into full batches, and nothing is
+        // paid for if one cannot be read, as the data would be of no use without it
+        let chunks = join_all(addresses.into_iter().map(|address| self.queue_store.load_chunk(address))).await
+            .into_iter().collect::<Result<Vec<_>, _>>()?;
         let (client, batcher) = {
             let mut client_harness = self.client_harness.get_ref().lock().await;
             let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
             (client, client_harness.chunk_batcher())
         };
-        let data_address_hex = hex::encode(self.data_address);
-        let addresses = self.progress.lock().unwrap().pending.clone();
-        // all read before any is sent, so that they are gathered into full batches
-        let chunks = join_all(addresses.into_iter().map(|address| self.queue_store.load_chunk(address))).await;
         debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, chunks.len(), self.chunk_count);
-        let outcomes = join_all(chunks.into_iter().map(async |chunk| batcher.put(client.clone(), chunk?).await)).await;
+        let outcomes = join_all(chunks.into_iter().map(|chunk| batcher.put(client.clone(), chunk))).await;
         self.progress.lock().unwrap().settle(outcomes)?;
         info!("public data at address [{}] created successfully with [{}] chunks", data_address_hex, self.chunk_count);
         Ok(())
@@ -148,8 +150,10 @@ impl Command for CreatePublicDataCommand {
                     // e.g. the network could not be reached after a restart
                     || progress.pending.iter().any(|address| self.queue_store.unfinished.get(address).is_some())
             };
-        if !unresolved {
-            self.queue_store.remove_command(&self.saved);
+        match error {
+            None => self.queue_store.complete_command(&self.saved),
+            Some(_) if unresolved => self.queue_store.keep_command(&self.saved),
+            Some(_) => self.queue_store.remove_command(&self.saved),
         }
     }
 
@@ -197,6 +201,19 @@ mod tests {
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
         let harness = Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone())));
         CreatePublicDataCommand::new(harness, chunks[0].address, chunks, store)
+    }
+
+    #[tokio::test]
+    async fn test_nothing_is_sent_if_a_chunk_cannot_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = saved_command(&directory, vec![chunk(1), chunk(2)]);
+        command.save().unwrap();
+        std::fs::write(directory.path().join("chunks").join(hex::encode(chunk(2).address)), b"damaged").unwrap();
+
+        // fails before it even connects, so nothing can be paid for
+        let error = command.execute().await.unwrap_err();
+        assert!(matches!(&error, CommandError::Unrecoverable(message) if message.contains("damaged")));
+        assert_eq!(command.progress.lock().unwrap().pending.len(), 2);
     }
 
     #[test]

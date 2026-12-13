@@ -96,8 +96,9 @@ impl ChunkBatcher {
     /// of those that are still to be stored.
     async fn finish_with(store: &Arc<QueueStore>, batch: &Arc<UnfinishedBatch>, address: &XorName,
                          attempt: impl AsyncFnOnce(&mut ChunkUpload, HashSet<XorName>) -> (Outcomes, Outcomes)) -> Result<(), CommandError> {
+        let asked_at = std::time::Instant::now();
         let mut progress = batch.progress.lock().await;
-        if let Some(outcome) = progress.outcomes.remove(address) {
+        if let Some(outcome) = progress.outcomes.remove(address) && asked_at <= progress.tried_at {
             return outcome;
         }
         if !progress.unresolved.contains(address) {
@@ -120,6 +121,7 @@ impl ChunkBatcher {
         progress.saved = upload.saved();
         progress.unresolved.retain(|address| !settled.contains_key(address));
         store.unfinished.remove(batch, settled.keys());
+        progress.tried_at = std::time::Instant::now();
         progress.outcomes = settled.into_iter().chain(unresolved).collect();
         if progress.unresolved.is_empty() {
             upload.finish().await;
@@ -212,7 +214,8 @@ impl ChunkBatcher {
             let retry = if upload.payment_is_unknown() {
                 // this can take a while, so let other batches upload meanwhile
                 drop(permit.take());
-                follow_ups.get_or_insert_with(FollowUps::new).wait().await
+                // a payment that was never sent, and now is too old to be, has nothing to wait for
+                !upload.payment_is_stale() && follow_ups.get_or_insert_with(FollowUps::new).wait().await
             } else if paid_retries < MAX_PAID_RETRIES {
                 paid_retries += 1;
                 sleep(Duration::from_secs(paid_retries * paid_retries)).await;
@@ -349,14 +352,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (store, batch, addresses) = unfinished_batch(&directory);
         let unresolved = || Err(CommandError::Unresolved("paid for".to_string()));
-        let first = ChunkBatcher::finish_with(&store, &batch, &addresses[0], async |_: &mut ChunkUpload, _| {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let finish = |address| ChunkBatcher::finish_with(&store, &batch, address, async |_: &mut ChunkUpload, _| {
+            assert_eq!(attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0, "one attempt covers them all");
             let unpaid = Err(CommandError::Recoverable("not paid".to_string()));
             (HashMap::from([(addresses[0], Ok(())), (addresses[1], unpaid)]), HashMap::from([(addresses[2], unresolved())]))
-        }).await;
-        assert!(first.is_ok());
-        let collect = |address| ChunkBatcher::finish_with(&store, &batch, address, async |_: &mut ChunkUpload, _| panic!("already tried"));
-        assert!(matches!(collect(&addresses[1]).await, Err(CommandError::Recoverable(_))));
-        assert!(matches!(collect(&addresses[2]).await, Err(CommandError::Unresolved(_))));
+        });
+        let outcomes = futures_util::future::join_all(addresses.iter().map(finish)).await;
+        assert!(outcomes[0].is_ok());
+        assert!(matches!(outcomes[1], Err(CommandError::Recoverable(_))));
+        assert!(matches!(outcomes[2], Err(CommandError::Unresolved(_))));
         // the unpaid chunk is free to go in a new batch, but the paid one is not
         assert!(store.unfinished.get(&addresses[1]).is_none());
         assert!(store.unfinished.get(&addresses[2]).is_some());
@@ -369,6 +374,22 @@ mod tests {
         }).await;
         assert!(again.is_ok());
         assert!(!directory.path().join("batches").join("batch.record").exists());
+    }
+
+    #[tokio::test]
+    async fn test_chunk_sent_later_does_not_get_an_old_outcome() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, batch, addresses) = unfinished_batch(&directory);
+        let failed = ChunkBatcher::finish_with(&store, &batch, &addresses[0], async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+            (HashMap::new(), wanted.into_iter().map(|address| (address, Err(CommandError::Unresolved("offline".to_string())))).collect())
+        }).await;
+        assert!(failed.is_err());
+
+        // nobody was waiting for this chunk's outcome, so sending it later tries the network again
+        let later = ChunkBatcher::finish_with(&store, &batch, &addresses[1], async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+            (wanted.into_iter().map(|address| (address, Ok(()))).collect(), HashMap::new())
+        }).await;
+        assert!(later.is_ok());
     }
 
     #[tokio::test]

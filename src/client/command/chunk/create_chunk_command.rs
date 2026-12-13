@@ -82,8 +82,10 @@ impl Command for CreateChunkCommand {
         // an unresolved write stays on disk, along with the batch that paid for it. The last error may
         // not tell, e.g. if the network could not be reached after a restart.
         let unresolved = matches!(error, Some(CommandError::Unresolved(_))) || self.queue_store.unfinished.get(&self.address).is_some();
-        if !unresolved {
-            self.queue_store.remove_command(&self.saved);
+        match error {
+            None => self.queue_store.complete_command(&self.saved),
+            Some(_) if unresolved => self.queue_store.keep_command(&self.saved),
+            Some(_) => self.queue_store.remove_command(&self.saved),
         }
     }
 

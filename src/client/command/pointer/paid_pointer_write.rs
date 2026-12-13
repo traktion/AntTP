@@ -49,6 +49,11 @@ impl PaidPointerWrite {
         self.payment().is_some_and(|payment| payment.transaction.is_some())
     }
 
+    /// Whether the record is paid for, and only has to be stored.
+    pub fn is_paid(&self) -> bool {
+        self.payment().is_some_and(|payment| payment.proof.is_some())
+    }
+
     /// Saves the write to disk. Blocks, so call it from the blocking pool.
     pub fn save(&self) -> io::Result<()> {
         self.queue_store.add_command(&self.command, &[])
@@ -60,7 +65,8 @@ impl PaidPointerWrite {
         match error {
             Some(_) if self.may_be_paid() =>
                 warn!("pointer write [{}] is paid for, or may be, but is not stored: keeping it on disk", self.command.id),
-            _ => self.queue_store.remove_command(&self.command),
+            Some(_) => self.queue_store.remove_command(&self.command),
+            None => self.queue_store.complete_command(&self.command),
         }
     }
 
@@ -118,8 +124,10 @@ impl PaidPointerWrite {
             };
             match result {
                 Err(CommandError::Unresolved(reason)) => {
-                    warn!("{} (checking again)", reason);
-                    if !follow_ups.wait().await {
+                    // a payment that was never sent, and now is too old to be, has nothing to wait for
+                    let is_stale = self.payment().is_some_and(|payment| !quotes_are_fresh(&[payment.plan]));
+                    warn!("{} ({})", reason, if is_stale { "too old to be of use: giving up for now" } else { "checking again" });
+                    if is_stale || !follow_ups.wait().await {
                         return Err(CommandError::Unresolved(reason));
                     }
                 }
@@ -129,7 +137,7 @@ impl PaidPointerWrite {
     }
 
     /// Gives up on a payment for a record that can never be stored.
-    fn abandon(&self) {
+    pub fn abandon(&self) {
         self.pointer.lock().unwrap().payment = None;
     }
 
@@ -218,7 +226,7 @@ mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
+    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
 
     fn pointer() -> Pointer {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
@@ -329,6 +337,21 @@ mod tests {
         assert!(matches!(error, CommandError::Recoverable(_)), "safe to start over: {:?}", error);
         assert_eq!(chain.broadcast_numbers(), vec![1, 1, 1], "must only send the first payment");
         assert!(write.payment().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_payment_too_old_to_send_is_not_waited_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let write = quoted_write(&store);
+        let plan = plan(pointer().state_id(), SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60));
+        // signed by an earlier run, which stopped before sending it
+        write.pointer.lock().unwrap().payment = Some(PointerPayment { plan, transaction: Some(transaction(7)), proof: None });
+        let chain = FakeChain::new(vec![], vec![]);
+        let started = tokio::time::Instant::now();
+        assert!(matches!(write.pay_and_follow_up(&chain, || async {}).await, Err(CommandError::Unresolved(_))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "must not hold up other writes");
+        assert!(chain.broadcast_numbers().is_empty() && write.may_be_paid());
     }
 
     #[tokio::test]

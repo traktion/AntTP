@@ -1,6 +1,7 @@
 #[double]
 use crate::client::ChunkCachingClient;
 use crate::controller::{DataKey, StoreType};
+use crate::error::chunk_error::ChunkError;
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
 use crate::model::pnr::{PnrRecord, PnrZone};
@@ -152,7 +153,7 @@ impl PnrService {
             .map_err(|e| CreateError::Serialization(e.to_string()))?;
         let zone_address = self.chunk_caching_client
             .chunk_put(&DataChunk::from_content(Bytes::from(zone_json)), store_type).await
-            .map_err(|e| CreateError::InvalidData(e.to_string()))?;
+            .map_err(zone_error)?;
         Ok(hex::encode(zone_address))
     }
 
@@ -209,6 +210,14 @@ fn merge_records(pnr_zone: &mut PnrZone, records: std::collections::HashMap<Stri
     }
 }
 
+/// Why a zone was not stored. A refused write keeps its status, e.g. when the write queue is full.
+fn zone_error(error: ChunkError) -> CreateError {
+    match error {
+        ChunkError::CreateError(e) => e,
+        e => CreateError::InvalidData(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +242,14 @@ mod tests {
         assert!(matches!(zone.records.get("old").unwrap().record_type, PnrRecordType::X));
         assert_eq!(zone.records.get("keep").unwrap().address, "addr2");
         assert_eq!(zone.records.get("new").unwrap().address, "addr4");
+    }
+
+    #[test]
+    fn test_refused_zone_keeps_its_status() {
+        use actix_web::ResponseError;
+        let status = |error: CreateError| PointerError::from(zone_error(error.into())).status_code().as_u16();
+        assert_eq!(status(CreateError::QueueFull("full".to_string())), 503);
+        assert_eq!(status(CreateError::TooLarge("large".to_string())), 413);
     }
 
     #[test]

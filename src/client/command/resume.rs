@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use actix_web::web::Data;
@@ -39,9 +40,18 @@ fn resume(saved: SavedCommand, client_harness: Data<Mutex<ClientHarness>>, queue
     })
 }
 
-/// Waits until the network can take writes. Commands give up after about a minute of failures, so
-/// resuming them while AntTP is offline (e.g. as the computer starts) would lose them.
-pub async fn wait_until_online(client_harness: Data<Mutex<ClientHarness>>) {
+/// Waits until saved writes can run. Commands give up after about a minute of failures, so resuming
+/// them while AntTP is offline (e.g. as the computer starts) or the disk is full would lose them.
+pub async fn wait_until_ready(client_harness: Data<Mutex<ClientHarness>>, queue_store: Arc<QueueStore>) {
+    while let Err(e) = queue_store.run(|store| store.check_writable()).await {
+        warn!("cannot save payments, so queued writes are not resumed: trying again in {:?}: {}", RECONNECT_INTERVAL, e);
+        sleep(RECONNECT_INTERVAL).await;
+    }
+    wait_until_online(client_harness).await;
+    queue_store.resuming.store(false, Ordering::Relaxed);
+}
+
+async fn wait_until_online(client_harness: Data<Mutex<ClientHarness>>) {
     loop {
         // not in the match, which would hold the lock while waiting
         let client = client_harness.get_ref().lock().await.get_client().await;

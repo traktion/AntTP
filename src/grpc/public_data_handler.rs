@@ -24,7 +24,7 @@ impl PublicDataHandler {
 
 impl From<PublicDataError> for Status {
     fn from(error: PublicDataError) -> Self {
-        Status::internal(error.to_string())
+        super::status_of(&error)
     }
 }
 

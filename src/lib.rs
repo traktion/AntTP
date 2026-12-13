@@ -56,7 +56,7 @@ use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::ClientHarness;
 use crate::client::queue_store::QueueStore;
 use client::command::executor::Executor;
-use client::command::resume::{saved_commands, wait_until_online};
+use client::command::resume::{saved_commands, wait_until_ready};
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
 use crate::client::command::bookmark_resolver::update_bookmark_resolver_command::UpdateBookmarkResolverCommand;*/
 use crate::client::command::command_details::CommandDetails;
@@ -177,6 +177,9 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     if !ant_tp_config.uploads_disabled && let Some(reason) = queue_store.closed_reason() {
         log::error!("Cannot use the queue directory [{}], so network writes will be refused: {}. Set another one with --queue-directory",
             ant_tp_config.queue_directory, reason);
+    } else if !ant_tp_config.uploads_disabled && let Err(e) = queue_store.check_writable() {
+        log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
+            ant_tp_config.queue_directory, e);
     }
     let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone(), queue_store.clone())));
 
@@ -198,9 +201,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         saved_commands.clear();
     } else if !saved_commands.is_empty() {
         info!("Resuming [{}] network writes from an earlier run once connected", saved_commands.len());
+        queue_store.resuming.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let command_executor = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone(),
-        saved_commands, wait_until_online(client_harness_data.clone())).await;
+        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone())).await;
     let command_executor_data = Data::new(command_executor.clone());
 
     let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone(), queue_store);

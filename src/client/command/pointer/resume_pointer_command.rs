@@ -37,8 +37,10 @@ impl ResumePointerCommand {
         let address = self.record.address();
         let finality = client.pointer_finality(&address).await.map_err(CommandError::before_payment)?;
         let current = client.pointer_get(&address).await.map_err(CommandError::before_payment)?;
-        let is_stored = check_state(self.action, &self.record, current.as_ref(), &finality)?;
-        if !is_stored && self.is_transfer() {
+        // a payment may already have been made, so only give it up if the pointer has moved on
+        let must_check_all = self.is_transfer() && !self.write.may_be_paid();
+        let is_stored = check_state(self.action, &self.record, current.as_ref(), &finality, must_check_all)?;
+        if !is_stored && must_check_all {
             let recipient = self.record.target().address;
             match client.pointer_controller(&recipient).await {
                 Ok(controller) if recipient == address || controller.transfers.contains(&address) =>
@@ -52,13 +54,28 @@ impl ResumePointerCommand {
         Ok(is_stored)
     }
 
+    /// Whether nothing is left to do, given the outcome of [`Self::is_stored`]. A write that the pointer
+    /// has moved past is given up, even if it is paid for, as it could undo a newer one.
+    fn is_done(&self, is_stored: Result<bool, CommandError>) -> Result<bool, CommandError> {
+        if matches!(is_stored, Err(CommandError::Unrecoverable(_))) {
+            self.write.abandon();
+        }
+        // a paid record is stored again, which costs nothing, as too few peers may hold it
+        Ok(is_stored? && !self.write.is_paid())
+    }
+
     fn is_transfer(&self) -> bool {
         self.action == PointerAction::Finalize && self.record.target().kind() == Some(PointerTargetKind::Pointer)
     }
 }
 
-/// Whether the network already holds `record`, or an error if it would not take it.
-fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer>, finality: &PointerFinality) -> Result<bool, CommandError> {
+/// Whether the network already holds `record`, or an error if it would not take it, or if it would
+/// replace a newer write: of two states with the same counter, the network keeps the one with the
+/// smaller target, whichever was sent last.
+///
+/// `must_check_all` is for transfers, which cannot be taken back: every peer has to answer, as a
+/// silent one may hold another final state.
+fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer>, finality: &PointerFinality, must_check_all: bool) -> Result<bool, CommandError> {
     let moved = |reason: &str| Err(CommandError::Unrecoverable(format!("the pointer {} since this write was queued: send it again if it is still wanted", reason)));
     match &finality.status {
         FinalityStatus::Open { .. } => {}
@@ -72,8 +89,7 @@ fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer
         Some(current) if current.counter() >= record.counter() => return moved("was updated"),
         _ => {}
     }
-    if action == PointerAction::Finalize && finality.answered < finality.group {
-        // a final state cannot be taken back, and a peer that did not answer may hold another
+    if must_check_all && finality.answered < finality.group {
         return Err(CommandError::Recoverable(format!("only {} of the pointer's {} closest peers answered", finality.answered, finality.group)));
     }
     Ok(false)
@@ -85,8 +101,7 @@ impl Command for ResumePointerCommand {
         let client = self.client_harness.get_ref().lock().await.get_client().await
             .map_err(CommandError::before_payment)?;
         let address_hex = hex::encode(self.record.address());
-        // a record that may be paid for is stored with its payment, which is safe to repeat
-        if !self.write.may_be_paid() && self.is_stored(&client).await? {
+        if self.is_done(self.is_stored(&client).await)? {
             info!("pointer at address [{}] was stored before", address_hex);
             return Ok(());
         }
@@ -141,6 +156,10 @@ impl Command for ResumePointerCommand {
 mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, FINAL_COUNTER};
+    use clap::Parser;
+    use crate::client::payment_journal::tests::{plan, transaction};
+    use crate::client::queue_store::{PointerPayment, SavedWrite};
+    use crate::config::anttp_config::AntTpConfig;
 
     /// The pointer's states at counters 0 and 1, and a final one.
     fn states() -> [Pointer; 3] {
@@ -167,17 +186,17 @@ mod tests {
     #[test]
     fn test_record_that_is_already_stored_is_not_paid_for() {
         let [first, second, last] = states();
-        assert!(check_state(PointerAction::Create, &first, Some(&first), &open()).unwrap());
-        assert!(check_state(PointerAction::Update, &second, Some(&second), &open()).unwrap());
-        assert!(check_state(PointerAction::Finalize, &last, Some(&last), &held_final(&last)).unwrap());
+        assert!(check_state(PointerAction::Create, &first, Some(&first), &open(), false).unwrap());
+        assert!(check_state(PointerAction::Update, &second, Some(&second), &open(), false).unwrap());
+        assert!(check_state(PointerAction::Finalize, &last, Some(&last), &held_final(&last), false).unwrap());
     }
 
     #[test]
     fn test_record_that_follows_the_current_state_is_stored() {
         let [first, second, last] = states();
-        assert!(!check_state(PointerAction::Create, &first, None, &open()).unwrap());
-        assert!(!check_state(PointerAction::Update, &second, Some(&first), &open()).unwrap());
-        assert!(!check_state(PointerAction::Finalize, &last, Some(&second), &open()).unwrap());
+        assert!(!check_state(PointerAction::Create, &first, None, &open(), false).unwrap());
+        assert!(!check_state(PointerAction::Update, &second, Some(&first), &open(), false).unwrap());
+        assert!(!check_state(PointerAction::Finalize, &last, Some(&second), &open(), false).unwrap());
     }
 
     #[test]
@@ -189,15 +208,50 @@ mod tests {
             // even if only one peer holds the final state
             (PointerAction::Update, &second, Some(&first), held_final(&last)),
         ] {
-            assert!(matches!(check_state(action, record, current, &finality), Err(CommandError::Unrecoverable(_))));
+            assert!(matches!(check_state(action, record, current, &finality, false), Err(CommandError::Unrecoverable(_))));
         }
     }
 
     #[test]
-    fn test_final_state_needs_every_peer_to_answer() {
-        let [first, second, last] = states();
+    fn test_write_does_not_compete_with_another_at_the_same_counter() {
+        let (_, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
+        let [first, stored, _] = states();
+        // its smaller target would win, although it is older
+        let older = first.update(&secret_key, PointerTarget::new(PointerTargetKind::Chunk, [0; 32])).unwrap();
+        assert!(older.replaces(&stored));
+        assert!(matches!(check_state(PointerAction::Update, &older, Some(&stored), &open(), false), Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[test]
+    fn test_only_a_transfer_needs_every_peer_to_answer() {
+        let [first, _, last] = states();
         let partial = finality(FinalityStatus::Open { counter: None }, 6);
-        assert!(matches!(check_state(PointerAction::Finalize, &last, Some(&first), &partial), Err(CommandError::Recoverable(_))));
-        assert!(!check_state(PointerAction::Update, &second, Some(&first), &partial).unwrap());
+        assert!(matches!(check_state(PointerAction::Finalize, &last, Some(&first), &partial, true), Err(CommandError::Recoverable(_))));
+        assert!(!check_state(PointerAction::Finalize, &last, Some(&first), &partial, false).unwrap());
+    }
+
+    #[test]
+    fn test_paid_write_is_given_up_only_if_the_pointer_moved_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
+        let harness = Data::new(Mutex::new(ClientHarness::new(evmlib::Network::ArbitrumOne, config, store.clone())));
+        let [first, _, _] = states();
+        let plan = plan(first.state_id(), std::time::SystemTime::now());
+        let payment = Some(PointerPayment { plan, transaction: Some(transaction(1)), proof: Some(vec![1]) });
+        let pointer = SavedPointer { action: PointerAction::Update, record: first.to_bytes(), payment };
+        let saved = SavedCommand::new(1, SavedWrite::Pointer(pointer.clone()));
+        let command = ResumePointerCommand::new(1, harness, saved, pointer, store.clone()).unwrap();
+        command.save().unwrap();
+
+        assert!(!command.is_done(Ok(false)).unwrap());
+        assert!(!command.is_done(Ok(true)).unwrap(), "may be held by too few peers");
+        let error = command.is_done(Err(CommandError::Recoverable("offline".to_string()))).unwrap_err();
+        command.finished(Some(&error));
+        assert_eq!(store.commands().len(), 1);
+
+        let error = command.is_done(Err(CommandError::Unrecoverable("moved on".to_string()))).unwrap_err();
+        command.finished(Some(&error));
+        assert!(store.commands().is_empty());
     }
 }

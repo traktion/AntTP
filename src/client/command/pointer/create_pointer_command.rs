@@ -1,5 +1,7 @@
+use std::io;
+use std::sync::Arc;
 use actix_web::web::Data;
-use ant_core::data::{pointer_address, MlDsaPublicKey, MlDsaSecretKey, PointerTarget};
+use ant_core::data::{pointer_address, MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget};
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use log::{debug, info};
@@ -9,6 +11,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
+use crate::client::queue_store::{PointerAction, QueueStore};
 
 pub struct CreatePointerCommand {
     id: u128,
@@ -20,9 +23,12 @@ pub struct CreatePointerCommand {
 }
 
 impl CreatePointerCommand {
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, secret_key: MlDsaSecretKey, owner: MlDsaPublicKey, target: PointerTarget) -> Self {
+    /// `pointer` is the wanted state, signed from what is known locally. It is saved to disk, and
+    /// replaced once the record that follows the network's current state is signed.
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, secret_key: MlDsaSecretKey, pointer: &Pointer, queue_store: Arc<QueueStore>) -> Self {
         let id = rand::random::<u128>();
-        Self { id, client_harness, secret_key, owner, target, write: PaidPointerWrite::new() }
+        let write = PaidPointerWrite::new(id, PointerAction::Create, pointer, queue_store);
+        Self { id, client_harness, secret_key, owner: pointer.owner().clone(), target: pointer.target(), write }
     }
 
     fn address_hex(&self) -> String {
@@ -63,6 +69,14 @@ impl Command for CreatePointerCommand {
 
     fn lane(&self) -> CommandLane {
         CommandLane::Keyed(pointer_address(&self.owner).to_vec())
+    }
+
+    fn save(&self) -> io::Result<()> {
+        self.write.save()
+    }
+
+    fn finished(&self, error: Option<&CommandError>) {
+        self.write.finished(error);
     }
 
     fn name(&self) -> String {

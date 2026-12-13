@@ -46,14 +46,15 @@ impl ChunkCachingClient {
         chunk: &DataChunk,
         store_type: StoreType
     ) -> Result<XorName, ChunkError> {
-        self.caching_client.get_hybrid_cache().insert(hex::encode(chunk.address), Vec::from(chunk.content.clone()));
-        debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
         if store_type == StoreType::Network {
             let command = Box::new(
-                CreateChunkCommand::new(self.caching_client.get_client_harness().clone(), chunk.clone())
+                CreateChunkCommand::new(self.caching_client.get_client_harness().clone(), chunk.clone(), self.caching_client.get_queue_store().clone())
             );
             self.caching_client.send_create_command(command).await?;
         }
+        // only once the write is accepted, so a refused one is not served
+        debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
+        self.caching_client.get_hybrid_cache().insert(hex::encode(chunk.address), Vec::from(chunk.content.clone()));
         Ok(chunk.address)
     }
 

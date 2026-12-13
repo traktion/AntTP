@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::Arc;
 use actix_web::web::Data;
 use async_job::{Job, Schedule};
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use crate::error::{CheckError, CreateError, GetError, UpdateError};
 use mockall::mock;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::Command;
+use crate::client::queue_store::QueueStore;
 
 #[derive(Clone)]
 pub struct CachingClient {
@@ -16,12 +18,14 @@ pub struct CachingClient {
     pub ant_tp_config: AntTpConfig,
     pub hybrid_cache: Data<HybridCache<String, Vec<u8>>>,
     pub command_executor: Data<Sender<Box<dyn Command>>>,
+    pub queue_store: Arc<QueueStore>,
 }
 
 mock! {
     pub CachingClient {
         pub fn new(client_harness: Data<tokio::sync::Mutex<ClientHarness>>, ant_tp_config: AntTpConfig,
-                   hybrid_cache: Data<HybridCache<String, Vec<u8>>>, command_executor: Data<Sender<Box<dyn Command>>>) -> Self;
+                   hybrid_cache: Data<HybridCache<String, Vec<u8>>>, command_executor: Data<Sender<Box<dyn Command>>>,
+                   queue_store: Arc<QueueStore>) -> Self;
         pub async fn send_create_command(&self, command: Box<dyn Command>) -> Result<(), CreateError>;
         pub async fn send_update_command(&self, command: Box<dyn Command>) -> Result<(), UpdateError>;
         pub async fn send_get_command(&self, command: Box<dyn Command>) -> Result<(), GetError>;
@@ -29,6 +33,7 @@ mock! {
         pub fn get_hybrid_cache(&self) -> &Data<HybridCache<String, Vec<u8>>>;
         pub fn get_client_harness(&self) -> &Data<tokio::sync::Mutex<ClientHarness>>;
         pub fn get_ant_tp_config(&self) -> &AntTpConfig;
+        pub fn get_queue_store(&self) -> &Arc<QueueStore>;
     }
     impl Clone for CachingClient {
         fn clone(&self) -> Self;
@@ -56,15 +61,40 @@ impl Job for CachingClient {
     }
 }
 
+/// Why a command was not queued.
+enum QueueError {
+    Save(std::io::Error),
+    Stopped(String),
+}
+
+impl From<QueueError> for CreateError {
+    fn from(value: QueueError) -> Self {
+        match value {
+            QueueError::Save(e) => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            QueueError::Stopped(e) => Self::Command(e),
+        }
+    }
+}
+
+impl From<QueueError> for UpdateError {
+    fn from(value: QueueError) -> Self {
+        match value {
+            QueueError::Save(e) => Self::TemporaryStorage(format!("cannot save the queued write: {}", e)),
+            QueueError::Stopped(e) => Self::Command(e),
+        }
+    }
+}
+
 impl CachingClient {
 
     pub fn new(client_harness: Data<tokio::sync::Mutex<ClientHarness>>, ant_tp_config: AntTpConfig,
-               hybrid_cache: Data<HybridCache<String, Vec<u8>>>, command_executor: Data<Sender<Box<dyn Command>>>) -> Self {
+               hybrid_cache: Data<HybridCache<String, Vec<u8>>>, command_executor: Data<Sender<Box<dyn Command>>>,
+               queue_store: Arc<QueueStore>) -> Self {
         let cache_dir = ant_tp_config.clone().map_cache_directory;
         CachingClient::create_tmp_dir(cache_dir.clone());
 
         Self {
-            client_harness, ant_tp_config, hybrid_cache, command_executor
+            client_harness, ant_tp_config, hybrid_cache, command_executor, queue_store
         }
     }
 
@@ -80,18 +110,41 @@ impl CachingClient {
         &self.ant_tp_config
     }
 
+    /// Where queued writes are kept on disk until they finish.
+    pub fn get_queue_store(&self) -> &Arc<QueueStore> {
+        &self.queue_store
+    }
+
     fn create_tmp_dir(cache_dir: String) {
         if !fs::exists(cache_dir.clone()).unwrap() {
             fs::create_dir_all(cache_dir.clone()).unwrap_or_default()
         }
     }
 
+    /// Saves a command to disk and queues it. Either both happen or neither does, even if the
+    /// caller goes away meanwhile (e.g. the client disconnects).
+    async fn save_and_queue(&self, command: Box<dyn Command>) -> Result<(), QueueError> {
+        // waits for room first, so that nothing is saved if the caller gives up
+        let slot = self.command_executor.get_ref().clone().reserve_owned().await
+            .map_err(|e| QueueError::Stopped(e.to_string()))?;
+        // not cancelled along with the caller
+        tokio::spawn(async move {
+            let (command, saved) = tokio::task::spawn_blocking(move || {
+                let saved = command.save();
+                (command, saved)
+            }).await.map_err(|e| QueueError::Save(e.into()))?;
+            saved.map_err(QueueError::Save)?;
+            slot.send(command);
+            Ok(())
+        }).await.map_err(|e| QueueError::Save(e.into()))?
+    }
+
     pub async fn send_create_command(&self, command: Box<dyn Command>) -> Result<(), CreateError> {
-        Ok(self.command_executor.send(command).await?)
+        Ok(self.save_and_queue(command).await?)
     }
 
     pub async fn send_update_command(&self, command: Box<dyn Command>) -> Result<(), UpdateError> {
-        Ok(self.command_executor.send(command).await?)
+        Ok(self.save_and_queue(command).await?)
     }
 
     pub async fn send_get_command(&self, command: Box<dyn Command>) -> Result<(), GetError> {
@@ -140,12 +193,13 @@ mod tests {
         ]);
 
         let (tx, _) = mpsc::channel(1);
-        let client_harness = ClientHarness::new(ArbitrumOne, ant_tp_config.clone());
+        let queue_store = Arc::new(QueueStore::open(temp_dir.path().join("queue")));
+        let client_harness = ClientHarness::new(ArbitrumOne, ant_tp_config.clone(), queue_store.clone());
         let hybrid_cache = HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap();
 
         let ctx = MockCachingClient::new_context();
         ctx.expect()
-            .returning(|_client_harness, config, _hybrid_cache, _command_executor| {
+            .returning(|_client_harness, config, _hybrid_cache, _command_executor, _queue_store| {
                 let cache_dir = config.clone().map_cache_directory;
                 CachingClient::create_tmp_dir(cache_dir.clone());
                 MockCachingClient::default()
@@ -156,9 +210,69 @@ mod tests {
             ant_tp_config,
             Data::new(hybrid_cache),
             Data::new(tx),
+            queue_store,
         );
 
         assert!(cache_path.exists());
+    }
+
+    /// Takes a while to save, and counts how often it was.
+    struct SlowCommand {
+        saves: Arc<std::sync::atomic::AtomicUsize>,
+        can_save: bool,
+    }
+
+    #[async_trait]
+    impl Command for SlowCommand {
+        async fn execute(&self) -> Result<(), crate::client::command::error::CommandError> { Ok(()) }
+        fn action_hash(&self) -> Vec<u8> { vec![] }
+        fn id(&self) -> u128 { 0 }
+        fn save(&self) -> std::io::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.can_save { Ok(()) } else { Err(std::io::Error::other("disk full")) }
+        }
+    }
+
+    /// A caching client with room for one command.
+    async fn caching_client(directory: &tempfile::TempDir) -> (CachingClient, mpsc::Receiver<Box<dyn Command>>) {
+        let cache_dir = directory.path().join("cache").to_string_lossy().into_owned();
+        let config = AntTpConfig::parse_from(&["anttp", "--map-cache-directory", &cache_dir]);
+        let queue_store = Arc::new(QueueStore::open(directory.path().join("queue")));
+        let client_harness = Data::new(tokio::sync::Mutex::new(ClientHarness::new(ArbitrumOne, config.clone(), queue_store.clone())));
+        let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap());
+        let (sender, receiver) = mpsc::channel(1);
+        (CachingClient::new(client_harness, config, hybrid_cache, Data::new(sender), queue_store), receiver)
+    }
+
+    #[tokio::test]
+    async fn test_command_is_saved_and_queued_together_if_the_caller_goes_away() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::time::Duration;
+        let directory = tempdir().unwrap();
+        let (client, mut receiver) = caching_client(&directory).await;
+        let saves = Arc::new(AtomicUsize::new(0));
+        let command = || Box::new(SlowCommand { saves: saves.clone(), can_save: true });
+
+        // gives up while saving: the command is still queued
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.send_create_command(command())).await.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((saves.load(SeqCst), receiver.len()), (1, 1));
+
+        // gives up while the queue is full: the command is neither saved nor queued
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.send_create_command(command())).await.is_err());
+        receiver.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((saves.load(SeqCst), receiver.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_command_that_cannot_be_saved_is_refused() {
+        let directory = tempdir().unwrap();
+        let (client, receiver) = caching_client(&directory).await;
+        let command = Box::new(SlowCommand { saves: Default::default(), can_save: false });
+        assert!(matches!(client.send_create_command(command).await, Err(CreateError::TemporaryStorage(_))));
+        assert_eq!(receiver.len(), 0);
     }
 
     #[tokio::test]

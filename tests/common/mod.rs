@@ -50,6 +50,7 @@ fn start_server(options: ServerOptions) -> TestServer {
         "--listen-address".into(), listen_address.to_string(),
         "--https-listen-address".into(), https_listen_address.to_string(),
         "--map-cache-directory".into(), cache_dir.to_string_lossy().into_owned(),
+        "--queue-directory".into(), cache_dir.join("queue").to_string_lossy().into_owned(),
         "--grpc-disabled".into(),
         "--immutable-disk-cache-size".into(), "64".into(),
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)

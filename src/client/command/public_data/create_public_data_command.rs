@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Mutex as StdMutex;
+use std::io;
+use std::sync::{Arc, Mutex as StdMutex};
 use actix_web::web::Data;
 use ant_core::data::{DataChunk, XorName};
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
+use crate::client::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// Stores public data that is already encrypted: its content chunks, any child data map chunks
 /// and the root data map chunk, which `data_address` refers to.
@@ -22,14 +24,18 @@ pub struct CreatePublicDataCommand {
     data_address: XorName,
     chunk_count: usize,
     progress: StdMutex<UploadProgress>,
+    queue_store: Arc<QueueStore>,
+    saved: SavedCommand,
 }
 
 impl CreatePublicDataCommand {
     /// `chunks` must include the root data map chunk, or the data cannot be read back.
-    pub fn new(client_harness: Data<Mutex<ClientHarness>>, data_address: XorName, chunks: Vec<DataChunk>) -> Self {
+    pub fn new(client_harness: Data<Mutex<ClientHarness>>, data_address: XorName, chunks: Vec<DataChunk>, queue_store: Arc<QueueStore>) -> Self {
         let id = rand::random::<u128>();
         let progress = UploadProgress::new(chunks);
-        Self { id, client_harness, data_address, chunk_count: progress.pending.len(), progress: StdMutex::new(progress) }
+        let addresses = progress.pending.iter().map(|chunk| chunk.address).collect();
+        let saved = SavedCommand::new(id, SavedWrite::PublicData { address: data_address, chunks: addresses });
+        Self { id, client_harness, data_address, chunk_count: progress.pending.len(), progress: StdMutex::new(progress), queue_store, saved }
     }
 }
 
@@ -38,7 +44,7 @@ impl CreatePublicDataCommand {
 struct UploadProgress {
     pending: Vec<DataChunk>,
     /// Why chunks that must not be retried failed, e.g. paid for but not stored.
-    failures: Vec<String>,
+    failures: Vec<CommandError>,
 }
 
 impl UploadProgress {
@@ -50,7 +56,8 @@ impl UploadProgress {
     }
 
     /// Records the outcome of sending each pending chunk, in order. Returns a recoverable error
-    /// while chunks are left to retry, then an unrecoverable one if any chunk failed for good.
+    /// while chunks are left to retry, then an unresolved one if any chunk was paid for but not
+    /// stored, or an unrecoverable one if any failed for good.
     fn settle(&mut self, outcomes: Vec<Result<(), CommandError>>) -> Result<(), CommandError> {
         let mut retry_reason = None;
         let mut retry = vec![];
@@ -61,7 +68,7 @@ impl UploadProgress {
                     retry.push(chunk);
                     retry_reason = Some(reason);
                 }
-                Err(CommandError::Unrecoverable(reason)) => self.failures.push(reason),
+                Err(error) => self.failures.push(error),
             }
         }
         self.pending = retry;
@@ -69,8 +76,12 @@ impl UploadProgress {
         if let Some(reason) = retry_reason {
             return Err(CommandError::Recoverable(format!("[{}] chunks not stored yet: {}", self.pending.len(), reason)));
         }
-        match self.failures.first() {
-            Some(reason) => Err(CommandError::Unrecoverable(format!("[{}] chunks failed: {}", self.failures.len(), reason))),
+        let unresolved = self.failures.iter().find(|error| matches!(error, CommandError::Unresolved(_)));
+        match unresolved.or(self.failures.first()) {
+            Some(error) => {
+                let message = format!("[{}] chunks failed: {}", self.failures.len(), error);
+                Err(if unresolved.is_some() { CommandError::Unresolved(message) } else { CommandError::Unrecoverable(message) })
+            }
             None => Ok(()),
         }
     }
@@ -111,6 +122,20 @@ impl Command for CreatePublicDataCommand {
         CommandLane::Bulk
     }
 
+    fn save(&self) -> io::Result<()> {
+        self.queue_store.add_command(&self.saved, &self.progress.lock().unwrap().pending)
+    }
+
+    fn finished(&self, error: Option<&CommandError>) {
+        // an unresolved write stays on disk, along with the batch that paid for it. The last error
+        // may be about other chunks, so also check for any that were paid for but not stored.
+        let unresolved = matches!(error, Some(CommandError::Unresolved(_)))
+            || self.progress.lock().unwrap().failures.iter().any(|failure| matches!(failure, CommandError::Unresolved(_)));
+        if !unresolved {
+            self.queue_store.remove_command(&self.saved);
+        }
+    }
+
     fn name(&self) -> String {
         STRUCT_NAME.to_string()
     }
@@ -127,6 +152,9 @@ impl Command for CreatePublicDataCommand {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use clap::Parser;
+    use evmlib::Network;
+    use crate::config::anttp_config::AntTpConfig;
 
     fn chunk(byte: u8) -> DataChunk {
         DataChunk::from_content(Bytes::from(vec![byte; 8]))
@@ -138,6 +166,48 @@ mod tests {
 
     fn unrecoverable() -> Result<(), CommandError> {
         Err(CommandError::Unrecoverable("not stored after paying".to_string()))
+    }
+
+    #[test]
+    fn test_settle_is_unresolved_if_any_chunk_is() {
+        let mut progress = UploadProgress::new(vec![chunk(1), chunk(2)]);
+        let outcomes = vec![unrecoverable(), Err(CommandError::Unresolved("paid for".to_string()))];
+        assert!(matches!(progress.settle(outcomes), Err(CommandError::Unresolved(message)) if message.contains("paid for")));
+    }
+
+    fn saved_command(directory: &tempfile::TempDir, chunks: Vec<DataChunk>) -> CreatePublicDataCommand {
+        let store = Arc::new(QueueStore::open(directory.path()));
+        let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
+        let harness = Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone())));
+        CreatePublicDataCommand::new(harness, chunks[0].address, chunks, store)
+    }
+
+    #[test]
+    fn test_paid_chunks_are_kept_when_others_run_out_of_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = saved_command(&directory, vec![chunk(1), chunk(2)]);
+        command.save().unwrap();
+        let outcomes = vec![Err(CommandError::Unresolved("paid for".to_string())), recoverable()];
+        let error = command.progress.lock().unwrap().settle(outcomes).unwrap_err();
+        assert!(matches!(error, CommandError::Recoverable(_)));
+
+        command.finished(Some(&error));
+        assert_eq!(std::fs::read_dir(directory.path().join("commands")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(directory.path().join("chunks")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn test_chunks_are_on_disk_until_the_command_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = |kind: &str| std::fs::read_dir(directory.path().join(kind)).unwrap().count();
+        let command = saved_command(&directory, vec![chunk(1), chunk(2), chunk(1)]);
+
+        command.save().unwrap();
+        assert_eq!((files("commands"), files("chunks")), (1, 2));
+        command.finished(Some(&CommandError::Unresolved("paid for".to_string())));
+        assert_eq!((files("commands"), files("chunks")), (1, 2), "a write that was paid for must be kept");
+        command.finished(None);
+        assert_eq!((files("commands"), files("chunks")), (0, 0));
     }
 
     #[test]

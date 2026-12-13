@@ -28,6 +28,8 @@ Developers can use the `x-store-type` header to control where data is stored. It
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
+Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk. AntTP cannot resume saved writes after a restart yet ([#288](https://github.com/traktion/AntTP/issues/288)).
+
 ## Uploading Data
 
 To upload data via the REST API, ensure that:

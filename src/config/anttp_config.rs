@@ -1,5 +1,6 @@
 use std::env;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
@@ -66,6 +67,11 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value_t = AntTpConfig::get_default_map_cache_directory())]
     pub map_cache_directory: String,
 
+    /// Directory where network writes are kept until they finish. Unlike the cache, it must not
+    /// be cleared while writes are queued, as it also records what they have paid for
+    #[arg(long, default_value_t = AntTpConfig::get_default_queue_directory())]
+    pub queue_directory: String,
+
     #[arg(short, long, default_value_t = AntTpConfig::get_default_evm_network())]
     pub evm_network: String,
 
@@ -126,6 +132,7 @@ impl AntTpConfig {
         info!("Cached mutable TTL: {:?}", ant_tp_config.cached_mutable_ttl);
         //info!("Peers: {:?}", ant_tp_config.peers);
         info!("Map cache directory: {:?}", ant_tp_config.map_cache_directory);
+        info!("Queue directory: {:?}", ant_tp_config.queue_directory);
         info!("EVM network: {:?}", ant_tp_config.evm_network);
         info!("Immutable disk cache size (MB): {:?}", ant_tp_config.immutable_disk_cache_size);
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);
@@ -153,6 +160,21 @@ impl AntTpConfig {
 
     pub fn get_default_map_cache_directory() -> String {
         env::temp_dir().to_str().unwrap().to_owned() + "/anttp/cache/"
+    }
+
+    /// `anttp/queue` in the user's data directory (e.g. `~/.local/share`), or in the temporary
+    /// directory if there is none.
+    pub fn get_default_queue_directory() -> String {
+        let from_home = |path: &str| env::home_dir().filter(|home| !home.as_os_str().is_empty()).map(|home| home.join(path));
+        let from_env = |name: &str| env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
+        let data_directory = if cfg!(target_os = "macos") {
+            from_home("Library/Application Support")
+        } else if cfg!(target_os = "windows") {
+            from_env("LOCALAPPDATA")
+        } else {
+            from_env("XDG_DATA_HOME").or_else(|| from_home(".local/share"))
+        };
+        data_directory.unwrap_or_else(env::temp_dir).join("anttp").join("queue").to_string_lossy().into_owned()
     }
 
     pub fn get_default_evm_network() -> String {

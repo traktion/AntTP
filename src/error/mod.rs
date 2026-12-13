@@ -40,6 +40,12 @@ impl From<SendError<Box<dyn Command>>> for CreateError {
     }
 }
 
+impl From<io::Error> for CreateError {
+    fn from(value: io::Error) -> Self {
+        Self::TemporaryStorage(value.to_string())
+    }
+}
+
 impl error::ResponseError for CreateError {
     fn status_code(&self) -> StatusCode {
         match self {

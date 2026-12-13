@@ -7,15 +7,11 @@ use indexmap::IndexMap;
 use log::{debug, error, warn};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::{Mutex, Notify, Semaphore};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::command_details::{CommandDetails, CommandState};
 use crate::client::command::command_details::CommandState::{ABORTED, COMPLETED, FAILED, RUNNING};
 use crate::client::command::error::CommandError;
-
-/// How long a command waits for the commands it depends on before running anyway. The
-/// command's own retries still cover a dependency that lands later.
-const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Runs commands on a number of lanes. Each lane runs its commands one at a time, in the
 /// order they were sent; commands with the same key always share a lane, so their order is
@@ -27,8 +23,9 @@ pub struct Executor {}
 
 struct QueuedCommand {
     sequence: u64,
-    lane: CommandLane,
     command: Box<dyn Command>,
+    /// Held until the command has finished.
+    pending: Option<PendingKey>,
 }
 
 /// Tracks the commands sent but not yet finished for each key, so a command can wait for
@@ -39,24 +36,34 @@ struct PendingKeys {
     finished: Notify,
 }
 
-impl PendingKeys {
-    fn add(&self, lane: &CommandLane, sequence: u64) {
-        if let CommandLane::Keyed(key) = lane {
-            self.pending.lock().unwrap().entry(key.clone()).or_default().insert(sequence);
-        }
-    }
+/// Marks a command's key as pending until dropped. Commands that depend on it wait with no time
+/// limit, so it must also be released if the command panics or its lane stops.
+struct PendingKey {
+    keys: Arc<PendingKeys>,
+    key: Vec<u8>,
+    sequence: u64,
+}
 
-    fn remove(&self, lane: &CommandLane, sequence: u64) {
-        if let CommandLane::Keyed(key) = lane {
-            let mut pending = self.pending.lock().unwrap();
-            if let Some(sequences) = pending.get_mut(key) {
-                sequences.remove(&sequence);
-                if sequences.is_empty() {
-                    pending.remove(key);
-                }
+impl Drop for PendingKey {
+    fn drop(&mut self) {
+        let mut pending = self.keys.pending.lock().unwrap();
+        if let Some(sequences) = pending.get_mut(&self.key) {
+            sequences.remove(&self.sequence);
+            if sequences.is_empty() {
+                pending.remove(&self.key);
             }
         }
-        self.finished.notify_waiters();
+        drop(pending);
+        self.keys.finished.notify_waiters();
+    }
+}
+
+impl PendingKeys {
+    /// Marks the key of a keyed lane as pending. Other lanes have no key to wait for.
+    fn add(self: &Arc<Self>, lane: &CommandLane, sequence: u64) -> Option<PendingKey> {
+        let CommandLane::Keyed(key) = lane else { return None };
+        self.pending.lock().unwrap().entry(key.clone()).or_default().insert(sequence);
+        Some(PendingKey { keys: self.clone(), key: key.clone(), sequence })
     }
 
     fn has_earlier(&self, keys: &[Vec<u8>], sequence: u64) -> bool {
@@ -67,8 +74,8 @@ impl PendingKeys {
     }
 
     /// Waits until no command with one of `keys` that was sent before `sequence` is pending.
-    /// Only earlier commands are waited for: they are ahead in their own lane, so this cannot
-    /// wait on a command queued behind the waiting one.
+    /// Only earlier commands are waited for, and every command finishes in the end (following up
+    /// an unclear payment has its own time limit), so this cannot deadlock.
     async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64) {
         loop {
             let finished = self.finished.notified();
@@ -88,10 +95,10 @@ impl Executor {
         let pending_keys = Arc::new(PendingKeys::default());
 
         let mut lane_senders = Vec::with_capacity(lane_count);
-        for lane_index in 0..lane_count {
+        for _ in 0..lane_count {
             let (lane_sender, lane_receiver) = channel::<QueuedCommand>(buffer_size);
             lane_senders.push(lane_sender);
-            tokio::spawn(Self::run_lane(lane_index, lane_receiver, executor_map.clone(), buffer_size, pending_keys.clone()));
+            tokio::spawn(Self::run_lane(lane_receiver, executor_map.clone(), buffer_size, pending_keys.clone()));
         }
 
         let unordered_sender = if lane_count > 1 {
@@ -115,17 +122,16 @@ impl Executor {
                 let lane = command.lane();
                 if let (CommandLane::Unordered, Some(unordered_sender)) = (&lane, &unordered_sender) {
                     let command_id = command.id();
-                    if unordered_sender.send(QueuedCommand { sequence, lane, command }).await.is_err() {
+                    if unordered_sender.send(QueuedCommand { sequence, command, pending: None }).await.is_err() {
                         error!("unordered command lane has stopped: dropping command [{}]", command_id);
                     }
                     continue;
                 }
                 let lane_index = Self::lane_index(&lane, lane_count);
-                pending_keys.add(&lane, sequence);
+                let pending = pending_keys.add(&lane, sequence);
                 let command_id = command.id();
-                if lane_senders[lane_index].send(QueuedCommand { sequence, lane: lane.clone(), command }).await.is_err() {
+                if lane_senders[lane_index].send(QueuedCommand { sequence, command, pending }).await.is_err() {
                     error!("command lane [{}] has stopped: dropping command [{}]", lane_index, command_id);
-                    pending_keys.remove(&lane, sequence);
                 }
             }
         });
@@ -148,21 +154,17 @@ impl Executor {
     }
 
     // execute commands and update command details in the executor map
-    async fn run_lane(lane_index: usize, mut receiver: Receiver<QueuedCommand>, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+    async fn run_lane(mut receiver: Receiver<QueuedCommand>, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
                       buffer_size: usize, pending_keys: Arc<PendingKeys>) {
         let mut last_hash = vec![];
-        while let Some(QueuedCommand { sequence, lane, command }) = receiver.recv().await {
+        while let Some(QueuedCommand { sequence, command, pending: _pending }) = receiver.recv().await {
             let command_action_hash = command.action_hash();
             if last_hash == command_action_hash {
                 let command_id = command.id();
                 Self::finish(command, Ok(())).await.ok();
                 Self::update_executor_map(&executor_map, buffer_size, command_id, ABORTED, None).await;
             } else {
-                let dependencies = command.depends_on();
-                if !dependencies.is_empty()
-                    && timeout(DEPENDENCY_TIMEOUT, pending_keys.wait_for_earlier(&dependencies, sequence)).await.is_err() {
-                    warn!("command [{}] on lane [{}] timed out waiting for its dependencies (running anyway)", command.id(), lane_index);
-                }
+                pending_keys.wait_for_earlier(&command.depends_on(), sequence).await;
 
                 let command_id = command.id();
                 Self::update_executor_map(&executor_map, buffer_size, command_id, RUNNING, None).await;
@@ -179,7 +181,6 @@ impl Executor {
                     }
                 }
             }
-            pending_keys.remove(&lane, sequence);
         }
     }
 
@@ -637,6 +638,43 @@ mod tests {
         gate.add_permits(1);
         wait_for_state(&executor_map, 51, COMPLETED).await;
         assert_eq!(*started.lock().unwrap(), vec![50, 51]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dependency_waits_as_long_as_it_takes() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+        let (recipient, owner) = keys_on_different_lanes(4);
+
+        sender.send(Box::new(MockCommand::keyed(52, recipient, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(53, owner, &started).depending_on(recipient))).await.unwrap();
+        wait_for_state(&executor_map, 52, RUNNING).await;
+
+        // e.g. the recipient's payment is followed up for over an hour
+        sleep(Duration::from_secs(2 * 60 * 60)).await;
+        assert_stays_waiting(&executor_map, 53).await;
+
+        gate.add_permits(1);
+        wait_for_state(&executor_map, 53, COMPLETED).await;
+        assert_eq!(*started.lock().unwrap(), vec![52, 53]);
+    }
+
+    #[tokio::test]
+    async fn test_dependency_is_released_if_the_command_panics() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+        let (recipient, owner) = keys_on_different_lanes(4);
+
+        sender.send(Box::new(MockCommand::keyed(54, recipient, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(55, owner, &started).depending_on(recipient))).await.unwrap();
+        assert_stays_waiting(&executor_map, 55).await;
+
+        gate.close(); // the running command panics
+        wait_for_state(&executor_map, 55, COMPLETED).await;
     }
 
     #[tokio::test]

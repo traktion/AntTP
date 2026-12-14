@@ -4,7 +4,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use ant_core::data::client::batch::paid_proof_has_expired;
-use ant_core::data::{Client, Error, Pointer};
+use ant_core::data::{Client, Error, Pointer, PointerTargetKind};
 use async_trait::async_trait;
 use evmlib::wallet::journal::SignedPayment;
 use log::{debug, info, warn};
@@ -49,11 +49,20 @@ impl PaidPointerWrite {
         self.command.order
     }
 
-    /// The address the pointer is to point to, or `None` if that is the pointer itself.
-    pub fn target(&self) -> Option<Vec<u8>> {
-        let pointer = Pointer::from_bytes(&self.pointer.lock().unwrap().record).ok()?;
-        let target = pointer.target().address;
-        (target != pointer.address()).then(|| target.to_vec())
+    /// The pointer that this one is to point to, if any. Writes to it that were sent before are waited
+    /// for (a handover needs the recipient to be there), but may fail: it may exist without them.
+    pub fn target_pointer(&self) -> Option<Vec<u8>> {
+        self.target(true)
+    }
+
+    /// The content that the pointer is to point to, if any, which must be there first.
+    pub fn target_content(&self) -> Option<Vec<u8>> {
+        self.target(false)
+    }
+
+    fn target(&self, is_pointer: bool) -> Option<Vec<u8>> {
+        let target = Pointer::from_bytes(&self.pointer.lock().unwrap().record).ok()?.target();
+        ((target.kind() == Some(PointerTargetKind::Pointer)) == is_pointer).then(|| target.address.to_vec())
     }
 
     /// Whether a payment was signed for the record, so that it must be stored with that payment.
@@ -77,7 +86,12 @@ impl PaidPointerWrite {
         match error {
             Some(_) if self.may_be_paid() =>
                 warn!("pointer write [{}] is paid for, or may be, but is not stored: keeping it on disk", self.command.id),
-            Some(_) => self.queue_store.remove_command(&self.command),
+            Some(_) => {
+                self.queue_store.remove_command(&self.command);
+                self.queue_store.drop_pointer(&self.command);
+                // it may have been signed again, to follow the network's current state
+                self.queue_store.drop_pointer(&self.current_command());
+            }
             None => self.queue_store.complete_command(&self.command),
         }
     }
@@ -187,9 +201,12 @@ impl PaidPointerWrite {
         self.pointer.lock().unwrap().payment.clone()
     }
 
+    fn current_command(&self) -> SavedCommand {
+        SavedCommand { write: SavedWrite::Pointer(self.pointer.lock().unwrap().clone()), ..self.command.clone() }
+    }
+
     async fn save_progress(&self) -> io::Result<()> {
-        let write = SavedWrite::Pointer(self.pointer.lock().unwrap().clone());
-        let command = SavedCommand { write, ..self.command.clone() };
+        let command = self.current_command();
         self.queue_store.run(move |store| store.save_command(&command)).await
     }
 

@@ -43,6 +43,10 @@ impl Earlier {
         self.outcome.borrow().is_none() && self.outcome.has_changed().is_ok()
     }
 
+    fn has_succeeded(&self) -> bool {
+        *self.outcome.borrow() == Some(true)
+    }
+
     /// Waits until the command has finished, and returns whether it succeeded. Every command
     /// finishes in the end (following up an unclear payment has its own time limit), and only
     /// waits for those sent before it, so this cannot deadlock.
@@ -52,7 +56,7 @@ impl Earlier {
 }
 
 /// The commands sent for each key, or that store the content at an address: those that have not
-/// finished, and the last one.
+/// finished, the last one that succeeded, and the last one.
 struct Sent {
     by_key: HashMap<Vec<u8>, Vec<Earlier>>,
     /// How many keys to remember, before forgetting those with nothing left to finish.
@@ -69,7 +73,9 @@ impl Sent {
             self.by_key.retain(|_, commands| commands.iter().any(Earlier::is_pending));
         }
         let commands = self.by_key.entry(key).or_default();
-        commands.retain(Earlier::is_pending);
+        let last_success = commands.iter().rposition(Earlier::has_succeeded);
+        let mut index = 0..;
+        commands.retain(|command| index.next() == last_success || command.is_pending());
         commands.push(command);
     }
 }
@@ -107,13 +113,14 @@ impl Prerequisites {
         for earlier in self.depends_on {
             earlier.succeeded().await;
         }
-        // content sent twice only has to be stored by one of them
-        let mut is_stored = !self.needs.iter().any(Earlier::is_pending);
+        // content sent more than once only has to be stored once. If it was not sent, it may still
+        // be on the network, e.g. stored by someone else.
+        let mut is_stored = self.needs.is_empty();
         for earlier in self.needs {
             is_stored |= earlier.succeeded().await;
         }
         if !is_stored {
-            return Next::Fail("what it points to was queued before it, but was not stored".to_string());
+            return Next::Fail("the content it points to was not stored: send that again first".to_string());
         }
         let _ = self.ready.wait_for(|ready| *ready).await;
         waiting.released().await;
@@ -190,7 +197,8 @@ impl Dispatcher {
         let prerequisites = Prerequisites {
             same_key: self.sent.get(&key),
             depends_on: self.sent.get(&command.depends_on()),
-            needs: self.sent.get(&command.needs()),
+            // one that is paid for was not paid for until its content was there, so just store it
+            needs: if command.may_be_paid() { vec![] } else { self.sent.get(&command.needs()) },
             ready: self.ready.clone(),
             // in order with a single thread, so there is no need to wait for it
             threads: (key.is_some() && !self.is_single).then(|| self.threads.clone()),
@@ -343,6 +351,7 @@ mod tests {
         needs: Option<u8>,
         chunks: usize,
         order: u64,
+        may_be_paid: bool,
         // when set, execute waits for a permit, so a test can hold the command running
         gate: Option<Arc<Semaphore>>,
         // ids of executed commands, in the order they started
@@ -363,6 +372,7 @@ mod tests {
                 needs: None,
                 chunks: 0,
                 order: 0,
+                may_be_paid: false,
                 gate: None,
                 started: Arc::new(std::sync::Mutex::new(vec![])),
                 finished: Arc::new(std::sync::Mutex::new(vec![])),
@@ -461,6 +471,10 @@ mod tests {
 
         fn order(&self) -> u64 {
             self.order
+        }
+
+        fn may_be_paid(&self) -> bool {
+            self.may_be_paid
         }
 
         fn finished(&self, error: Option<&CommandError>) {
@@ -852,9 +866,33 @@ mod tests {
         wait_for_state(&executor_map, 4, COMPLETED).await;
         assert!(!started.lock().unwrap().contains(&2));
 
-        // content that is not queued may be on the network, e.g. stored by someone else
+        // once stored, it stays stored, even if sending it once more fails
+        sender.send(Box::new(MockCommand::unordered(6, &started).storing(9).failing())).await.unwrap();
+        wait_for_state(&executor_map, 6, FAILED).await;
+        sender.send(Box::new(MockCommand::keyed(7, 4, &started).needing(9))).await.unwrap();
+        wait_for_state(&executor_map, 7, COMPLETED).await;
+
+        // content that was not sent may be on the network, e.g. stored by someone else
         sender.send(Box::new(MockCommand::keyed(5, 3, &started).needing(8))).await.unwrap();
         wait_for_state(&executor_map, 5, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_pointer_sent_after_its_content_failed_fails_too() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = start(10, 4, &executor_map).await;
+        let started = Started::default();
+        sender.send(Box::new(MockCommand::unordered(1, &started).storing(9).failing())).await.unwrap();
+        wait_for_state(&executor_map, 1, FAILED).await;
+        sender.send(Box::new(MockCommand::keyed(2, 1, &started).needing(9))).await.unwrap();
+        wait_for_state(&executor_map, 2, FAILED).await;
+
+        // one that is already paid for is stored regardless, as its payment does not last
+        let mut paid = MockCommand::keyed(3, 2, &started).needing(9);
+        paid.may_be_paid = true;
+        sender.send(Box::new(paid)).await.unwrap();
+        wait_for_state(&executor_map, 3, COMPLETED).await;
+        assert_eq!(*started.lock().unwrap(), vec![1, 3]);
     }
 
     #[tokio::test]

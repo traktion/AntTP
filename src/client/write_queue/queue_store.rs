@@ -147,6 +147,8 @@ pub struct QueueStore {
     chunks: Mutex<HeldChunks>,
     /// The order and record of each queued pointer write, by command id.
     pointers: Mutex<HashMap<String, (u64, Pointer)>>,
+    /// Pointer states whose write failed or was cleared, by pointer. They may still be cached.
+    dropped: Mutex<HashMap<XorName, HashSet<XorName>>>,
     /// Chunk batches that may have paid for chunks that are not stored yet.
     pub unfinished: UnfinishedBatches,
     /// Whether there are batches that cannot be read, and so chunks that may be paid for unknown to us.
@@ -182,6 +184,7 @@ impl QueueStore {
             max_size: 0,
             chunks: Default::default(),
             pointers: Default::default(),
+            dropped: Default::default(),
             unfinished: Default::default(),
             batches_unreadable: false,
             given_up: Default::default(),
@@ -327,10 +330,31 @@ impl QueueStore {
             .map(|(_, pointer)| pointer.clone())
     }
 
+    /// Notes that the state a pointer write was to store never will be, so the cache forgets it.
+    pub fn drop_pointer(&self, command: &SavedCommand) {
+        let SavedWrite::Pointer(saved) = &command.write else { return };
+        let Ok(pointer) = Pointer::from_bytes(&saved.record) else { return };
+        let is_queued = self.pointers.lock().unwrap().values().any(|(_, queued)| queued.state_id() == pointer.state_id());
+        if !is_queued {
+            self.dropped.lock().unwrap().entry(pointer.address()).or_default().insert(pointer.state_id());
+        }
+    }
+
+    /// Whether the write of this pointer state failed or was cleared. Does not block.
+    pub fn is_dropped(&self, pointer: &Pointer) -> bool {
+        self.dropped.lock().unwrap().get(&pointer.address()).is_some_and(|states| states.contains(&pointer.state_id()))
+    }
+
     fn track_pointer(&self, command: &SavedCommand) {
         let SavedWrite::Pointer(saved) = &command.write else { return };
         match Pointer::from_bytes(&saved.record) {
-            Ok(pointer) => { self.pointers.lock().unwrap().insert(command.id.clone(), (command.order, pointer)); }
+            Ok(pointer) => {
+                // wanted again
+                if let Some(states) = self.dropped.lock().unwrap().get_mut(&pointer.address()) {
+                    states.remove(&pointer.state_id());
+                }
+                self.pointers.lock().unwrap().insert(command.id.clone(), (command.order, pointer));
+            }
             Err(e) => warn!("cannot read the pointer of queued write [{}]: {}", command.id, e),
         }
     }

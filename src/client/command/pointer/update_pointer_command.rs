@@ -71,8 +71,12 @@ impl Command for UpdatePointerCommand {
         Some(pointer_address(&self.owner).to_vec())
     }
 
+    fn depends_on(&self) -> Option<Vec<u8>> {
+        self.write.target_pointer()
+    }
+
     fn needs(&self) -> Option<Vec<u8>> {
-        self.write.target()
+        self.write.target_content()
     }
 
     fn may_be_paid(&self) -> bool {

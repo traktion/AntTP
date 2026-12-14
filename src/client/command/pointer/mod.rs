@@ -61,12 +61,11 @@ mod tests {
         let store = Arc::new(QueueStore::closed("unused"));
         let pointer_to = |address| Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Pointer, address)).unwrap();
 
-        // only the handover checks that the recipient is there, so it need not have succeeded
+        // the target may exist even if an earlier write to it failed, so that need not have succeeded
         let transfer = FinalizePointerCommand::new(harness(&store), secret_key.clone(), &pointer_to([3u8; 32]), store.clone());
         assert_eq!((transfer.depends_on(), transfer.needs()), (Some(vec![3u8; 32]), None));
 
-        // an earlier write to the pointer itself is followed by key
-        let to_itself = pointer_to(pointer_address(&owner));
-        assert_eq!(UpdatePointerCommand::new(harness(&store), secret_key.clone(), &to_itself, store.clone()).needs(), None);
+        let update = UpdatePointerCommand::new(harness(&store), secret_key.clone(), &pointer_to([3u8; 32]), store.clone());
+        assert_eq!((update.depends_on(), update.needs()), (Some(vec![3u8; 32]), None));
     }
 }

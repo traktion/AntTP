@@ -122,13 +122,12 @@ impl Command for ResumePointerCommand {
         Some(self.record.address().to_vec())
     }
 
-    /// See `FinalizePointerCommand::depends_on`.
     fn depends_on(&self) -> Option<Vec<u8>> {
-        self.is_transfer().then(|| self.record.target().address.to_vec())
+        self.write.target_pointer()
     }
 
     fn needs(&self) -> Option<Vec<u8>> {
-        if self.is_transfer() { None } else { self.write.target() }
+        self.write.target_content()
     }
 
     fn may_be_paid(&self) -> bool {

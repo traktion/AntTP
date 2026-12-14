@@ -43,10 +43,6 @@ impl FinalizePointerCommand {
     fn address_hex(&self) -> String {
         hex::encode(pointer_address(&self.owner))
     }
-
-    fn is_transfer(&self) -> bool {
-        self.target.kind() == Some(PointerTargetKind::Pointer)
-    }
 }
 
 /// Errors raised before payment: retry unless the pointer can never take this state.
@@ -69,7 +65,7 @@ impl Command for FinalizePointerCommand {
 
         // A retry after a paid store fell short reuses the paid record instead of signing again.
         self.write.put(&client, || async {
-            if self.is_transfer() {
+            if self.target.kind() == Some(PointerTargetKind::Pointer) {
                 client.pointer_sign_transfer(&self.secret_key, &self.owner, self.target.address).await
                     .map_err(pre_payment_error)
             } else {
@@ -111,14 +107,12 @@ impl Command for FinalizePointerCommand {
         self.write.order()
     }
 
-    /// A transfer needs the recipient pointer on the network, so it waits for any write to
-    /// the recipient sent before it (e.g. a PNR personal pointer created with its resolver).
     fn depends_on(&self) -> Option<Vec<u8>> {
-        self.is_transfer().then(|| self.target.address.to_vec())
+        self.write.target_pointer()
     }
 
     fn needs(&self) -> Option<Vec<u8>> {
-        if self.is_transfer() { None } else { self.write.target() }
+        self.write.target_content()
     }
 
     fn save(&self) -> io::Result<()> {

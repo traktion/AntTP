@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use log::info;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep_until, Instant};
 use crate::client::write_queue::queue_store::next_order;
 
 /// Network writes that are queued, but have not started.
@@ -53,7 +53,8 @@ pub struct WaitingWrite {
     writes: Arc<WaitingWrites>,
     id: u64,
     signal: watch::Receiver<Signal>,
-    remaining: Duration,
+    /// When its window ends.
+    deadline: Instant,
 }
 
 impl WaitingWrites {
@@ -82,7 +83,7 @@ impl WaitingWrites {
             state.release();
         }
         drop(state);
-        WaitingWrite { writes: self.clone(), id, signal: receiver, remaining }
+        WaitingWrite { writes: self.clone(), id, signal: receiver, deadline: Instant::now() + remaining }
     }
 
     /// Sends the writes that are held back now, rather than when their window ends. Returns how
@@ -137,7 +138,7 @@ impl WaitingWrite {
         let mut signal = self.signal.clone();
         tokio::select! {
             _ = signal.wait_for(|signal| *signal == Signal::Release) => {}
-            _ = sleep(self.remaining) => {
+            _ = sleep_until(self.deadline) => {
                 // the others go along, to share the payment
                 self.writes.state.lock().unwrap().release();
             }
@@ -170,7 +171,7 @@ impl Drop for WaitingWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{timeout, Instant};
+    use tokio::time::{sleep, timeout};
 
     const WINDOW: Duration = Duration::from_secs(300);
 
@@ -209,6 +210,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_window_also_runs_while_something_else_is_waited_for() {
+        let writes = WaitingWrites::new(WINDOW, 64);
+        let chunk = writes.add(write(1));
+        sleep(WINDOW * 4).await; // e.g. for the network
+        assert!(!is_held(&chunk).await);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_what_need_not_wait_is_not_held() {
         let writes = WaitingWrites::new(WINDOW, 64);
         assert!(!is_held(&writes.add(write(0))).await, "stores no chunks");
@@ -217,7 +226,7 @@ mod tests {
         assert!(!is_held(&WaitingWrites::new(Duration::ZERO, 64).add(write(1))).await, "no window");
         // a clock that was set back does not make the window longer
         let future = QueuedWrite { order: next_order() + 10_u64.pow(12), ..write(1) };
-        assert!(writes.add(future).remaining <= WINDOW);
+        assert!(writes.add(future).deadline <= Instant::now() + WINDOW);
     }
 
     #[tokio::test(start_paused = true)]

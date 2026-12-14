@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use actix_web::web::Data;
 use ant_core::data::{Client, DataChunk, Error, XorName};
 use log::{info, warn};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at, Instant};
 use crate::client::write_queue::chunk_upload::ChunkUpload;
 use crate::client::command::error::CommandError;
@@ -45,7 +45,11 @@ pub struct ChunkBatcher {
     sender: mpsc::UnboundedSender<ChunkRequest>,
     store: Arc<QueueStore>,
     in_flight: Arc<Semaphore>,
+    uploading: Mutex<HashMap<XorName, SharedOutcome>>,
 }
+
+/// The outcome of a chunk that is being uploaded, once it is known.
+type SharedOutcome = watch::Receiver<Option<Result<(), CommandError>>>;
 
 impl ChunkBatcher {
     /// Starts gathering batches of up to `max_batch_size` chunks (capped at
@@ -55,12 +59,42 @@ impl ChunkBatcher {
         let (sender, receiver) = mpsc::unbounded_channel();
         let in_flight = Arc::new(Semaphore::new(MAX_BATCHES_IN_FLIGHT));
         tokio::spawn(Self::run(receiver, max_batch_size, store.clone(), in_flight.clone()));
-        Self { sender, store, in_flight }
+        Self { sender, store, in_flight, uploading: Default::default() }
     }
 
     /// Uploads the queued chunk at `address` in the next batch and waits for the batch's outcome for
     /// this chunk. The chunk is only read from disk once its batch is sent.
     pub async fn put(&self, client: Data<Client>, address: XorName) -> Result<(), CommandError> {
+        Self::upload_once(&self.uploading, address, self.put_in_batch(client, address)).await
+    }
+
+    /// Runs `upload`, or waits for its outcome if the same chunk is already being uploaded (e.g. the
+    /// same data was sent twice), as it could otherwise be paid for in two batches at once.
+    async fn upload_once(uploading: &Mutex<HashMap<XorName, SharedOutcome>>, address: XorName,
+                         upload: impl Future<Output = Result<(), CommandError>>) -> Result<(), CommandError> {
+        let (sender, receiver) = watch::channel(None);
+        let current = {
+            let mut uploading = uploading.lock().unwrap();
+            // closed without an outcome if the upload was stopped part way
+            let current = uploading.get(&address).filter(|current| current.has_changed().is_ok()).cloned();
+            if current.is_none() {
+                uploading.insert(address, receiver);
+            }
+            current
+        };
+        match current {
+            Some(mut current) => current.wait_for(Option::is_some).await.ok().and_then(|outcome| outcome.clone())
+                .unwrap_or_else(|| Err(CommandError::Unresolved("chunk upload ended without an outcome".to_string()))),
+            None => {
+                let outcome = upload.await;
+                uploading.lock().unwrap().remove(&address);
+                sender.send_replace(Some(outcome.clone()));
+                outcome
+            }
+        }
+    }
+
+    async fn put_in_batch(&self, client: Data<Client>, address: XorName) -> Result<(), CommandError> {
         if let Some(batch) = self.store.unfinished.get(&address) {
             match self.finish(&client, &batch, &address).await {
                 // nothing was paid for the chunk after all, so send it in a new batch
@@ -170,10 +204,8 @@ impl ChunkBatcher {
     /// as it holds what is needed to finish them without paying again.
     async fn upload(batch: Vec<ChunkRequest>, store: Arc<QueueStore>, permit: OwnedSemaphorePermit) {
         let client = batch[0].client.clone();
-        let mut waiting: HashMap<XorName, Vec<oneshot::Sender<_>>> = HashMap::new();
-        for ChunkRequest { address, reply, .. } in batch {
-            waiting.entry(address).or_default().push(reply);
-        }
+        // each chunk is only in one request at a time
+        let mut waiting: HashMap<XorName, oneshot::Sender<_>> = batch.into_iter().map(|request| (request.address, request.reply)).collect();
         let (chunks, unreadable) = Self::load(&store, waiting.keys().copied().collect()).await;
         Self::reply(&mut waiting, unreadable);
         if chunks.is_empty() {
@@ -243,10 +275,10 @@ impl ChunkBatcher {
         }
     }
 
-    fn reply(waiting: &mut HashMap<XorName, Vec<oneshot::Sender<Result<(), CommandError>>>>, outcomes: Outcomes) {
+    fn reply(waiting: &mut HashMap<XorName, oneshot::Sender<Result<(), CommandError>>>, outcomes: Outcomes) {
         for (address, outcome) in outcomes {
-            for reply in waiting.remove(&address).into_iter().flatten() {
-                let _ = reply.send(outcome.clone());
+            if let Some(reply) = waiting.remove(&address) {
+                let _ = reply.send(outcome);
             }
         }
     }
@@ -327,6 +359,34 @@ mod tests {
         let outcomes = ChunkBatcher::outcomes(&addresses(&[1, 2]), Err(partial_upload(&[1], &[2])), Some("payment reverted".to_string()), |_| false);
         assert!(outcomes[&[1; 32]].is_ok());
         assert!(matches!(&outcomes[&[2; 32]], Err(CommandError::Unrecoverable(message)) if message.contains("reverted")));
+    }
+
+    #[tokio::test]
+    async fn test_chunk_that_is_being_uploaded_is_not_sent_again() {
+        let uploading = Mutex::new(HashMap::new());
+        let uploads = std::sync::atomic::AtomicUsize::new(0);
+        let finish = Semaphore::new(0);
+        let put = |address: u8, outcome: Result<(), CommandError>| ChunkBatcher::upload_once(&uploading, [address; 32], async {
+            uploads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            finish.acquire().await.unwrap().forget();
+            outcome
+        });
+        let failed = || Err(CommandError::Unresolved("paid for".to_string()));
+        let (first, repeat, other, _) = tokio::join!(put(1, failed()), put(1, Ok(())), put(2, Ok(())), async {
+            tokio::task::yield_now().await;
+            finish.add_permits(2);
+        });
+        assert!(matches!(first, Err(CommandError::Unresolved(_))) && matches!(repeat, Err(CommandError::Unresolved(_))));
+        assert!(other.is_ok());
+        assert_eq!(uploads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // once it is done, it can be sent again, also if the upload was stopped
+        finish.add_permits(1);
+        assert!(put(1, Ok(())).await.is_ok());
+        assert!(tokio::time::timeout(Duration::from_millis(10), put(1, Ok(()))).await.is_err());
+        finish.add_permits(1);
+        assert!(put(1, Ok(())).await.is_ok());
+        assert!(uploading.lock().unwrap().is_empty());
     }
 
     /// Three queued chunks that an earlier batch paid for.

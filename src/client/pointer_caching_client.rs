@@ -232,6 +232,7 @@ impl PointerCachingClient {
         };
         let cache_item: CacheItem<Vec<u8>> = rmp_serde::from_slice(cache_entry.value())?;
         match cache_item.item {
+            _ if self.is_dropped(&cache_item) => Ok(None),
             Some(pointer_bytes) => Ok(Some(Pointer::from_bytes(&pointer_bytes).map_err(|e| PointerError::GetError(
                 GetError::Decode(format!("Failed to decode pointer for [{}]: {}", hex::encode(address), e))
             ))?)),
@@ -256,7 +257,24 @@ impl PointerCachingClient {
         format!("{}{}", POINTER_CACHE_KEY, hex::encode(address))
     }
 
+    /// Whether the cached pointer was to be stored by a write that failed or was cleared, so it is not
+    /// what the network holds.
+    fn is_dropped(&self, cache_item: &CacheItem<Vec<u8>>) -> bool {
+        cache_item.item.as_ref().and_then(|pointer_bytes| Pointer::from_bytes(pointer_bytes).ok())
+            .is_some_and(|pointer| self.caching_client.get_queue_store().is_dropped(&pointer))
+    }
+
     async fn get_cache_item(&self, address: &XorName) -> Result<CacheItem<Vec<u8>>, PointerError> {
+        let cache_item = self.get_or_fetch_cache_item(address).await?;
+        if !self.is_dropped(&cache_item) {
+            return Ok(cache_item);
+        }
+        info!("forgetting cached pointer [{}], as its write failed or was cleared", hex::encode(address));
+        self.caching_client.get_hybrid_cache().remove(&Self::cache_key(address));
+        self.get_or_fetch_cache_item(address).await
+    }
+
+    async fn get_or_fetch_cache_item(&self, address: &XorName) -> Result<CacheItem<Vec<u8>>, PointerError> {
         let local_address = address.clone();
         let local_ttl = self.caching_client.get_ant_tp_config().cached_mutable_ttl;
         // only connect to the network on a cache miss, so cached pointers can be served offline
@@ -355,6 +373,40 @@ mod tests {
 
         let read = PointerCachingClient::new(caching_client).pointer_get(&pointer.address()).await.unwrap();
         assert_eq!(read.state_id(), pointer.state_id());
+    }
+
+    #[tokio::test]
+    async fn test_pointer_whose_write_was_dropped_is_forgotten() {
+        use crate::client::command::error::CommandError;
+        use crate::client::command::Command;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
+        let first = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [2; 32])).unwrap();
+        let second = first.update(&secret_key, PointerTarget::new(PointerTargetKind::Chunk, [3; 32])).unwrap();
+        let cache = Data::new(HybridCacheBuilder::new().memory(16).storage().build().await.unwrap());
+        let caching_client = caching_client_with(cache, Targets::default(), false, store.clone());
+        let harness = caching_client.get_client_harness().clone();
+        let client = PointerCachingClient::new(caching_client);
+        let write = |pointer: &Pointer| {
+            let command = UpdatePointerCommand::new(harness.clone(), secret_key.clone(), pointer, store.clone());
+            command.save().unwrap();
+            client.cache_pointer(pointer, &StoreType::Network);
+            command
+        };
+        let cleared = CommandError::Unrecoverable("cleared".to_string());
+        let (kept, dropped) = (write(&first), write(&second));
+        dropped.finished(Some(&cleared));
+        assert!(client.pointer_get_cached(&first.address()).await.unwrap().is_none());
+        // back to the state that is still queued
+        assert_eq!(client.pointer_get(&first.address()).await.unwrap().state_id(), first.state_id());
+
+        // the same write sent again counts
+        let again = write(&second);
+        assert_eq!(client.pointer_get(&first.address()).await.unwrap().state_id(), second.state_id());
+        again.finished(None);
+        kept.finished(None);
+        assert_eq!(client.pointer_get(&first.address()).await.unwrap().state_id(), second.state_id());
     }
 
     async fn pointer_client(refuse: bool) -> (PointerCachingClient, Targets) {

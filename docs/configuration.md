@@ -32,6 +32,7 @@ AntTP can be configured using command-line arguments.
 | `--command-threads` | Number of lanes running network write commands. Writes to the same pointer or chunk keep their order; with more than one lane, one is kept for whole uploads. `1` runs every command one at a time. | `4` |
 | `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. `1` pays for each chunk on its own. | `64` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
+| `--cors-allowed-origins` | Other origins whose pages may use the REST and MCP APIs from a browser, separated by commas (e.g. `http://localhost:4200`). Only list origins you trust, as they can spend from your wallet. See [Cross-Origin Requests](rest.md#cross-origin-requests-cors). | (empty) |
 
 ---
 

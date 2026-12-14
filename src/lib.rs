@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, dead_code))]
 pub mod client;
 pub mod config;
+pub mod cors;
 pub mod controller;
 pub mod service;
 pub mod model;
@@ -319,11 +320,11 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
 
     let actix_config = ant_tp_config.clone();
     let actix_server = HttpServer::new(move || {
-        let logger = Logger::default();
-
+        // the last one added runs first: preflight requests are answered by CORS, and still logged
         let mut app = App::new()
-            .wrap(logger)
             .wrap(middleware::Compress::default()) // enable compression
+            .wrap(cors::build_cors(&actix_config))
+            .wrap(Logger::default())
             .service(
                 SwaggerUi::new("/swagger-ui/{_:.*}")
                     .url("/api-docs/openapi.json", ApiDoc::openapi()),

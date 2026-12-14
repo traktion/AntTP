@@ -39,6 +39,16 @@ Until saved writes can be resumed, e.g. while AntTP is offline, new ones wait be
 
 The queue has a size limit (`--queue-size`). A write that does not fit is refused with `503`, or with `413` if it is larger than the whole queue.
 
+### Cross-Origin Requests (CORS)
+Browsers limit what a page can do with data from another origin (scheme, host and port):
+
+*   **Content** can be read by pages from any origin, including errors and ranges. An app can therefore show data from other addresses, e.g. with `fetch("http://<address>/article.md")`.
+*   **The API** (`/anttp-0`), MCP (`/mcp-0`) and local files (`/static`) can only be read by pages from the same origin. An app opened at `http://<address>/` should call the API with a relative URL, e.g. `fetch("/anttp-0/command")`, as AntTP serves it on every host.
+
+To use the API from another origin, such as a development server, list it with `--cors-allowed-origins http://localhost:4200`. Use the form shown by `window.location.origin`, with `http://` rather than `anttp://`.
+
+CORS does not protect your wallet from the apps you open: every app can call the API on its own origin, and browsers send some uploads from other origins without asking first. Use `--uploads-disabled` if you don't need to upload.
+
 ## Uploading Data
 
 To upload data via the REST API, ensure that:

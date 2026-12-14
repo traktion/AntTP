@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
+use crate::cors::parse_origin;
 use crate::error::CreateError;
 use saorsa_pqc::api::sig::MlDsaSecretKey;
 use saorsa_pqc::ml_dsa_65;
@@ -112,6 +113,11 @@ pub struct AntTpConfig {
 
     #[arg(long, default_value = "")]
     pub access_list_address: String,
+
+    /// Other origins whose pages may use the REST and MCP APIs from a browser, separated by
+    /// commas (e.g. http://localhost:4200). Content can be read from any origin
+    #[arg(long, value_delimiter = ',', value_parser = parse_origin)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl AntTpConfig {
@@ -149,6 +155,7 @@ impl AntTpConfig {
         info!("Chunk batch size: [{}]", ant_tp_config.chunk_batch_size);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
+        info!("CORS allowed origins: {:?}", ant_tp_config.cors_allowed_origins);
         ant_tp_config
     }
 

@@ -46,12 +46,10 @@ impl actix_web::ResponseError for ChunkError {
         let mut builder = HttpResponse::build(self.status_code());
         builder.insert_header(ContentType::json());
         if let ChunkError::GetStreamError(GetStreamError::RangeNotSatisfiable(content_length)) = self {
-            // a 416 skips the controller's response building, so add the range and CORS headers here
-            // todo: remove the CORS header once it is added globally: https://github.com/traktion/AntTP/issues/266
+            // a 416 skips the controller's response building, so add the range headers here
             builder
                 .insert_header(ContentRange(ContentRangeSpec::Bytes { range: None, instance_length: Some(*content_length) }))
-                .insert_header((header::ACCEPT_RANGES, "bytes"))
-                .insert_header((header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"));
+                .insert_header((header::ACCEPT_RANGES, "bytes"));
         }
         builder.json(self)
     }

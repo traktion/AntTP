@@ -44,6 +44,18 @@ impl PaidPointerWrite {
         Self { queue_store, command, pointer: Mutex::new(pointer) }
     }
 
+    /// When the write was queued.
+    pub fn order(&self) -> u64 {
+        self.command.order
+    }
+
+    /// The address the pointer is to point to, or `None` if that is the pointer itself.
+    pub fn target(&self) -> Option<Vec<u8>> {
+        let pointer = Pointer::from_bytes(&self.pointer.lock().unwrap().record).ok()?;
+        let target = pointer.target().address;
+        (target != pointer.address()).then(|| target.to_vec())
+    }
+
     /// Whether a payment was signed for the record, so that it must be stored with that payment.
     pub fn may_be_paid(&self) -> bool {
         self.payment().is_some_and(|payment| payment.transaction.is_some())

@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use crate::client::cache_item::CacheItem;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::write_queue::queue_store::QueueStore;
 
@@ -95,8 +95,8 @@ impl Command for GetPointerCommand {
         self.id
     }
 
-    fn lane(&self) -> CommandLane {
-        CommandLane::Keyed(self.pointer_address.to_vec())
+    fn key(&self) -> Option<Vec<u8>> {
+        Some(self.pointer_address.to_vec())
     }
 
     fn name(&self) -> String {

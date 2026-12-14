@@ -1,228 +1,256 @@
-use std::collections::{BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use actix_web::web::Data;
 use indexmap::IndexMap;
 use log::{debug, error, warn};
-use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::sleep;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::command::command_details::{CommandDetails, CommandState};
 use crate::client::command::command_details::CommandState::{ABORTED, COMPLETED, FAILED, RUNNING};
 use crate::client::command::error::CommandError;
+use crate::client::write_queue::waiting_writes::{QueuedWrite, WaitingWrite, WaitingWrites};
 
-/// Runs commands on a number of lanes. Each lane runs its commands one at a time, in the
-/// order they were sent; commands with the same key always share a lane, so their order is
-/// kept. With more than one lane, lane 0 is kept for bulk commands (e.g. whole uploads), so
-/// they do not hold up smaller writes, and unordered commands (e.g. chunks) run concurrently
-/// on a lane of their own, up to the buffer size at once. With one lane, every command runs
-/// on it, one at a time.
+/// How many commands may be queued or running at once, for each slot of the command buffer. Writes
+/// can wait for minutes, e.g. to fill a batch, without holding up those sent after them. Less than
+/// the number of commands listed, so that those still waiting are not dropped from the list.
+const UNFINISHED_PER_SLOT: usize = 64;
+
+/// Runs each command in a task of its own, once nothing it has to wait for is left:
+///
+/// - commands sent before it with the same key, so their order is kept
+/// - commands it depends on, or that store content it needs
+/// - the network, if an earlier run left commands to resume
+/// - enough chunks to fill a batch (see [`WaitingWrites`])
+/// - for commands with a key (e.g. pointer writes), one of the command threads
+///
+/// Commands wait without taking up a thread, so one that waits only holds up those that need it.
+/// With a single thread, every command shares a key, so they run one at a time.
 pub struct Executor {}
 
-struct QueuedCommand {
-    sequence: u64,
-    command: Box<dyn Command>,
-    /// Held until the command has finished.
-    pending: Option<PendingKey>,
+/// An earlier command, as seen by those that wait for it.
+#[derive(Clone)]
+struct Earlier {
+    action_hash: Vec<u8>,
+    /// Whether the command succeeded, once it has finished. Closed without a value if it panicked.
+    outcome: watch::Receiver<Option<bool>>,
 }
 
-/// Tracks the commands sent but not yet finished for each key, so a command can wait for
-/// those it depends on.
-#[derive(Default)]
-struct PendingKeys {
-    pending: std::sync::Mutex<HashMap<Vec<u8>, BTreeSet<u64>>>,
-    finished: Notify,
+impl Earlier {
+    fn is_pending(&self) -> bool {
+        self.outcome.borrow().is_none() && self.outcome.has_changed().is_ok()
+    }
+
+    /// Waits until the command has finished, and returns whether it succeeded. Every command
+    /// finishes in the end (following up an unclear payment has its own time limit), and only
+    /// waits for those sent before it, so this cannot deadlock.
+    async fn succeeded(mut self) -> bool {
+        self.outcome.wait_for(Option::is_some).await.is_ok_and(|outcome| *outcome == Some(true))
+    }
 }
 
-/// Marks a command's key as pending until dropped. Commands that depend on it wait with no time
-/// limit, so it must also be released if the command panics or its lane stops.
-struct PendingKey {
-    keys: Arc<PendingKeys>,
-    key: Vec<u8>,
-    sequence: u64,
+/// The commands sent for each key, or that store the content at an address: those that have not
+/// finished, and the last one.
+struct Sent {
+    by_key: HashMap<Vec<u8>, Vec<Earlier>>,
+    /// How many keys to remember, before forgetting those with nothing left to finish.
+    limit: usize,
 }
 
-impl Drop for PendingKey {
-    fn drop(&mut self) {
-        let mut pending = self.keys.pending.lock().unwrap();
-        if let Some(sequences) = pending.get_mut(&self.key) {
-            sequences.remove(&self.sequence);
-            if sequences.is_empty() {
-                pending.remove(&self.key);
-            }
+impl Sent {
+    fn get(&self, key: &Option<Vec<u8>>) -> Vec<Earlier> {
+        key.as_ref().and_then(|key| self.by_key.get(key)).cloned().unwrap_or_default()
+    }
+
+    fn add(&mut self, key: Vec<u8>, command: Earlier) {
+        if self.by_key.len() >= self.limit {
+            self.by_key.retain(|_, commands| commands.iter().any(Earlier::is_pending));
         }
-        drop(pending);
-        self.keys.finished.notify_waiters();
+        let commands = self.by_key.entry(key).or_default();
+        commands.retain(Earlier::is_pending);
+        commands.push(command);
     }
 }
 
-impl PendingKeys {
-    /// Marks the key of a keyed lane as pending. Other lanes have no key to wait for.
-    fn add(self: &Arc<Self>, lane: &CommandLane, sequence: u64) -> Option<PendingKey> {
-        let CommandLane::Keyed(key) = lane else { return None };
-        self.pending.lock().unwrap().entry(key.clone()).or_default().insert(sequence);
-        Some(PendingKey { keys: self.clone(), key: key.clone(), sequence })
-    }
+/// What a command has to wait for before it runs.
+struct Prerequisites {
+    /// Commands sent before it with the same key. It is skipped if it repeats the last one.
+    same_key: Vec<Earlier>,
+    depends_on: Vec<Earlier>,
+    needs: Vec<Earlier>,
+    ready: watch::Receiver<bool>,
+    threads: Option<Arc<Semaphore>>,
+}
 
-    fn has_earlier(&self, keys: &[Vec<u8>], sequence: u64) -> bool {
-        let pending = self.pending.lock().unwrap();
-        keys.iter().any(|key| pending.get(key)
-            .and_then(|sequences| sequences.first())
-            .is_some_and(|first| *first < sequence))
-    }
+/// What to do with a command once it need not wait any longer.
+enum Next {
+    /// Run it, holding a thread if it needs one.
+    Run(Option<OwnedSemaphorePermit>),
+    Skip,
+    Fail(String),
+}
 
-    /// Waits until no command with one of `keys` that was sent before `sequence` is pending.
-    /// Only earlier commands are waited for, and every command finishes in the end (following up
-    /// an unclear payment has its own time limit), so this cannot deadlock.
-    async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64) {
-        loop {
-            let finished = self.finished.notified();
-            tokio::pin!(finished);
-            finished.as_mut().enable();
-            if !self.has_earlier(keys, sequence) {
-                return;
-            }
-            finished.await;
+impl Prerequisites {
+    async fn wait(mut self, action_hash: Vec<u8>, waiting: &WaitingWrite) -> Next {
+        let mut repeats = false;
+        for earlier in self.same_key {
+            // only a success makes an identical command redundant: one sent after a failure (e.g.
+            // the same write tried again) still runs
+            let is_same = earlier.action_hash == action_hash;
+            repeats = earlier.succeeded().await && is_same;
         }
+        if repeats {
+            return Next::Skip;
+        }
+        for earlier in self.depends_on {
+            earlier.succeeded().await;
+        }
+        // content sent twice only has to be stored by one of them
+        let mut is_stored = !self.needs.iter().any(Earlier::is_pending);
+        for earlier in self.needs {
+            is_stored |= earlier.succeeded().await;
+        }
+        if !is_stored {
+            return Next::Fail("what it points to was queued before it, but was not stored".to_string());
+        }
+        let _ = self.ready.wait_for(|ready| *ready).await;
+        waiting.released().await;
+        Next::Run(match self.threads {
+            Some(threads) => Some(threads.acquire_owned().await.expect("command threads closed")),
+            None => None,
+        })
     }
 }
 
 impl Executor {
-    pub async fn start(buffer_size: usize, threads: usize, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>) -> Sender<Box<dyn Command>> {
-        Self::start_with(buffer_size, threads, executor_map, vec![], async {}).await
-    }
-
-    /// Starts with commands saved by an earlier run. They are listed straight away and run once
-    /// `ready` completes. Commands sent meanwhile follow them, so writes to a pointer keep their order.
-    pub async fn start_with(buffer_size: usize, threads: usize, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
-                            resumed: Vec<Box<dyn Command>>, ready: impl Future<Output = ()> + Send + 'static) -> Sender<Box<dyn Command>> {
-        let lane_count = threads.max(1);
-        let pending_keys = Arc::new(PendingKeys::default());
-
-        let mut lane_senders = Vec::with_capacity(lane_count);
-        for _ in 0..lane_count {
-            let (lane_sender, lane_receiver) = channel::<QueuedCommand>(buffer_size);
-            lane_senders.push(lane_sender);
-            tokio::spawn(Self::run_lane(lane_receiver, executor_map.clone(), buffer_size, pending_keys.clone()));
+    /// Starts with commands saved by an earlier run. All commands are listed straight away, and run
+    /// once `ready` completes. Those sent later follow the saved ones, so writes to a pointer keep
+    /// their order.
+    pub async fn start(buffer_size: usize, threads: usize, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>, waiting_writes: Arc<WaitingWrites>,
+                       resumed: Vec<Box<dyn Command>>, ready: impl Future<Output = ()> + Send + 'static) -> Sender<Box<dyn Command>> {
+        let (ready_sender, ready_receiver) = watch::channel(resumed.is_empty());
+        if !resumed.is_empty() {
+            tokio::spawn(async move {
+                ready.await;
+                ready_sender.send_replace(true);
+            });
         }
-
-        let unordered_sender = if lane_count > 1 {
-            let (unordered_sender, unordered_receiver) = channel::<QueuedCommand>(buffer_size);
-            tokio::spawn(Self::run_unordered(unordered_receiver, executor_map.clone(), buffer_size));
-            Some(unordered_sender)
-        } else {
-            None
-        };
-
-        // read the queue, insert command details into the executor map and pass each command to its lane
-        let (command_queue_sender, mut command_queue_receiver) = channel::<Box<dyn Command>>(buffer_size);
         for command in &resumed {
             executor_map.get_ref().lock().await.insert(command.id(), CommandDetails::new(command));
         }
-        tokio::spawn(async move {
-            let mut sequence = 0u64;
-            if !resumed.is_empty() {
-                ready.await;
-            }
-            let mut resumed = resumed.into_iter();
-            loop {
-                let command = match resumed.next() {
-                    Some(command) => command,
-                    None => {
-                        let Some(command) = command_queue_receiver.recv().await else { break };
-                        let command_details = CommandDetails::new(&command);
-                        debug!("command buffered: [{:?}]", command_details);
-                        executor_map.get_ref().lock().await.insert(command.id(), command_details);
-                        command
-                    }
-                };
 
-                sequence += 1;
-                let lane = command.lane();
-                if let (CommandLane::Unordered, Some(unordered_sender)) = (&lane, &unordered_sender) {
-                    let command_id = command.id();
-                    if unordered_sender.send(QueuedCommand { sequence, command, pending: None }).await.is_err() {
-                        error!("unordered command lane has stopped: dropping command [{}]", command_id);
-                    }
-                    continue;
-                }
-                let lane_index = Self::lane_index(&lane, lane_count);
-                let pending = pending_keys.add(&lane, sequence);
-                let command_id = command.id();
-                if lane_senders[lane_index].send(QueuedCommand { sequence, command, pending }).await.is_err() {
-                    error!("command lane [{}] has stopped: dropping command [{}]", lane_index, command_id);
-                }
+        let unfinished = Arc::new(Semaphore::new(buffer_size.max(1) * UNFINISHED_PER_SLOT));
+        let mut dispatcher = Dispatcher {
+            executor_map: executor_map.clone(),
+            buffer_size,
+            is_single: threads <= 1,
+            threads: Arc::new(Semaphore::new(threads.max(1))),
+            sent: Sent { by_key: HashMap::new(), limit: buffer_size.max(1) * UNFINISHED_PER_SLOT * 4 },
+            waiting_writes,
+            ready: ready_receiver,
+        };
+
+        let (command_queue_sender, mut command_queue_receiver) = channel::<Box<dyn Command>>(buffer_size.max(1));
+        tokio::spawn(async move {
+            for command in resumed {
+                dispatcher.dispatch(command, None);
+            }
+            loop {
+                let slot = unfinished.clone().acquire_owned().await.expect("command slots closed");
+                let Some(command) = command_queue_receiver.recv().await else { break };
+                let command_details = CommandDetails::new(&command);
+                debug!("command buffered: [{:?}]", command_details);
+                executor_map.get_ref().lock().await.insert(command.id(), command_details);
+                dispatcher.dispatch(command, Some(slot));
             }
         });
 
         command_queue_sender
     }
+}
 
-    fn lane_index(lane: &CommandLane, lane_count: usize) -> usize {
-        match lane {
-            _ if lane_count == 1 => 0,
-            CommandLane::Bulk => 0,
-            // only routed to a numbered lane when there is a single lane
-            CommandLane::Unordered => 0,
-            CommandLane::Keyed(key) => {
-                let mut hasher = DefaultHasher::new();
-                key.hash(&mut hasher);
-                1 + (hasher.finish() % (lane_count as u64 - 1)) as usize
-            }
-        }
+/// Starts a task for each command, in the order they were sent.
+struct Dispatcher {
+    executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+    buffer_size: usize,
+    is_single: bool,
+    threads: Arc<Semaphore>,
+    sent: Sent,
+    waiting_writes: Arc<WaitingWrites>,
+    ready: watch::Receiver<bool>,
+}
+
+impl Dispatcher {
+    fn dispatch(&mut self, command: Box<dyn Command>, slot: Option<OwnedSemaphorePermit>) {
+        let action_hash = command.action_hash();
+        let own_key = command.key();
+        let key = if self.is_single { Some(vec![]) } else { own_key.clone() };
+        let prerequisites = Prerequisites {
+            same_key: self.sent.get(&key),
+            depends_on: self.sent.get(&command.depends_on()),
+            needs: self.sent.get(&command.needs()),
+            ready: self.ready.clone(),
+            // in order with a single thread, so there is no need to wait for it
+            threads: (key.is_some() && !self.is_single).then(|| self.threads.clone()),
+        };
+        let (outcome, receiver) = watch::channel(None);
+        let earlier = Earlier { action_hash: action_hash.clone(), outcome: receiver };
+        let keys: std::collections::HashSet<Vec<u8>> = [key, own_key, command.stores()].into_iter().flatten().collect();
+        keys.into_iter().for_each(|key| self.sent.add(key, earlier.clone()));
+
+        let waiting = self.waiting_writes.add(QueuedWrite {
+            order: command.order(), chunks: command.chunk_count(), may_be_paid: command.may_be_paid(),
+        });
+        let (executor_map, buffer_size) = (self.executor_map.clone(), self.buffer_size);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let has_succeeded = Executor::run(command, action_hash, prerequisites, waiting, &executor_map, buffer_size).await;
+            outcome.send_replace(Some(has_succeeded));
+        });
     }
+}
 
-    // execute commands and update command details in the executor map
-    async fn run_lane(mut receiver: Receiver<QueuedCommand>, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
-                      buffer_size: usize, pending_keys: Arc<PendingKeys>) {
-        let mut last_hash = vec![];
-        while let Some(QueuedCommand { sequence, command, pending: _pending }) = receiver.recv().await {
-            let command_action_hash = command.action_hash();
-            if last_hash == command_action_hash {
-                let command_id = command.id();
+impl Executor {
+    /// Runs a command once it need not wait any longer, and returns whether it succeeded.
+    async fn run(command: Box<dyn Command>, action_hash: Vec<u8>, prerequisites: Prerequisites, waiting: WaitingWrite,
+                 executor_map: &Data<Mutex<IndexMap<u128, CommandDetails>>>, buffer_size: usize) -> bool {
+        let command_id = command.id();
+        let next = tokio::select! {
+            biased;
+            _ = waiting.cleared() => None,
+            next = prerequisites.wait(action_hash, &waiting) => Some(next),
+        };
+        // cannot be cleared from here on
+        let was_cleared = !waiting.start();
+        let (state, error) = match next {
+            Some(_) | None if was_cleared => {
+                let error = CommandError::Unrecoverable("cleared from the queue before it started".to_string());
+                let _ = Self::finish(command, Err(error.clone())).await;
+                (ABORTED, Some(error))
+            }
+            Some(Next::Skip) => {
                 Self::finish(command, Ok(())).await.ok();
-                Self::update_executor_map(&executor_map, buffer_size, command_id, ABORTED, None).await;
-            } else {
-                pending_keys.wait_for_earlier(&command.depends_on(), sequence).await;
-
-                let command_id = command.id();
-                Self::update_executor_map(&executor_map, buffer_size, command_id, RUNNING, None).await;
+                (ABORTED, None)
+            }
+            Some(Next::Fail(reason)) => {
+                error!("command [{}] cannot run: {}", command_id, reason);
+                (FAILED, Self::finish(command, Err(CommandError::Unrecoverable(reason))).await.err())
+            }
+            Some(Next::Run(_thread)) => {
+                Self::update_executor_map(executor_map, buffer_size, command_id, RUNNING, None).await;
                 match Self::execute_with_retries(command).await {
-                    Ok(()) => {
-                        Self::update_executor_map(&executor_map, buffer_size, command_id, COMPLETED, None).await;
-                        // only a success makes an identical command redundant: one sent after
-                        // a failure (e.g. the same write tried again) still runs
-                        last_hash = command_action_hash;
-                    }
-                    Err(error) => {
-                        Self::update_executor_map(&executor_map, buffer_size, command_id, FAILED, Some(error.to_string())).await;
-                        last_hash = vec![];
-                    }
+                    Ok(()) => (COMPLETED, None),
+                    Err(error) => (FAILED, Some(error)),
                 }
             }
-        }
-    }
-
-    /// Runs unordered commands concurrently, up to `buffer_size` at once, each with its own
-    /// retries, so commands that batch their work (e.g. chunk uploads) can be gathered.
-    async fn run_unordered(mut receiver: Receiver<QueuedCommand>, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
-                           buffer_size: usize) {
-        let permits = Arc::new(Semaphore::new(buffer_size.max(1)));
-        while let Some(QueuedCommand { command, .. }) = receiver.recv().await {
-            let permit = permits.clone().acquire_owned().await.expect("unordered lane permits closed");
-            let executor_map = executor_map.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let command_id = command.id();
-                Self::update_executor_map(&executor_map, buffer_size, command_id, RUNNING, None).await;
-                match Self::execute_with_retries(command).await {
-                    Ok(()) => Self::update_executor_map(&executor_map, buffer_size, command_id, COMPLETED, None).await,
-                    Err(error) => Self::update_executor_map(&executor_map, buffer_size, command_id, FAILED, Some(error.to_string())).await,
-                }
-            });
-        }
+            None => unreachable!("only a cleared command stops waiting"),
+        };
+        // a repeat of a command that succeeded counts as a success
+        let has_succeeded = state == COMPLETED || (state == ABORTED && !was_cleared);
+        Self::update_executor_map(executor_map, buffer_size, command_id, state, error.map(|error| error.to_string())).await;
+        has_succeeded
     }
 
     // takes the command by value: a borrow held across an await would need `Command: Sync`
@@ -302,14 +330,19 @@ mod tests {
     use tokio::sync::Semaphore;
     use crate::client::command::Command;
     use crate::client::command::error::CommandError;
+    use crate::client::write_queue::queue_store::next_order;
 
     #[derive(Clone)]
     struct MockCommand {
         id: u128,
         action_hash: Vec<u8>,
         results: Arc<Mutex<Vec<Result<(), CommandError>>>>,
-        lane: Option<CommandLane>,
-        depends_on: Vec<Vec<u8>>,
+        key: Option<Vec<u8>>,
+        stores: Option<u8>,
+        depends_on: Option<u8>,
+        needs: Option<u8>,
+        chunks: usize,
+        order: u64,
         // when set, execute waits for a permit, so a test can hold the command running
         gate: Option<Arc<Semaphore>>,
         // ids of executed commands, in the order they started
@@ -322,10 +355,14 @@ mod tests {
         fn new(id: u128, action_hash: Vec<u8>, results: Vec<Result<(), CommandError>>) -> Self {
             Self {
                 id,
+                key: Some(action_hash.clone()),
                 action_hash,
                 results: Arc::new(Mutex::new(results)),
-                lane: None,
-                depends_on: vec![],
+                stores: None,
+                depends_on: None,
+                needs: None,
+                chunks: 0,
+                order: 0,
                 gate: None,
                 started: Arc::new(std::sync::Mutex::new(vec![])),
                 finished: Arc::new(std::sync::Mutex::new(vec![])),
@@ -334,21 +371,14 @@ mod tests {
 
         fn keyed(id: u128, key: u8, started: &Arc<std::sync::Mutex<Vec<u128>>>) -> Self {
             let mut command = Self::new(id, vec![id as u8], vec![]);
-            command.lane = Some(CommandLane::Keyed(vec![key]));
-            command.started = started.clone();
-            command
-        }
-
-        fn bulk(id: u128, started: &Arc<std::sync::Mutex<Vec<u128>>>) -> Self {
-            let mut command = Self::new(id, vec![id as u8], vec![]);
-            command.lane = Some(CommandLane::Bulk);
+            command.key = Some(vec![key]);
             command.started = started.clone();
             command
         }
 
         fn unordered(id: u128, started: &Arc<std::sync::Mutex<Vec<u128>>>) -> Self {
             let mut command = Self::new(id, vec![id as u8], vec![]);
-            command.lane = Some(CommandLane::Unordered);
+            command.key = None;
             command.started = started.clone();
             command
         }
@@ -359,7 +389,29 @@ mod tests {
         }
 
         fn depending_on(mut self, key: u8) -> Self {
-            self.depends_on = vec![vec![key]];
+            self.depends_on = Some(key);
+            self
+        }
+
+        fn storing(mut self, address: u8) -> Self {
+            self.stores = Some(address);
+            self
+        }
+
+        fn needing(mut self, address: u8) -> Self {
+            self.needs = Some(address);
+            self
+        }
+
+        fn failing(self) -> Self {
+            self.results.try_lock().unwrap().push(Err(CommandError::Unrecoverable("fail".to_string())));
+            self
+        }
+
+        /// A write that stores a number of chunks, queued now.
+        fn with_chunks(mut self, chunks: usize) -> Self {
+            self.chunks = chunks;
+            self.order = next_order();
             self
         }
     }
@@ -387,12 +439,28 @@ mod tests {
             self.id
         }
 
-        fn lane(&self) -> CommandLane {
-            self.lane.clone().unwrap_or(CommandLane::Keyed(self.action_hash.clone()))
+        fn key(&self) -> Option<Vec<u8>> {
+            self.key.clone()
         }
 
-        fn depends_on(&self) -> Vec<Vec<u8>> {
-            self.depends_on.clone()
+        fn stores(&self) -> Option<Vec<u8>> {
+            self.stores.map(|address| vec![address])
+        }
+
+        fn depends_on(&self) -> Option<Vec<u8>> {
+            self.depends_on.map(|key| vec![key])
+        }
+
+        fn needs(&self) -> Option<Vec<u8>> {
+            self.needs.map(|address| vec![address])
+        }
+
+        fn chunk_count(&self) -> usize {
+            self.chunks
+        }
+
+        fn order(&self) -> u64 {
+            self.order
         }
 
         fn finished(&self, error: Option<&CommandError>) {
@@ -420,29 +488,25 @@ mod tests {
         assert_eq!(map.get(&command_id).unwrap().state(), &CommandState::WAITING);
     }
 
-    /// Finds two keys that hash to different keyed lanes.
-    fn keys_on_different_lanes(lane_count: usize) -> (u8, u8) {
-        let lane_of = |key: u8| Executor::lane_index(&CommandLane::Keyed(vec![key]), lane_count);
-        let other = (1..=u8::MAX).find(|key| lane_of(*key) != lane_of(0)).unwrap();
-        (0, other)
+    async fn start(buffer_size: usize, threads: usize, executor_map: &Data<Mutex<IndexMap<u128, CommandDetails>>>) -> Sender<Box<dyn Command>> {
+        let waiting_writes = WaitingWrites::new(Duration::ZERO, 1);
+        Executor::start(buffer_size, threads, executor_map.clone(), waiting_writes, vec![], async {}).await
     }
 
-    #[test]
-    fn test_lane_index() {
-        let key = CommandLane::Keyed(vec![1, 2, 3]);
-        assert_eq!(Executor::lane_index(&key, 1), 0);
-        assert_eq!(Executor::lane_index(&CommandLane::Bulk, 1), 0);
-        assert_eq!(Executor::lane_index(&CommandLane::Bulk, 4), 0);
-        let index = Executor::lane_index(&key, 4);
-        assert!((1..4).contains(&index));
-        assert_eq!(Executor::lane_index(&key, 4), index);
-        assert_eq!(Executor::lane_index(&CommandLane::Unordered, 1), 0);
+    type Started = Arc<std::sync::Mutex<Vec<u128>>>;
+
+    /// An executor that holds chunks back for an hour, or until there are 4.
+    async fn start_with_window() -> (Sender<Box<dyn Command>>, Arc<WaitingWrites>, Data<Mutex<IndexMap<u128, CommandDetails>>>, Started) {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let waiting_writes = WaitingWrites::new(Duration::from_secs(60 * 60), 4);
+        let sender = Executor::start(10, 4, executor_map.clone(), waiting_writes.clone(), vec![], async {}).await;
+        (sender, waiting_writes, executor_map, Started::default())
     }
 
     #[tokio::test]
     async fn test_commands_are_told_once_they_have_finished() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
         let finished = Arc::new(std::sync::Mutex::new(vec![]));
         let unresolved = Err(CommandError::Unresolved("paid for".to_string()));
         let retried = Err(CommandError::Recoverable("try again".to_string()));
@@ -461,7 +525,7 @@ mod tests {
     #[tokio::test]
     async fn test_unordered_commands_run_concurrently() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 2, executor_map.clone()).await;
+        let sender = start(10, 2, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
 
@@ -481,9 +545,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unordered_commands_do_not_hold_up_keyed_lanes() {
+    async fn test_unordered_commands_do_not_hold_up_keyed_ones() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 2, executor_map.clone()).await;
+        let sender = start(10, 2, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
 
@@ -497,9 +561,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unordered_commands_run_one_at_a_time_on_a_single_lane() {
+    async fn test_unordered_commands_run_one_at_a_time_on_a_single_thread() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
 
@@ -515,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_success() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
 
         let command = MockCommand::new(1, vec![1], vec![Ok(())]);
         sender.send(Box::new(command)).await.unwrap();
@@ -526,7 +590,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_failure_recoverable() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
 
         // Fail twice with recoverable error, then succeed
         // Note: results are popped, so push in reverse order: Ok, Err, Err
@@ -544,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_failure_unrecoverable() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
 
         let results = vec![
             Err(CommandError::Unrecoverable("fail".to_string())),
@@ -561,7 +625,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_duplicate() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
 
         let command1 = MockCommand::new(4, vec![4], vec![Ok(())]);
         let command2 = MockCommand::new(5, vec![4], vec![Ok(())]); // Same hash as command1
@@ -578,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn test_same_key_runs_in_order() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
 
@@ -596,10 +660,10 @@ mod tests {
     #[tokio::test]
     async fn test_different_keys_run_concurrently() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
-        let (key_a, key_b) = keys_on_different_lanes(4);
+        let (key_a, key_b) = (1, 2);
 
         sender.send(Box::new(MockCommand::keyed(20, key_a, &started).gated(&gate))).await.unwrap();
         sender.send(Box::new(MockCommand::keyed(21, key_b, &started))).await.unwrap();
@@ -613,11 +677,11 @@ mod tests {
     #[tokio::test]
     async fn test_single_thread_runs_everything_in_order() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 1, executor_map.clone()).await;
+        let sender = start(10, 1, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
 
-        sender.send(Box::new(MockCommand::bulk(30, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::unordered(30, &started).gated(&gate))).await.unwrap();
         sender.send(Box::new(MockCommand::keyed(31, 1, &started))).await.unwrap();
         wait_for_state(&executor_map, 30, RUNNING).await;
         assert_stays_waiting(&executor_map, 31).await;
@@ -628,27 +692,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bulk_does_not_block_keyed() {
-        let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 2, executor_map.clone()).await;
-        let started = Arc::new(std::sync::Mutex::new(vec![]));
-        let gate = Arc::new(Semaphore::new(0));
-
-        sender.send(Box::new(MockCommand::bulk(40, &started).gated(&gate))).await.unwrap();
-        sender.send(Box::new(MockCommand::keyed(41, 1, &started))).await.unwrap();
-
-        wait_for_state(&executor_map, 41, COMPLETED).await;
-        gate.add_permits(1);
-        wait_for_state(&executor_map, 40, COMPLETED).await;
-    }
-
-    #[tokio::test]
     async fn test_dependency_waits_for_earlier_command() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
-        let (recipient, owner) = keys_on_different_lanes(4);
+        let (recipient, owner) = (1, 2);
 
         // e.g. the recipient pointer is created, then the owner pointer is transferred to it
         sender.send(Box::new(MockCommand::keyed(50, recipient, &started).gated(&gate))).await.unwrap();
@@ -664,10 +713,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_dependency_waits_as_long_as_it_takes() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
-        let (recipient, owner) = keys_on_different_lanes(4);
+        let (recipient, owner) = (1, 2);
 
         sender.send(Box::new(MockCommand::keyed(52, recipient, &started).gated(&gate))).await.unwrap();
         sender.send(Box::new(MockCommand::keyed(53, owner, &started).depending_on(recipient))).await.unwrap();
@@ -685,10 +734,10 @@ mod tests {
     #[tokio::test]
     async fn test_dependency_is_released_if_the_command_panics() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
-        let (recipient, owner) = keys_on_different_lanes(4);
+        let (recipient, owner) = (1, 2);
 
         sender.send(Box::new(MockCommand::keyed(54, recipient, &started).gated(&gate))).await.unwrap();
         sender.send(Box::new(MockCommand::keyed(55, owner, &started).depending_on(recipient))).await.unwrap();
@@ -701,10 +750,10 @@ mod tests {
     #[tokio::test]
     async fn test_dependency_ignores_later_commands() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
         let started = Arc::new(std::sync::Mutex::new(vec![]));
         let gate = Arc::new(Semaphore::new(0));
-        let (recipient, owner) = keys_on_different_lanes(4);
+        let (recipient, owner) = (1, 2);
 
         sender.send(Box::new(MockCommand::keyed(60, owner, &started).depending_on(recipient))).await.unwrap();
         // sent after the dependent command, so not waited for
@@ -722,7 +771,7 @@ mod tests {
         let online = Arc::new(Semaphore::new(0));
         let resumed: Vec<Box<dyn Command>> = vec![Box::new(MockCommand::keyed(80, 1, &started)), Box::new(MockCommand::keyed(81, 1, &started))];
         let ready = online.clone();
-        let sender = Executor::start_with(10, 4, executor_map.clone(), resumed, async move { ready.acquire().await.unwrap().forget() }).await;
+        let sender = Executor::start(10, 4, executor_map.clone(), WaitingWrites::new(Duration::ZERO, 1), resumed, async move { ready.acquire().await.unwrap().forget() }).await;
 
         sender.send(Box::new(MockCommand::keyed(82, 1, &started))).await.unwrap();
         assert_stays_waiting(&executor_map, 80).await;
@@ -736,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_duplicate_after_failure_runs() {
         let executor_map = Data::new(Mutex::new(IndexMap::new()));
-        let sender = Executor::start(10, 4, executor_map.clone()).await;
+        let sender = start(10, 4, &executor_map).await;
 
         let command1 = MockCommand::new(70, vec![70], vec![Err(CommandError::Unrecoverable("fail".to_string()))]);
         let command2 = MockCommand::new(71, vec![70], vec![Ok(())]); // Same hash as command1
@@ -747,5 +796,134 @@ mod tests {
         // the first attempt failed, so the same action is tried again rather than aborted
         sender.send(Box::new(command2)).await.unwrap();
         wait_for_state(&executor_map, 71, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_waiting_commands_do_not_take_up_threads() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = start(10, 2, &executor_map).await;
+        let started = Started::default();
+        let gate = Arc::new(Semaphore::new(0));
+
+        // many pointers wait for content, and more writes wait behind the first
+        sender.send(Box::new(MockCommand::unordered(100, &started).gated(&gate).storing(99))).await.unwrap();
+        for id in 101..150 {
+            sender.send(Box::new(MockCommand::keyed(id, (id % 40) as u8, &started).needing(99))).await.unwrap();
+        }
+        sender.send(Box::new(MockCommand::keyed(200, 60, &started))).await.unwrap();
+        wait_for_state(&executor_map, 200, COMPLETED).await;
+        assert_eq!(*started.lock().unwrap(), vec![100, 200]);
+
+        gate.add_permits(1);
+        wait_for_state(&executor_map, 149, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_threads_limit_how_many_keyed_commands_run() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = start(10, 2, &executor_map).await;
+        let started = Started::default();
+        let gate = Arc::new(Semaphore::new(0));
+        for id in 1..=3 {
+            sender.send(Box::new(MockCommand::keyed(id, id as u8, &started).gated(&gate))).await.unwrap();
+        }
+        wait_for_state(&executor_map, 2, RUNNING).await;
+        assert_stays_waiting(&executor_map, 3).await;
+        gate.add_permits(3);
+        wait_for_state(&executor_map, 3, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_pointer_fails_if_its_content_was_not_stored() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let sender = start(10, 4, &executor_map).await;
+        let started = Started::default();
+        let gate = Arc::new(Semaphore::new(0));
+
+        sender.send(Box::new(MockCommand::unordered(1, &started).gated(&gate).storing(9).failing())).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(2, 1, &started).needing(9))).await.unwrap();
+        // the content is sent again, which is enough for pointers sent after that
+        sender.send(Box::new(MockCommand::unordered(3, &started).gated(&gate).storing(9))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(4, 2, &started).needing(9))).await.unwrap();
+        assert_stays_waiting(&executor_map, 2).await;
+
+        gate.add_permits(2);
+        wait_for_state(&executor_map, 2, FAILED).await;
+        wait_for_state(&executor_map, 4, COMPLETED).await;
+        assert!(!started.lock().unwrap().contains(&2));
+
+        // content that is not queued may be on the network, e.g. stored by someone else
+        sender.send(Box::new(MockCommand::keyed(5, 3, &started).needing(8))).await.unwrap();
+        wait_for_state(&executor_map, 5, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_chunks_and_the_pointers_to_them_wait_for_a_full_batch() {
+        let (sender, _writes, executor_map, started) = start_with_window().await;
+        sender.send(Box::new(MockCommand::unordered(1, &started).with_chunks(1).storing(9))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(2, 1, &started).needing(9))).await.unwrap();
+        sender.send(Box::new(MockCommand::unordered(3, &started).with_chunks(2))).await.unwrap();
+        for id in 1..=3 {
+            assert_stays_waiting(&executor_map, id).await;
+        }
+        sender.send(Box::new(MockCommand::unordered(4, &started).with_chunks(1))).await.unwrap();
+        for id in 1..=4 {
+            wait_for_state(&executor_map, id, COMPLETED).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_flush_runs_what_is_held_back() {
+        let (sender, writes, executor_map, started) = start_with_window().await;
+        sender.send(Box::new(MockCommand::unordered(1, &started).with_chunks(1).storing(9))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(2, 1, &started).needing(9))).await.unwrap();
+        assert_stays_waiting(&executor_map, 1).await;
+        assert_eq!(writes.flush(), 1);
+        wait_for_state(&executor_map, 2, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_cleared_commands_never_run() {
+        let (sender, writes, executor_map, started) = start_with_window().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let finished = Arc::new(std::sync::Mutex::new(vec![]));
+        let running = MockCommand::keyed(1, 1, &started).gated(&gate);
+        let chunk = MockCommand::unordered(2, &started).with_chunks(1).storing(9);
+        let pointer = MockCommand::keyed(3, 2, &started).needing(9);
+        let behind = MockCommand::keyed(4, 1, &started);
+        for mut command in [running, chunk, pointer, behind] {
+            command.finished = finished.clone();
+            sender.send(Box::new(command)).await.unwrap();
+        }
+        assert_stays_waiting(&executor_map, 4).await;
+
+        assert_eq!(writes.clear(), 3);
+        for id in 2..=4 {
+            wait_for_state(&executor_map, id, ABORTED).await;
+        }
+        assert!(executor_map.lock().await.get(&2).unwrap().properties()["error"].contains("cleared"));
+        // one sent afterwards still waits for the one that was running, not just for those cleared
+        sender.send(Box::new(MockCommand::keyed(5, 1, &started))).await.unwrap();
+        assert_stays_waiting(&executor_map, 5).await;
+
+        gate.add_permits(1);
+        wait_for_state(&executor_map, 5, COMPLETED).await;
+        assert_eq!(*started.lock().unwrap(), vec![1, 5]);
+        let mut finished = finished.lock().unwrap().clone();
+        finished.sort();
+        assert_eq!(finished, vec![(1, true), (2, false), (3, false), (4, false)], "each is told, so it is deleted from disk");
+    }
+
+    #[tokio::test]
+    async fn test_saved_commands_can_be_cleared_while_offline() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let started = Started::default();
+        let writes = WaitingWrites::new(Duration::ZERO, 1);
+        let resumed: Vec<Box<dyn Command>> = vec![Box::new(MockCommand::keyed(1, 1, &started))];
+        let _sender = Executor::start(10, 4, executor_map.clone(), writes.clone(), resumed, std::future::pending()).await;
+        assert_stays_waiting(&executor_map, 1).await;
+        assert_eq!(writes.clear(), 1);
+        wait_for_state(&executor_map, 1, ABORTED).await;
+        assert!(started.lock().unwrap().is_empty());
     }
 }

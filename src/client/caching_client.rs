@@ -1,14 +1,14 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use actix_web::web::Data;
 use async_job::{Job, Schedule};
 use async_trait::async_trait;
 use foyer::HybridCache;
 use crate::config::anttp_config::AntTpConfig;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
+use tokio::time::timeout;
 use crate::error::{CheckError, CreateError, GetError, UpdateError};
 use mockall::mock;
 use crate::client::client_harness::ClientHarness;
@@ -63,6 +63,10 @@ impl Job for CachingClient {
         }
     }
 }
+
+/// How long to wait for room in the command queue. There is always room soon, unless a great many
+/// writes are waiting, e.g. for the network.
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a command was not queued.
 enum QueueError {
@@ -136,15 +140,9 @@ impl CachingClient {
     async fn save_and_queue(&self, command: Box<dyn Command>) -> Result<(), QueueError> {
         // waits for room first, so that nothing is saved if the caller gives up
         let executor = self.command_executor.get_ref().clone();
-        let slot = if self.queue_store.resuming.load(Ordering::Relaxed) {
-            // nothing runs until the saved writes can, so there may be no room for a long time
-            executor.try_reserve_owned().map_err(|e| match e {
-                TrySendError::Full(_) => QueueError::Full("earlier writes are waiting to be resumed, e.g. for the network".to_string()),
-                TrySendError::Closed(_) => QueueError::Stopped("command queue has stopped".to_string()),
-            })?
-        } else {
-            executor.reserve_owned().await.map_err(|e| QueueError::Stopped(e.to_string()))?
-        };
+        let slot = timeout(QUEUE_TIMEOUT, executor.reserve_owned()).await
+            .map_err(|_| QueueError::Full("too many writes are waiting (see --command-buffer-size)".to_string()))?
+            .map_err(|e| QueueError::Stopped(e.to_string()))?;
         // not cancelled along with the caller
         tokio::spawn(async move {
             let (command, saved) = tokio::task::spawn_blocking(move || {
@@ -293,16 +291,15 @@ mod tests {
         assert_eq!(receiver.len(), 0);
     }
 
-    #[tokio::test]
-    async fn test_writes_are_refused_rather_than_stuck_while_none_can_run() {
+    #[tokio::test(start_paused = true)]
+    async fn test_writes_are_refused_rather_than_stuck_if_there_is_no_room() {
         let directory = tempdir().unwrap();
         let (client, _receiver) = caching_client(&directory).await;
-        client.queue_store.resuming.store(true, Ordering::Relaxed);
         let command = || Box::new(SlowCommand { saves: Default::default(), can_save: true });
-        client.send_create_command(command()).await.unwrap();
-        let refused = std::time::Duration::from_secs(5);
-        assert!(matches!(tokio::time::timeout(refused, client.send_create_command(command())).await.unwrap(), Err(CreateError::QueueFull(_))));
-        assert!(matches!(tokio::time::timeout(refused, client.send_update_command(command())).await.unwrap(), Err(UpdateError::QueueFull(_))));
+        // takes the only slot
+        let _slot = client.command_executor.get_ref().clone().reserve_owned().await.unwrap();
+        assert!(matches!(client.send_create_command(command()).await, Err(CreateError::QueueFull(_))));
+        assert!(matches!(client.send_update_command(command()).await, Err(UpdateError::QueueFull(_))));
     }
 
     #[test]

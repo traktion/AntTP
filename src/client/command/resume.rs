@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use actix_web::web::Data;
@@ -48,7 +47,6 @@ pub async fn wait_until_ready(client_harness: Data<Mutex<ClientHarness>>, queue_
         sleep(RECONNECT_INTERVAL).await;
     }
     wait_until_online(client_harness).await;
-    queue_store.resuming.store(false, Ordering::Relaxed);
 }
 
 async fn wait_until_online(client_harness: Data<Mutex<ClientHarness>>) {
@@ -81,7 +79,6 @@ mod tests {
     use clap::Parser;
     use evmlib::Network;
     use crate::client::command::pointer::create_pointer_command::CreatePointerCommand;
-    use crate::client::command::CommandLane;
     use crate::config::anttp_config::AntTpConfig;
 
     fn open(directory: &tempfile::TempDir) -> (Arc<QueueStore>, Data<Mutex<ClientHarness>>) {
@@ -96,8 +93,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let chunk = |byte| DataChunk::from_content(Bytes::from(vec![byte; 8]));
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
-        let pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [2; 32])).unwrap();
-        let describe = |command: &Box<dyn Command>| (command.id(), command.name(), command.properties(), command.lane());
+        let pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, chunk(1).address)).unwrap();
+        let describe = |command: &Box<dyn Command>| (command.id(), command.name(), command.properties(), command.key(), command.order(),
+            command.stores(), command.needs(), command.chunk_count());
 
         let saved: Vec<_> = {
             let (store, harness) = open(&directory);
@@ -113,7 +111,9 @@ mod tests {
         let (store, harness) = open(&directory);
         let resumed = saved_commands(&harness, &store);
         assert_eq!(resumed.iter().map(describe).collect::<Vec<_>>(), saved);
-        assert_eq!(saved[0].3, CommandLane::Bulk);
+        assert_eq!(saved[0].7, 2, "both chunks count towards a full batch");
+        // the pointer waits for the data it points to
+        assert!(saved[0].5.is_some() && saved[0].5 == saved[1].6);
 
         // and are deleted once they finish
         resumed.iter().for_each(|command| command.finished(None));

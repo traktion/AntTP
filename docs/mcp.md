@@ -51,5 +51,12 @@ For more information on the Model Context Protocol, visit [modelcontextprotocol.
 - `push_archive`: Pushes a staged archive to the network.
 
 `create_archive` and `update_archive` accept a `files` map (filename to base64 content) and an optional `path` (directory for all files in the archive).
+
+### Command Tools
+Network writes [wait for a batch to fill](rest.md#waiting-for-a-full-batch), for up to 5 minutes by default.
+- `get_commands`: Lists network writes and their states.
+- `flush_commands`: Sends those that are waiting now.
+- `clear_commands`: Drops those that have not started, for good.
+
 ---
 [<< Previous](grpc.md) | [Up](../README.md) | [Next >>](roadmap.md)

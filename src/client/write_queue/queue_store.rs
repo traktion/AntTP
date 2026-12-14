@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ant_core::data::client::batch::ChunkPaymentPlan;
@@ -103,7 +103,7 @@ impl SavedCommand {
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// The current time in microseconds, made to always increase.
-fn next_order() -> u64 {
+pub fn next_order() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|now| now.as_micros() as u64).unwrap_or(0);
     let previous = LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(now.max(last + 1))).unwrap_or(0);
     now.max(previous + 1)
@@ -153,8 +153,6 @@ pub struct QueueStore {
     batches_unreadable: bool,
     /// Chunk writes of this run that failed after paying, and are kept to be finished later.
     given_up: Mutex<Vec<SavedCommand>>,
-    /// Whether saved writes are waiting to be resumed, e.g. for the network. New ones wait for them.
-    pub resuming: AtomicBool,
 }
 
 impl QueueStore {
@@ -187,7 +185,6 @@ impl QueueStore {
             unfinished: Default::default(),
             batches_unreadable: false,
             given_up: Default::default(),
-            resuming: AtomicBool::new(false),
         }
     }
 

@@ -9,7 +9,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
@@ -43,6 +43,10 @@ impl FinalizePointerCommand {
     fn address_hex(&self) -> String {
         hex::encode(pointer_address(&self.owner))
     }
+
+    fn is_transfer(&self) -> bool {
+        self.target.kind() == Some(PointerTargetKind::Pointer)
+    }
 }
 
 /// Errors raised before payment: retry unless the pointer can never take this state.
@@ -65,7 +69,7 @@ impl Command for FinalizePointerCommand {
 
         // A retry after a paid store fell short reuses the paid record instead of signing again.
         self.write.put(&client, || async {
-            if self.target.kind() == Some(PointerTargetKind::Pointer) {
+            if self.is_transfer() {
                 client.pointer_sign_transfer(&self.secret_key, &self.owner, self.target.address).await
                     .map_err(pre_payment_error)
             } else {
@@ -95,18 +99,26 @@ impl Command for FinalizePointerCommand {
         self.id
     }
 
-    fn lane(&self) -> CommandLane {
-        CommandLane::Keyed(pointer_address(&self.owner).to_vec())
+    fn key(&self) -> Option<Vec<u8>> {
+        Some(pointer_address(&self.owner).to_vec())
+    }
+
+    fn may_be_paid(&self) -> bool {
+        self.write.may_be_paid()
+    }
+
+    fn order(&self) -> u64 {
+        self.write.order()
     }
 
     /// A transfer needs the recipient pointer on the network, so it waits for any write to
     /// the recipient sent before it (e.g. a PNR personal pointer created with its resolver).
-    fn depends_on(&self) -> Vec<Vec<u8>> {
-        if self.target.kind() == Some(PointerTargetKind::Pointer) {
-            vec![self.target.address.to_vec()]
-        } else {
-            vec![]
-        }
+    fn depends_on(&self) -> Option<Vec<u8>> {
+        self.is_transfer().then(|| self.target.address.to_vec())
+    }
+
+    fn needs(&self) -> Option<Vec<u8>> {
+        if self.is_transfer() { None } else { self.write.target() }
     }
 
     fn save(&self) -> io::Result<()> {

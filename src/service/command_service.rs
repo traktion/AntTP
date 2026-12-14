@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use actix_web::Error;
 use actix_web::web::Data;
 use indexmap::IndexMap;
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use utoipa::ToSchema;
 use crate::client::command::command_details::CommandDetails;
+use crate::client::write_queue::waiting_writes::WaitingWrites;
 
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone)]
 pub struct Command {
@@ -39,14 +41,30 @@ impl Property {
 #[derive(utoipa::ToResponse, Serialize, Deserialize, Debug, Clone)]
 pub struct CommandList(pub Vec<Command>);
 
-#[derive(Debug)]
+/// How many commands were affected.
+#[derive(utoipa::ToResponse, ToSchema, Serialize, Deserialize, Debug, Clone)]
+pub struct CommandCount {
+    pub commands: u64,
+}
+
 pub struct CommandService {
     commands_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+    waiting_writes: Arc<WaitingWrites>,
 }
 
 impl CommandService {
-    pub fn new(commands_map: Data<Mutex<IndexMap<u128, CommandDetails>>>) -> Self {
-        Self { commands_map }
+    pub fn new(commands_map: Data<Mutex<IndexMap<u128, CommandDetails>>>, waiting_writes: Arc<WaitingWrites>) -> Self {
+        Self { commands_map, waiting_writes }
+    }
+
+    /// Sends the writes that are waiting for a batch to fill now.
+    pub fn flush_commands(&self) -> CommandCount {
+        CommandCount { commands: self.waiting_writes.flush() as u64 }
+    }
+
+    /// Drops the writes that have not started, unless they are paid for.
+    pub fn clear_commands(&self) -> CommandCount {
+        CommandCount { commands: self.waiting_writes.clear() as u64 }
     }
 
     pub async fn get_commands(&self) -> Result<CommandList, Error> {
@@ -68,6 +86,7 @@ impl CommandService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use async_trait::async_trait;
     use crate::client::command::Command as ClientCommand;
     use crate::client::command::command_details::CommandState;
@@ -110,7 +129,7 @@ mod tests {
             map.insert(5, details(5, Some(CommandState::FAILED), Some("unrecoverable error: no funds")));
         }
 
-        let CommandList(commands) = CommandService::new(commands_map).get_commands().await.unwrap();
+        let CommandList(commands) = CommandService::new(commands_map, WaitingWrites::new(Duration::ZERO, 1)).get_commands().await.unwrap();
 
         let states: Vec<&str> = commands.iter().map(|c| c.state.as_str()).collect();
         assert_eq!(states, vec!["WAITING", "RUNNING", "COMPLETED", "ABORTED", "FAILED"]);

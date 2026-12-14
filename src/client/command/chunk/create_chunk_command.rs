@@ -8,7 +8,7 @@ use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::command::error::CommandError;
 use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
@@ -41,7 +41,6 @@ const STRUCT_NAME: &'static str = "CreateChunkCommand";
 #[async_trait]
 impl Command for CreateChunkCommand {    
     async fn execute(&self) -> Result<(), CommandError> {
-        let chunk = self.queue_store.load_chunk(self.address).await?;
         let (client, batcher) = {
             let mut client_harness = self.client_harness.get_ref().lock().await;
             let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
@@ -51,7 +50,7 @@ impl Command for CreateChunkCommand {
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
         // the chunk joins the next batch, paid for in one transaction; only a chunk that nothing
         // was paid for is sent again, so the chunk is never paid for twice
-        batcher.put(client, chunk).await?;
+        batcher.put(client, self.address).await?;
         info!("chunk at address [{}] created successfully", chunk_address_hex);
         Ok(())
     }
@@ -67,10 +66,26 @@ impl Command for CreateChunkCommand {
         self.id
     }
 
-    /// Chunks are content-addressed, so they need no order: they run concurrently, which lets
-    /// the batcher gather them.
-    fn lane(&self) -> CommandLane {
-        CommandLane::Unordered
+    /// Chunks are content-addressed, so they need no order: they run at once, which lets the
+    /// batcher gather them.
+    fn key(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn stores(&self) -> Option<Vec<u8>> {
+        Some(self.address.to_vec())
+    }
+
+    fn chunk_count(&self) -> usize {
+        1
+    }
+
+    fn may_be_paid(&self) -> bool {
+        self.queue_store.unfinished.get(&self.address).is_some()
+    }
+
+    fn order(&self) -> u64 {
+        self.saved.order
     }
 
     fn save(&self) -> io::Result<()> {

@@ -38,7 +38,8 @@ ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --t
 ```
 
 Set `ANTTP_TEST_EVM_NETWORK` (e.g. `arbitrumsepoliatest`) to choose the EVM network. Each paid
-test waits until its network commands have completed (`GET /anttp-0/command`).
+test flushes the write queue, rather than waiting for a batch to fill, then waits until its network
+commands have completed (`GET /anttp-0/command`).
 
 `resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
 upload, and checks that the next start finishes the upload with the same payment.

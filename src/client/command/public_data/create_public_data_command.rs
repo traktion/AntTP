@@ -11,7 +11,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// Stores public data that is already encrypted: its content chunks, any child data map chunks
@@ -103,17 +103,18 @@ impl Command for CreatePublicDataCommand {
     async fn execute(&self) -> Result<(), CommandError> {
         let data_address_hex = hex::encode(self.data_address);
         let addresses = self.progress.lock().unwrap().pending.clone();
-        // all read before any is sent, so that they are gathered into full batches, and nothing is
-        // paid for if one cannot be read, as the data would be of no use without it
-        let chunks = join_all(addresses.into_iter().map(|address| self.queue_store.load_chunk(address))).await
-            .into_iter().collect::<Result<Vec<_>, _>>()?;
+        // all checked before any is sent, so that nothing is paid for if one cannot be read, as the
+        // data would be of no use without it. They are read again once their batch is sent.
+        for address in &addresses {
+            self.queue_store.load_chunk(*address).await?;
+        }
         let (client, batcher) = {
             let mut client_harness = self.client_harness.get_ref().lock().await;
             let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
             (client, client_harness.chunk_batcher())
         };
-        debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, chunks.len(), self.chunk_count);
-        let outcomes = join_all(chunks.into_iter().map(|chunk| batcher.put(client.clone(), chunk))).await;
+        debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, addresses.len(), self.chunk_count);
+        let outcomes = join_all(addresses.into_iter().map(|address| batcher.put(client.clone(), address))).await;
         self.progress.lock().unwrap().settle(outcomes)?;
         info!("public data at address [{}] created successfully with [{}] chunks", data_address_hex, self.chunk_count);
         Ok(())
@@ -131,8 +132,25 @@ impl Command for CreatePublicDataCommand {
         self.id
     }
 
-    fn lane(&self) -> CommandLane {
-        CommandLane::Bulk
+    /// As for chunks, so that uploads can share a batch.
+    fn key(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn stores(&self) -> Option<Vec<u8>> {
+        Some(self.data_address.to_vec())
+    }
+
+    fn chunk_count(&self) -> usize {
+        self.chunk_count
+    }
+
+    fn may_be_paid(&self) -> bool {
+        self.progress.lock().unwrap().pending.iter().any(|address| self.queue_store.unfinished.get(address).is_some())
+    }
+
+    fn order(&self) -> u64 {
+        self.saved.order
     }
 
     fn save(&self) -> io::Result<()> {

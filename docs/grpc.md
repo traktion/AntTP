@@ -33,5 +33,8 @@ If you do not require gRPC functionality, it can be disabled using the `--grpc-d
 - `content`: File bytes.
 
 Create and update requests take an optional `path`, which places all files under that directory in the archive.
+
+### Commands
+`CommandService` (`proto/command.proto`) provides `GetCommands`, which lists network writes, and `FlushCommands` and `ClearCommands`, which [send or drop those that are waiting](rest.md#flushing-and-clearing-the-queue).
 ---
 [<< Previous](rest.md) | [Up](../README.md) | [Next >>](mcp.md)

@@ -33,7 +33,7 @@ type Outcomes = HashMap<XorName, Result<(), CommandError>>;
 
 struct ChunkRequest {
     client: Data<Client>,
-    chunk: DataChunk,
+    address: XorName,
     reply: oneshot::Sender<Result<(), CommandError>>,
 }
 
@@ -58,18 +58,19 @@ impl ChunkBatcher {
         Self { sender, store, in_flight }
     }
 
-    /// Uploads `chunk` in the next batch and waits for the batch's outcome for this chunk.
-    pub async fn put(&self, client: Data<Client>, chunk: DataChunk) -> Result<(), CommandError> {
-        if let Some(batch) = self.store.unfinished.get(&chunk.address) {
-            match self.finish(&client, &batch, &chunk.address).await {
+    /// Uploads the queued chunk at `address` in the next batch and waits for the batch's outcome for
+    /// this chunk. The chunk is only read from disk once its batch is sent.
+    pub async fn put(&self, client: Data<Client>, address: XorName) -> Result<(), CommandError> {
+        if let Some(batch) = self.store.unfinished.get(&address) {
+            match self.finish(&client, &batch, &address).await {
                 // nothing was paid for the chunk after all, so send it in a new batch
                 Err(CommandError::Recoverable(reason)) =>
-                    info!("chunk [{}] leaves its earlier batch: {}", hex::encode(chunk.address), reason),
+                    info!("chunk [{}] leaves its earlier batch: {}", hex::encode(address), reason),
                 outcome => return outcome,
             }
         }
         let (reply, outcome) = oneshot::channel();
-        self.sender.send(ChunkRequest { client, chunk, reply })
+        self.sender.send(ChunkRequest { client, address, reply })
             .map_err(|_| CommandError::Recoverable("chunk batcher has stopped".to_string()))?;
         Self::outcome(outcome).await
     }
@@ -169,14 +170,14 @@ impl ChunkBatcher {
     /// as it holds what is needed to finish them without paying again.
     async fn upload(batch: Vec<ChunkRequest>, store: Arc<QueueStore>, permit: OwnedSemaphorePermit) {
         let client = batch[0].client.clone();
-        let mut chunks = vec![];
         let mut waiting: HashMap<XorName, Vec<oneshot::Sender<_>>> = HashMap::new();
-        for ChunkRequest { chunk, reply, .. } in batch {
-            let replies = waiting.entry(chunk.address).or_default();
-            if replies.is_empty() {
-                chunks.push(chunk);
-            }
-            replies.push(reply);
+        for ChunkRequest { address, reply, .. } in batch {
+            waiting.entry(address).or_default().push(reply);
+        }
+        let (chunks, unreadable) = Self::load(&store, waiting.keys().copied().collect()).await;
+        Self::reply(&mut waiting, unreadable);
+        if chunks.is_empty() {
+            return;
         }
         info!("uploading a batch of [{}] chunks in one payment", chunks.len());
 
@@ -191,6 +192,18 @@ impl ChunkBatcher {
             store.unfinished.add(upload.id().to_string(), upload.saved(), unresolved.keys().copied().collect());
             Self::reply(&mut waiting, unresolved);
         }
+    }
+
+    /// Reads the queued chunks at `addresses`, and gives the reason for those that cannot be read.
+    async fn load(store: &Arc<QueueStore>, addresses: Vec<XorName>) -> (Vec<DataChunk>, Outcomes) {
+        let (mut chunks, mut unreadable) = (vec![], HashMap::new());
+        for address in addresses {
+            match store.load_chunk(address).await {
+                Ok(chunk) => chunks.push(chunk),
+                Err(e) => { unreadable.insert(address, Err(e)); }
+            }
+        }
+        (chunks, unreadable)
     }
 
     /// Uploads the chunks at `addresses`, following up those that are paid for, or may be, until they

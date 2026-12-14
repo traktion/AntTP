@@ -35,9 +35,30 @@ If AntTP stops with writes unfinished, it resumes them at the next start, once i
 *   Nothing is paid for twice: a payment that was already signed is followed up, and chunks already paid for are stored with the same proof. Payments can only be used for 24 hours, so a write that was paid for longer ago than that fails, and has to be sent (and paid for) again. In the rare case that AntTP stopped between signing a payment and sending it, and stayed off for over 24 hours, the write stays `FAILED`, even if it is sent again, until another payment from the same wallet has gone through.
 *   A pointer write is resumed with the record signed when it was sent, as secret keys are never saved. If the pointer has changed since, the write fails, even if it was paid for, and has to be sent again if it is still wanted.
 
-Until saved writes can be resumed, e.g. while AntTP is offline, new ones wait behind them. Once `--command-buffer-size` writes are waiting, more are refused with `503`.
+Until saved writes can be resumed, e.g. while AntTP is offline, new ones wait behind them.
 
-The queue has a size limit (`--queue-size`). A write that does not fit is refused with `503`, or with `413` if it is larger than the whole queue.
+The queue has a size limit (`--queue-size`). A write that does not fit is refused with `503`, or with `413` if it is larger than the whole queue. Writes are also refused with `503` while a great many are waiting (see `--command-buffer-size`).
+
+### Waiting for a full batch
+Chunks are paid for in batches, as one payment for many chunks costs less gas than one for each. This includes the chunks of public data and archives. Chunks wait until there are enough to fill a batch (`--chunk-batch-size`, 64 by default), or until the first of them has waited for 5 minutes (`--chunk-batch-window`), whichever comes first. So by default, **a small write can take 5 minutes to reach the network**.
+
+*   Waiting writes are listed as `WAITING`. Their data can be read from this AntTP meanwhile, but not from elsewhere.
+*   A pointer, or PNR name, waits for the content it points to if that was queued before it, so it never points to something that is not there yet. If that content cannot be stored, the pointer write fails too.
+*   To send everything that is waiting now, [flush](#flushing-and-clearing-the-queue) the queue. To never wait, set `--chunk-batch-window 0`.
+
+### Flushing and clearing the queue
+| Request | Effect |
+| --- | --- |
+| `GET /anttp-0/command` | Lists the writes and their states. |
+| `POST /anttp-0/command/flush` | Sends the writes that are waiting for a full batch now, in payments of up to 64 chunks. |
+| `POST /anttp-0/command/clear` | Drops the writes that have not started, for good. |
+
+Both answer with the number of writes affected, e.g. `{"commands": 3}`. They are also available through [gRPC](grpc.md) and [MCP](mcp.md), and are disabled along with uploads.
+
+Clearing is useful for writes that are no longer wanted, or cannot succeed, e.g. while offline:
+*   Dropped writes are listed as `ABORTED`, with the reason in the `error` property. Their data may still be read from the cache for a while.
+*   Writes that have started carry on, and so do those that were paid for, or may have been.
+*   Writes kept on disk because AntTP was started without a wallet are not listed, so they are not dropped.
 
 ## Uploading Data
 

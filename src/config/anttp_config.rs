@@ -1,6 +1,7 @@
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
@@ -98,17 +99,21 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 128)]
     pub command_buffer_size: usize,
 
-    /// Number of lanes running network write commands. Writes to the same pointer or chunk
-    /// always share a lane and keep their order; with more than one lane, one is kept for
-    /// whole uploads. 1 runs every command one at a time.
+    /// Most pointer writes that run at once. Writes to the same pointer always keep their order.
+    /// 1 runs every network write one at a time, without waiting for a chunk batch to fill
     #[arg(long, default_value_t = 4)]
     pub command_threads: usize,
 
     /// Most chunk writes gathered into one batch, paid for in one transaction (at most 64).
-    /// Includes the chunks of public data and archive uploads. Separate chunk writes are only
-    /// gathered with more than one command thread; 1 pays for each chunk on its own.
+    /// Includes the chunks of public data and archive uploads. Separate writes are only gathered
+    /// with more than one command thread; 1 pays for each chunk on its own.
     #[arg(long, default_value_t = 64)]
     pub chunk_batch_size: usize,
+
+    /// Longest time in seconds that chunks wait for others to fill their batch, before they are
+    /// paid for and stored. 0 sends them straight away
+    #[arg(long, default_value_t = 300)]
+    pub chunk_batch_window: u64,
 
     #[arg(long, default_value = "")]
     pub access_list_address: String,
@@ -147,6 +152,7 @@ impl AntTpConfig {
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Command threads: [{}]", ant_tp_config.command_threads);
         info!("Chunk batch size: [{}]", ant_tp_config.chunk_batch_size);
+        info!("Chunk batch window (seconds): [{}]", ant_tp_config.chunk_batch_window);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         ant_tp_config
@@ -162,6 +168,12 @@ impl AntTpConfig {
         let ip = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
         ip.parse::<IpAddr>().is_ok()
             && (port == self.listen_address.port() || port == self.https_listen_address.port())
+    }
+
+    /// How long chunks wait for others to fill their batch. With a single command thread, writes run
+    /// one at a time, so there are no others to wait for.
+    pub fn get_chunk_batch_window(&self) -> Duration {
+        if self.command_threads <= 1 { Duration::ZERO } else { Duration::from_secs(self.chunk_batch_window) }
     }
 
     pub fn get_default_map_cache_directory() -> String {
@@ -220,6 +232,14 @@ impl AntTpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chunk_batch_window() {
+        let window = |args: &[&str]| AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap().get_chunk_batch_window().as_secs();
+        assert_eq!(window(&[]), 300);
+        assert_eq!(window(&["--chunk-batch-window", "0"]), 0);
+        assert_eq!(window(&["--command-threads", "1"]), 0, "writes would each wait for nothing");
+    }
 
     #[test]
     fn test_resolver_seed_default_derives_stable_key() {

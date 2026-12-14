@@ -9,7 +9,7 @@ use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
@@ -67,8 +67,20 @@ impl Command for CreatePointerCommand {
         self.id
     }
 
-    fn lane(&self) -> CommandLane {
-        CommandLane::Keyed(pointer_address(&self.owner).to_vec())
+    fn key(&self) -> Option<Vec<u8>> {
+        Some(pointer_address(&self.owner).to_vec())
+    }
+
+    fn needs(&self) -> Option<Vec<u8>> {
+        self.write.target()
+    }
+
+    fn may_be_paid(&self) -> bool {
+        self.write.may_be_paid()
+    }
+
+    fn order(&self) -> u64 {
+        self.write.order()
     }
 
     fn save(&self) -> io::Result<()> {

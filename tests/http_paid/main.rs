@@ -22,7 +22,7 @@ use common::{send, send_json, str_field, unique_name, Api, ServerOptions, TestSe
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Existing tarchive (a blog) and archive on the network, named in the lanes test.
+/// Existing tarchive (a blog) and archive on the network, named in `publish_types_side_by_side`.
 const BLOG_ADDRESS: &str = "c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b";
 const IMIM_ADDRESS: &str = "15df7d1f7cd46d0b1b9f801e79958e1f77c006c84fbe403da710d28690120902";
 
@@ -48,7 +48,12 @@ fn api() -> Api {
     Api::new(server(), "network")
 }
 
-/// Waits until every queued network command has finished, failing if any failed. Aborted
+/// Sends the writes that are waiting for a batch to fill now.
+async fn flush(api: &Api) {
+    println!("flushed: {}", send_json(api.post("/anttp-0/command/flush"), 200).await);
+}
+
+/// Flushes the queue, then waits until every queued network command has finished, failing if any failed. Aborted
 /// commands were skipped as repeats of the command before them, so they count as finished.
 ///
 /// Progress is read from the command list endpoint (`GET /anttp-0/command`) and printed on
@@ -56,6 +61,7 @@ fn api() -> Api {
 async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let started = Instant::now();
     let mut snapshots = Vec::new();
+    flush(api).await;
     loop {
         let commands = send_json(api.get("/anttp-0/command"), 200).await;
         let commands = commands.as_array().expect("expected a list of commands").clone();
@@ -188,32 +194,33 @@ async fn create_pnr(api: &Api, name: &str, address: &str) {
         .json(&json!({ "name": name, "records": { "": { "address": address, "record_type": "A", "ttl": 60 } } })), 201).await;
 }
 
-/// Publishes a large upload, PNR names, chunks and a pointer at once, so each type of command
-/// runs on its own lane, then re-uploads a downloaded tarchive behind the large upload.
+/// Publishes a large upload, then PNR names, chunks, a pointer and a downloaded tarchive, which all
+/// run alongside the large upload rather than behind it.
 ///
 /// The large upload is the release binary (about 20 chunks): build it first with
 /// `cargo build --release`.
 #[tokio::test]
 #[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
-async fn publish_types_on_their_own_lanes() {
+async fn publish_types_side_by_side() {
     let api = api();
     let started_at = now_millis();
 
-    // large upload: whole uploads run on the bulk lane
+    // large upload, sent in a batch of its own
     let binary_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/anttp");
     let binary = std::fs::read(&binary_path)
         .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
     let form = Form::new().part("files", Part::bytes(binary.clone()).file_name("anttp"));
     let binary_archive = str_field(&send_json(api.post("/anttp-0/multipart/archive").multipart(form), 201).await, "address").to_string();
+    flush(&api).await;
 
-    // smaller writes, queued behind the large upload: each key runs on a keyed lane
+    // smaller writes, queued after the large upload
     create_pnr(&api, "traktion-blog", BLOG_ADDRESS).await;
     create_pnr(&api, "imim", IMIM_ADDRESS).await;
-    let name = unique_name("paid-lanes");
+    let name = unique_name("paid-types");
     let chunk_a = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
     let chunk_b = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
     let pointer = str_field(&send_json(api.post("/anttp-0/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await, "address").to_string();
-    // same pointer again: must run after its creation, on the same lane
+    // same pointer again: must run after its creation
     send_json(api.put(&format!("/anttp-0/pointer/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
 
     // download the blog through its new name, as a tarchive (from the network: reads are free)
@@ -222,7 +229,7 @@ async fn publish_types_on_their_own_lanes() {
     assert!(blog_tar == blog_by_address, "blog downloaded by name differs from the blog at its address");
     assert!(blog_tar.len() > 262 && &blog_tar[257..262] == b"ustar", "blog is not a tarchive");
 
-    // re-upload it: queued on the bulk lane, behind the large upload
+    // re-upload it
     let reuploaded = str_field(&send_json(api.post("/anttp-0/public_data/traktion-blog"), 200).await, "address").to_string();
     println!("blog re-uploaded at [{}] (originally [{}])", reuploaded, BLOG_ADDRESS);
 
@@ -262,9 +269,7 @@ async fn publish_types_on_their_own_lanes() {
             && millis(c, "waiting_at") > millis(large_upload, "waiting_at")
             && millis(c, "terminated_at") < millis(large_upload, "terminated_at"))
         .count();
-    assert!(finished_alongside > 0, "no write finished while the large upload ran: lanes did not run in parallel: {:?}", commands);
-    // the re-upload shares the bulk lane, so it ran after the large upload
-    assert!(millis(uploads[1], "running_at") >= millis(large_upload, "terminated_at"), "{:?}", uploads);
+    assert!(finished_alongside > 0, "no write finished while the large upload ran: {:?}", commands);
 
     // the pointer update ran after its creation
     let pointer_commands: Vec<&Value> = commands.iter().copied()
@@ -287,9 +292,9 @@ async fn publish_types_on_their_own_lanes() {
     assert!(reuploaded_tar == blog_tar, "re-uploaded blog differs");
 }
 
-/// Creates several pointers at once on separate lanes, then updates one, finalizes another and
+/// Creates several pointers at once, then updates one, finalizes another and
 /// registers a mutable PNR name (a personal pointer, plus the resolver pointer transferred to
-/// it). Each pointer write holds the wallet lock only while paying, so the lanes quote and store
+/// it). Each pointer write holds the wallet lock only while paying, so they quote and store
 /// in parallel and only their payments take turns.
 ///
 /// Spends 10 pointer writes and 1 chunk. Pointers target existing network data, so no target
@@ -301,7 +306,7 @@ async fn publish_pointers_paying_one_at_a_time() {
     let base = unique_name("paid-split");
     let names: Vec<String> = (0..6).map(|i| format!("{}-{}", base, i)).collect();
 
-    // six creates at once: one lane per pointer address
+    // six creates at once
     let started = Instant::now();
     let mut addresses = Vec::new();
     for name in &names {
@@ -311,7 +316,7 @@ async fn publish_pointers_paying_one_at_a_time() {
     wait_for_commands(&api).await;
     println!("6 pointers created in {:?}", started.elapsed());
 
-    // an update and a finalize, on different lanes, plus a mutable PNR name
+    // an update and a finalize, plus a mutable PNR name
     let started = Instant::now();
     send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": IMIM_ADDRESS })), 200).await;
     send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": IMIM_ADDRESS, "is_final": true })), 200).await;
@@ -328,8 +333,8 @@ async fn publish_pointers_paying_one_at_a_time() {
     assert_eq!(str_field(&resolved, "content"), BLOG_ADDRESS);
 }
 
-/// Creates three pointers at once, one lane each. With `RUST_LOG=anttp=debug`, the logs show each
-/// lane waiting for the wallet only to pay, while quotes and stores run in parallel.
+/// Creates three pointers at once. With `RUST_LOG=anttp=debug`, the logs show each
+/// waiting for the wallet only to pay, while quotes and stores run in parallel.
 ///
 /// Spends 3 pointer writes.
 #[tokio::test]
@@ -463,7 +468,9 @@ async fn resume_public_data_after_kill() {
     let content = format!("paid public data, resumed {}", unique_name("data"));
 
     let (process, server) = ServerProcess::start(directory.path()).await;
-    let created = send_json(Api::new(&server, "network").post("/anttp-0/binary/public_data").body(content.clone()), 201).await;
+    let api = Api::new(&server, "network");
+    let created = send_json(api.post("/anttp-0/binary/public_data").body(content.clone()), 201).await;
+    flush(&api).await;
     let address = str_field(&created, "address").to_string();
     let paid = loop {
         let line = process.log.recv_timeout(Duration::from_secs(300)).expect("nothing was paid for");

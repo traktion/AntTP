@@ -28,9 +28,10 @@ AntTP can be configured using command-line arguments.
 | `--immutable-memory-cache-size` | Size of the immutable memory cache in slots (one chunk, up to 4 MB, per slot). `0` disables the memory cache; with both cache sizes at `0`, nothing is cached and data stored with `x-store-type: memory` is not kept. | `32` |
 | `--ant-core-chunk-cache-size` | Size of ant-core's internal in-memory chunk cache, in chunks (up to 4 MB each). The hybrid cache above already caches chunks, so this is kept to the minimum by default. `0` means ant-core's default of 1024, not disabled. | `1` |
 | `-i, --idle-disconnect` | Seconds of inactivity before disconnecting from Autonomi. | `30` |
-| `--command-buffer-size` | Size of the async command buffer in slots. | `128` |
-| `--command-threads` | Number of lanes running network write commands. Writes to the same pointer or chunk keep their order; with more than one lane, one is kept for whole uploads. `1` runs every command one at a time. | `4` |
-| `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. `1` pays for each chunk on its own. | `64` |
+| `--command-buffer-size` | Size of the async command buffer in slots. Up to 64 times as many network writes can wait at once; more are refused with `503`. | `128` |
+| `--command-threads` | Most pointer writes that run at once. Writes to the same pointer always keep their order. `1` runs every network write one at a time, without waiting for a chunk batch to fill. | `4` |
+| `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). The chunks of public data and archive uploads are batched too. Separate writes are only gathered with more than one command thread. `1` pays for each chunk on its own. | `64` |
+| `--chunk-batch-window` | Longest time in seconds that chunks wait for others to fill their batch, before they are paid for and stored on the network. `0` sends them straight away. See [Waiting for a full batch](rest.md#waiting-for-a-full-batch). | `300` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
 
 ---

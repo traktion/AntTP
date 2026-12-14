@@ -54,7 +54,9 @@ use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::ClientHarness;
+use crate::client::write_queue::chunk_batcher::MAX_CHUNK_BATCH_SIZE;
 use crate::client::write_queue::queue_store::QueueStore;
+use crate::client::write_queue::waiting_writes::WaitingWrites;
 use client::command::executor::Executor;
 use client::command::resume::{saved_commands, wait_until_ready};
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
@@ -133,6 +135,8 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             public_data_controller::post_public_data,
             public_data_controller::push_public_data,
             command_controller::get_commands,
+            command_controller::flush_commands,
+            command_controller::clear_commands,
             pnr_controller::get_pnr,
             pnr_controller::post_mutable_pnr,
             pnr_controller::post_immutable_pnr,
@@ -201,10 +205,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         saved_commands.clear();
     } else if !saved_commands.is_empty() {
         info!("Resuming [{}] network writes from an earlier run once connected", saved_commands.len());
-        queue_store.resuming.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let command_executor = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone(),
-        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone())).await;
+    let waiting_writes = WaitingWrites::new(ant_tp_config.get_chunk_batch_window(), ant_tp_config.chunk_batch_size.clamp(1, MAX_CHUNK_BATCH_SIZE));
+    let command_executor = Executor::start(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone(),
+        waiting_writes.clone(), saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone())).await;
     let command_executor_data = Data::new(command_executor.clone());
 
     let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone(), queue_store);
@@ -233,7 +237,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
 
     // define services
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
-    let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
+    let command_service_data = Data::new(CommandService::new(command_status_data.clone(), waiting_writes));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
@@ -431,6 +435,14 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
                     );
             }
             app = app
+                .route(
+                    format!("{}command/flush", API_BASE).as_str(),
+                    web::post().to(command_controller::flush_commands)
+                )
+                .route(
+                    format!("{}command/clear", API_BASE).as_str(),
+                    web::post().to(command_controller::clear_commands)
+                )
                 /*.route(
                     format!("{}key_value/{{bucket}}/{{object}}", API_BASE).as_str(),
                     web::post().to(key_value_controller::post_key_value)

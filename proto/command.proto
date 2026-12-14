@@ -4,9 +4,22 @@ package command;
 
 service CommandService {
   rpc GetCommands(GetCommandsRequest) returns (CommandList);
+  // Sends the writes that are waiting for a batch of chunks to fill now.
+  rpc FlushCommands(FlushCommandsRequest) returns (CommandCount);
+  // Drops the writes that have not started, unless they are paid for.
+  rpc ClearCommands(ClearCommandsRequest) returns (CommandCount);
 }
 
 message GetCommandsRequest {}
+
+message FlushCommandsRequest {}
+
+message ClearCommandsRequest {}
+
+// How many commands were affected.
+message CommandCount {
+  uint64 commands = 1;
+}
 
 message Command {
   string id = 1;

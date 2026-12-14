@@ -8,7 +8,7 @@ pub mod command_proto {
 
 use command_proto::command_service_server::CommandService as CommandServiceTrait;
 pub use command_proto::command_service_server::CommandServiceServer;
-use command_proto::{Command, Property, CommandList, GetCommandsRequest};
+use command_proto::{ClearCommandsRequest, Command, CommandCount, CommandList, FlushCommandsRequest, GetCommandsRequest, Property};
 
 pub struct CommandHandler {
     command_service: Data<CommandService>,
@@ -62,12 +62,28 @@ impl CommandServiceTrait for CommandHandler {
 
         Ok(Response::new(CommandList::from(result)))
     }
+
+    async fn flush_commands(
+        &self,
+        _request: Request<FlushCommandsRequest>,
+    ) -> Result<Response<CommandCount>, Status> {
+        Ok(Response::new(CommandCount { commands: self.command_service.flush_commands().commands }))
+    }
+
+    async fn clear_commands(
+        &self,
+        _request: Request<ClearCommandsRequest>,
+    ) -> Result<Response<CommandCount>, Status> {
+        Ok(Response::new(CommandCount { commands: self.command_service.clear_commands().commands }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::sync::Mutex;
+    use crate::client::write_queue::waiting_writes::WaitingWrites;
     use indexmap::IndexMap;
     use crate::client::command::command_details::CommandDetails;
     use crate::service::command_service::Property as ServiceProperty;
@@ -75,13 +91,16 @@ mod tests {
     #[tokio::test]
     async fn test_get_commands() {
         let commands_map = Data::new(Mutex::new(IndexMap::<u128, CommandDetails>::new()));
-        let command_service = Data::new(CommandService::new(commands_map.clone()));
+        let command_service = Data::new(CommandService::new(commands_map.clone(), WaitingWrites::new(Duration::ZERO, 1)));
         let handler = CommandHandler::new(command_service);
 
         let request = Request::new(GetCommandsRequest {});
         let response = handler.get_commands(request).await.unwrap();
 
         assert_eq!(response.into_inner().commands.len(), 0);
+
+        assert_eq!(handler.flush_commands(Request::new(FlushCommandsRequest {})).await.unwrap().into_inner().commands, 0);
+        assert_eq!(handler.clear_commands(Request::new(ClearCommandsRequest {})).await.unwrap().into_inner().commands, 0);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use log::info;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::Command;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore, SavedCommand, SavedPointer};
 
@@ -118,13 +118,25 @@ impl Command for ResumePointerCommand {
         self.id
     }
 
-    fn lane(&self) -> CommandLane {
-        CommandLane::Keyed(self.record.address().to_vec())
+    fn key(&self) -> Option<Vec<u8>> {
+        Some(self.record.address().to_vec())
     }
 
     /// See `FinalizePointerCommand::depends_on`.
-    fn depends_on(&self) -> Vec<Vec<u8>> {
-        if self.is_transfer() { vec![self.record.target().address.to_vec()] } else { vec![] }
+    fn depends_on(&self) -> Option<Vec<u8>> {
+        self.is_transfer().then(|| self.record.target().address.to_vec())
+    }
+
+    fn needs(&self) -> Option<Vec<u8>> {
+        if self.is_transfer() { None } else { self.write.target() }
+    }
+
+    fn may_be_paid(&self) -> bool {
+        self.write.may_be_paid()
+    }
+
+    fn order(&self) -> u64 {
+        self.write.order()
     }
 
     fn save(&self) -> io::Result<()> {

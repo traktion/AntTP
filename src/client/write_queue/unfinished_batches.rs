@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use ant_core::data::XorName;
 use crate::client::command::error::CommandError;
-use crate::client::queue_store::SavedBatch;
+use crate::client::write_queue::queue_store::SavedBatch;
 
 /// A chunk batch that paid for chunks, or may have, before it stopped or gave up.
 pub struct UnfinishedBatch {

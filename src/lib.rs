@@ -54,7 +54,7 @@ use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::ClientHarness;
-use crate::client::queue_store::QueueStore;
+use crate::client::write_queue::queue_store::QueueStore;
 use client::command::executor::Executor;
 use client::command::resume::{saved_commands, wait_until_ready};
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;

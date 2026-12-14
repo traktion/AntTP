@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
-use crate::client::queue_store::{QueueStore, SavedCommand, SavedWrite};
+use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// Stores public data that is already encrypted: its content chunks, any child data map chunks
 /// and the root data map chunk, which `data_address` refers to.

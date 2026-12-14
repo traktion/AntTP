@@ -14,7 +14,7 @@ mod tests {
     use super::update_pointer_command::UpdatePointerCommand;
     use crate::client::client_harness::ClientHarness;
     use crate::client::command::Command;
-    use crate::client::queue_store::QueueStore;
+    use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
     use actix_web::web::Data;
     use ant_core::data::{ml_dsa_65, pointer_address, Pointer, PointerTarget, PointerTargetKind, XorName};

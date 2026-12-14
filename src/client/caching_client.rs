@@ -13,7 +13,7 @@ use crate::error::{CheckError, CreateError, GetError, UpdateError};
 use mockall::mock;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::Command;
-use crate::client::queue_store::QueueStore;
+use crate::client::write_queue::queue_store::QueueStore;
 
 #[derive(Clone)]
 pub struct CachingClient {

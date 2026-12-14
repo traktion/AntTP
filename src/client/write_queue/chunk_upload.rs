@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use evmlib::wallet::journal::SignedPayment;
 use log::{info, warn};
-use crate::client::payment_journal::{quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
-use crate::client::queue_store::{QueueStore, SavedBatch};
+use crate::client::write_queue::payment_journal::{quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
+use crate::client::write_queue::queue_store::{QueueStore, SavedBatch};
 
 /// Uploads a batch of chunks, paid for in one transaction, saving each step to the queue store.
 ///
@@ -259,8 +259,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use ant_core::data::client::upload_state::PaymentAttempt;
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
-    use crate::client::queue_store::{SavedCommand, SavedWrite};
+    use crate::client::write_queue::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
+    use crate::client::write_queue::queue_store::{SavedCommand, SavedWrite};
 
     const A: XorName = [1; 32];
     const B: XorName = [2; 32];
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn test_batch_is_paid_for_once_if_killed_at_any_step() {
-        kill_at_each_step("client::chunk_upload::tests::test_batch_is_paid_for_once_if_killed_at_any_step", pay_for_queued_chunks, async |directory, chain, step| {
+        kill_at_each_step("client::write_queue::chunk_upload::tests::test_batch_is_paid_for_once_if_killed_at_any_step", pay_for_queued_chunks, async |directory, chain, step| {
             let store = Arc::new(QueueStore::open(directory, 1024));
             let command = store.resumable().pop().unwrap();
             let SavedWrite::PublicData { chunks: addresses, .. } = command.write else { panic!("wrong write") };

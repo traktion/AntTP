@@ -10,7 +10,7 @@ use crate::client::command::chunk::create_chunk_command::CreateChunkCommand;
 use crate::client::command::pointer::resume_pointer_command::ResumePointerCommand;
 use crate::client::command::public_data::create_public_data_command::CreatePublicDataCommand;
 use crate::client::command::Command;
-use crate::client::queue_store::{QueueStore, SavedCommand, SavedWrite};
+use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// How long to wait for a new connection to find peers, then between attempts to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

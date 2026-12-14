@@ -11,7 +11,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
-use crate::client::queue_store::{PointerAction, QueueStore};
+use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
 pub struct UpdatePointerCommand {
     id: u128,

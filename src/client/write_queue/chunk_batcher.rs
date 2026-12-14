@@ -6,11 +6,11 @@ use ant_core::data::{Client, DataChunk, Error, XorName};
 use log::{info, warn};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at, Instant};
-use crate::client::chunk_upload::ChunkUpload;
+use crate::client::write_queue::chunk_upload::ChunkUpload;
 use crate::client::command::error::CommandError;
-use crate::client::payment_journal::FollowUps;
-use crate::client::queue_store::QueueStore;
-use crate::client::unfinished_batches::UnfinishedBatch;
+use crate::client::write_queue::payment_journal::FollowUps;
+use crate::client::write_queue::queue_store::QueueStore;
+use crate::client::write_queue::unfinished_batches::UnfinishedBatch;
 
 /// The most chunks ant-core pays for in one transaction (its payment wave size). Larger batches
 /// would be paid in several transactions, and a failure part way through would be harder to
@@ -276,7 +276,7 @@ impl ChunkBatcher {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use crate::client::queue_store::{SavedBatch, SavedCommand, SavedWrite};
+    use crate::client::write_queue::queue_store::{SavedBatch, SavedCommand, SavedWrite};
     use ant_core::data::error::PartialUploadSpend;
 
     fn addresses(bytes: &[u8]) -> HashSet<XorName> {

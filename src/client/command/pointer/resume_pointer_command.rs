@@ -10,7 +10,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
-use crate::client::queue_store::{PointerAction, QueueStore, SavedCommand, SavedPointer};
+use crate::client::write_queue::queue_store::{PointerAction, QueueStore, SavedCommand, SavedPointer};
 
 /// Finishes a pointer write saved by an earlier run.
 ///
@@ -157,8 +157,8 @@ mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, FINAL_COUNTER};
     use clap::Parser;
-    use crate::client::payment_journal::tests::{plan, transaction};
-    use crate::client::queue_store::{PointerPayment, SavedWrite};
+    use crate::client::write_queue::payment_journal::tests::{plan, transaction};
+    use crate::client::write_queue::queue_store::{PointerPayment, SavedWrite};
     use crate::config::anttp_config::AntTpConfig;
 
     /// The pointer's states at counters 0 and 1, and a final one.

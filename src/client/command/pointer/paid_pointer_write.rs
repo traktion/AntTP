@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use evmlib::wallet::journal::SignedPayment;
 use log::{debug, info, warn};
 use crate::client::command::error::CommandError;
-use crate::client::payment_journal::{FollowUps, quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
-use crate::client::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
+use crate::client::write_queue::payment_journal::{FollowUps, quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
+use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
 
 /// Pays for and stores a signed pointer in steps, saving each one to the queue store, so the
 /// pointer is never paid for twice:
@@ -226,7 +226,7 @@ mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
     use evmlib::wallet::journal::PaymentStatus;
-    use crate::client::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
+    use crate::client::write_queue::payment_journal::tests::{confirmed, kill_at_each_step, plan, transaction, CrashingChain, FakeChain};
 
     fn pointer() -> Pointer {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);

@@ -307,7 +307,7 @@ mod tests {
     use foyer::{HybridCache, HybridCacheBuilder};
     use crate::client::client_harness::ClientHarness;
     use crate::client::MockCachingClient;
-    use crate::client::queue_store::QueueStore;
+    use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
 
     type Targets = Arc<StdMutex<Vec<String>>>;

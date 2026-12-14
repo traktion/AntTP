@@ -13,9 +13,9 @@ use evmlib::wallet::journal::SignedPayment;
 use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use crate::client::chunk_upload::signed_transaction;
+use crate::client::write_queue::chunk_upload::signed_transaction;
 use crate::client::command::error::CommandError;
-use crate::client::unfinished_batches::UnfinishedBatches;
+use crate::client::write_queue::unfinished_batches::UnfinishedBatches;
 
 const CHUNKS: &str = "chunks";
 const COMMANDS: &str = "commands";

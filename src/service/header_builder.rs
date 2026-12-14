@@ -60,10 +60,6 @@ impl HeaderBuilder {
         ETag(EntityTag::new_strong(xor_name.encode_hex()).to_owned())
     }
 
-    pub fn build_cors_header(&self) -> (HeaderName, &str) {
-        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-    }
-
     pub fn build_server_header(&self) -> (HeaderName, String) {
         (header::SERVER, format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
     }

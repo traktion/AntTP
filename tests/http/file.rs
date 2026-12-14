@@ -100,7 +100,6 @@ async fn get_file_unsatisfiable_range_from_archive() {
     let response = send(api.get(&format!("/{}/data.txt", address)).header("range", format!("bytes={}-", CONTENT.len())), 416).await;
     assert_eq!(response.headers()["content-range"], format!("bytes */{}", CONTENT.len()).as_str());
     assert_eq!(response.headers()["accept-ranges"], "bytes");
-    assert_eq!(response.headers()["access-control-allow-origin"], "*");
 }
 
 #[tokio::test]

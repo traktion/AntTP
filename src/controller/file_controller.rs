@@ -146,7 +146,6 @@ fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builde
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
-        .insert_header(header_builder.build_cors_header())
         .insert_header(header_builder.build_server_header())
         .finish()
 }
@@ -170,14 +169,12 @@ fn build_list_files_response(request: &HttpRequest, resolved_address: &ResolvedA
     if mime == APPLICATION_JSON {
         HttpResponse::Ok()
             .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
-            .insert_header(header_builder.build_cors_header())
             .insert_header(header_builder.build_server_header())
             .insert_header(header_builder.build_content_type_header_from_mime(&mime))
             .body(body)
     } else {
         HttpResponse::Ok()
             // can only use etag for one content-type currently. JSON can have priority as could cause app issues.
-            .insert_header(header_builder.build_cors_header())
             .insert_header(header_builder.build_server_header())
             .insert_header(header_builder.build_content_type_header_from_mime(&mime))
             .body(body)
@@ -191,7 +188,6 @@ fn update_partial_content_response(builder: &mut HttpResponseBuilder, resolved_a
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
-        .insert_header(header_builder.build_cors_header())
         .insert_header(header_builder.build_server_header())
         .insert_header(header_builder.build_content_type_header(range_props.extension()));
     if let Some(modified_time) = modified_time {
@@ -215,7 +211,6 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
-        .insert_header(header_builder.build_cors_header())
         .insert_header(header_builder.build_server_header())
         .insert_header(header_builder.build_content_type_header(range_props.extension()));
     if let Some(modified_time) = modified_time {

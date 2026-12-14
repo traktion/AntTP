@@ -680,7 +680,6 @@ mod tests {
         assert_eq!(response.status(), actix_http::StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */1000");
         assert_eq!(response.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
-        assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
     }
 
     #[actix_web::test]

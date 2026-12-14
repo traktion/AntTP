@@ -6,6 +6,7 @@ mod common;
 mod archive;
 mod chunk;
 mod command;
+mod cors;
 mod crypto;
 mod file;
 mod pnr;
@@ -16,7 +17,10 @@ mod resolver;
 use common::{Api, ServerOptions, TestServer};
 
 pub fn server() -> &'static TestServer {
-    common::server(|| ServerOptions { name: "http", extra_args: vec![] })
+    common::server(|| ServerOptions {
+        name: "http",
+        extra_args: vec!["--cors-allowed-origins".into(), cors::LISTED_ORIGIN.into()],
+    })
 }
 
 /// Client that only stores to the in-memory cache.

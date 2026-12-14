@@ -91,6 +91,13 @@ impl PendingKeys {
 
 impl Executor {
     pub async fn start(buffer_size: usize, threads: usize, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>) -> Sender<Box<dyn Command>> {
+        Self::start_with(buffer_size, threads, executor_map, vec![], async {}).await
+    }
+
+    /// Starts with commands saved by an earlier run. They are listed straight away and run once
+    /// `ready` completes. Commands sent meanwhile follow them, so writes to a pointer keep their order.
+    pub async fn start_with(buffer_size: usize, threads: usize, executor_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+                            resumed: Vec<Box<dyn Command>>, ready: impl Future<Output = ()> + Send + 'static) -> Sender<Box<dyn Command>> {
         let lane_count = threads.max(1);
         let pending_keys = Arc::new(PendingKeys::default());
 
@@ -111,12 +118,26 @@ impl Executor {
 
         // read the queue, insert command details into the executor map and pass each command to its lane
         let (command_queue_sender, mut command_queue_receiver) = channel::<Box<dyn Command>>(buffer_size);
+        for command in &resumed {
+            executor_map.get_ref().lock().await.insert(command.id(), CommandDetails::new(command));
+        }
         tokio::spawn(async move {
             let mut sequence = 0u64;
-            while let Some(command) = command_queue_receiver.recv().await {
-                let command_details = CommandDetails::new(&command);
-                debug!("command buffered: [{:?}]", command_details);
-                executor_map.get_ref().lock().await.insert(command.id(), command_details);
+            if !resumed.is_empty() {
+                ready.await;
+            }
+            let mut resumed = resumed.into_iter();
+            loop {
+                let command = match resumed.next() {
+                    Some(command) => command,
+                    None => {
+                        let Some(command) = command_queue_receiver.recv().await else { break };
+                        let command_details = CommandDetails::new(&command);
+                        debug!("command buffered: [{:?}]", command_details);
+                        executor_map.get_ref().lock().await.insert(command.id(), command_details);
+                        command
+                    }
+                };
 
                 sequence += 1;
                 let lane = command.lane();
@@ -692,6 +713,24 @@ mod tests {
         wait_for_state(&executor_map, 60, COMPLETED).await;
         gate.add_permits(1);
         wait_for_state(&executor_map, 61, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_resumed_commands_run_before_new_ones_once_ready() {
+        let executor_map = Data::new(Mutex::new(IndexMap::new()));
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let online = Arc::new(Semaphore::new(0));
+        let resumed: Vec<Box<dyn Command>> = vec![Box::new(MockCommand::keyed(80, 1, &started)), Box::new(MockCommand::keyed(81, 1, &started))];
+        let ready = online.clone();
+        let sender = Executor::start_with(10, 4, executor_map.clone(), resumed, async move { ready.acquire().await.unwrap().forget() }).await;
+
+        sender.send(Box::new(MockCommand::keyed(82, 1, &started))).await.unwrap();
+        assert_stays_waiting(&executor_map, 80).await;
+        assert!(started.lock().unwrap().is_empty());
+
+        online.add_permits(1);
+        wait_for_state(&executor_map, 82, COMPLETED).await;
+        assert_eq!(*started.lock().unwrap(), vec![80, 81, 82]);
     }
 
     #[tokio::test]

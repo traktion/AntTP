@@ -72,6 +72,11 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = AntTpConfig::get_default_queue_directory())]
     pub queue_directory: String,
 
+    /// Most space queued chunks may take in the queue directory, in MB. Writes are refused while
+    /// there is no room for them
+    #[arg(long, default_value_t = 4096)]
+    pub queue_size: u64,
+
     #[arg(short, long, default_value_t = AntTpConfig::get_default_evm_network())]
     pub evm_network: String,
 
@@ -133,6 +138,7 @@ impl AntTpConfig {
         //info!("Peers: {:?}", ant_tp_config.peers);
         info!("Map cache directory: {:?}", ant_tp_config.map_cache_directory);
         info!("Queue directory: {:?}", ant_tp_config.queue_directory);
+        info!("Queue size (MB): {:?}", ant_tp_config.queue_size);
         info!("EVM network: {:?}", ant_tp_config.evm_network);
         info!("Immutable disk cache size (MB): {:?}", ant_tp_config.immutable_disk_cache_size);
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);

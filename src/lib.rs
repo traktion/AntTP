@@ -56,6 +56,7 @@ use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::ClientHarness;
 use crate::client::queue_store::QueueStore;
 use client::command::executor::Executor;
+use client::command::resume::{saved_commands, wait_until_ready};
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
 use crate::client::command::bookmark_resolver::update_bookmark_resolver_command::UpdateBookmarkResolverCommand;*/
 use crate::client::command::command_details::CommandDetails;
@@ -168,9 +169,16 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         _ => ArbitrumOne
     };
 
-    let queue_store = Arc::new(QueueStore::open(&ant_tp_config.queue_directory));
-    if !ant_tp_config.uploads_disabled && let Err(e) = queue_store.check_writable() {
-        log::error!("Cannot write to the queue directory [{}], so network writes will be refused: {}. Set a writable one with --queue-directory",
+    let queue_store = Arc::new(if ant_tp_config.uploads_disabled {
+        QueueStore::closed("uploads are disabled")
+    } else {
+        QueueStore::open(&ant_tp_config.queue_directory, ant_tp_config.queue_size.saturating_mul(1024 * 1024))
+    });
+    if !ant_tp_config.uploads_disabled && let Some(reason) = queue_store.closed_reason() {
+        log::error!("Cannot use the queue directory [{}], so network writes will be refused: {}. Set another one with --queue-directory",
+            ant_tp_config.queue_directory, reason);
+    } else if !ant_tp_config.uploads_disabled && let Err(e) = queue_store.check_writable() {
+        log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
             ant_tp_config.queue_directory, e);
     }
     let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone(), queue_store.clone())));
@@ -185,7 +193,18 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
 
     let command_status_data = Data::new(Mutex::new(IndexMap::<u128, CommandDetails>::with_capacity(ant_tp_config.command_buffer_size * 2)));
-    let command_executor = Executor::start(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone()).await;
+    let mut saved_commands = saved_commands(&client_harness_data, &queue_store);
+    if !saved_commands.is_empty() && wallet_private_key.is_empty() {
+        // they would fail for good without a wallet
+        log::warn!("[{}] network writes from an earlier run did not finish. They are kept in [{}] until AntTP is started with a wallet",
+            saved_commands.len(), ant_tp_config.queue_directory);
+        saved_commands.clear();
+    } else if !saved_commands.is_empty() {
+        info!("Resuming [{}] network writes from an earlier run once connected", saved_commands.len());
+        queue_store.resuming.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let command_executor = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone(),
+        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone())).await;
     let command_executor_data = Data::new(command_executor.clone());
 
     let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone(), queue_store);

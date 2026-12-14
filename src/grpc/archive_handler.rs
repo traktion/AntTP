@@ -76,7 +76,7 @@ impl From<ServiceArchiveRaw> for ArchiveResponse {
 
 impl From<ArchiveError> for Status {
     fn from(error: ArchiveError) -> Self {
-        Status::internal(error.to_string())
+        super::status_of(&error)
     }
 }
 

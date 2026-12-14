@@ -58,7 +58,7 @@ impl From<PointerError> for Status {
             404 => Status::not_found(pointer_error.to_string()),
             412 => Status::failed_precondition(pointer_error.to_string()),
             502 => Status::unavailable(pointer_error.to_string()),
-            _ => Status::internal(pointer_error.to_string()),
+            _ => super::status_of(&pointer_error),
         }
     }
 }

@@ -119,7 +119,7 @@ mod tests {
 
     fn harness(args: &[&str]) -> ClientHarness {
         let config = AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap();
-        ClientHarness::new(Network::ArbitrumOne, config, Arc::new(QueueStore::open("unused")))
+        ClientHarness::new(Network::ArbitrumOne, config, Arc::new(QueueStore::closed("unused")))
     }
 
     fn fill(cache: &ChunkCache, count: u8) {

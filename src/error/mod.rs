@@ -26,6 +26,10 @@ pub enum CreateError {
     Serialization(String),
     #[error("source data missing: {0}")]
     TemporaryStorage(String),
+    #[error("write queue is full: {0}")]
+    QueueFull(String),
+    #[error("too large for the write queue: {0}")]
+    TooLarge(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
     #[error("data key missing: {0}")]
@@ -53,6 +57,8 @@ impl error::ResponseError for CreateError {
             CreateError::Encryption(_) => StatusCode::INTERNAL_SERVER_ERROR,
             CreateError::Serialization(_) => StatusCode::INTERNAL_SERVER_ERROR,
             CreateError::TemporaryStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
+            CreateError::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CreateError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             CreateError::InvalidData(_) => StatusCode::BAD_REQUEST,
             CreateError::DataKeyMissing(_) => StatusCode::PRECONDITION_FAILED,
             CreateError::NetworkOffline(_) => StatusCode::BAD_GATEWAY
@@ -74,6 +80,8 @@ pub enum UpdateError {
     AppKeyMissing(String),
     #[error("source data missing: {0}")]
     TemporaryStorage(String),
+    #[error("write queue is full: {0}")]
+    QueueFull(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
     #[error("command creation failed: {0}")]
@@ -102,6 +110,7 @@ impl error::ResponseError for UpdateError {
             UpdateError::Command(_) => StatusCode::BAD_GATEWAY,
             UpdateError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             UpdateError::TemporaryStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
+            UpdateError::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             UpdateError::InvalidData(_) => StatusCode::BAD_REQUEST
         }
     }

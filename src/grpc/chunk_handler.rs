@@ -43,7 +43,7 @@ impl From<ServiceChunk> for Chunk {
 
 impl From<ChunkError> for Status {
     fn from(chunk_error: ChunkError) -> Self {
-        Status::internal(chunk_error.to_string())
+        super::status_of(&chunk_error)
     }
 }
 

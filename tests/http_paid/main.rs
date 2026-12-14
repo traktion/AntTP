@@ -12,8 +12,10 @@ mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ant_core::data::{Client, ClientConfig};
+use anttp::config::anttp_config::AntTpConfig;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use clap::Parser;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use common::{send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
@@ -382,4 +384,112 @@ async fn publish_chunks_in_one_payment() {
         let response = send(api.get(&format!("/anttp-0/binary/chunk/{}", address)), 200).await;
         assert!(response.bytes().await.unwrap().as_ref() == content.as_slice(), "chunk [{}] content differs", address);
     }
+}
+
+const KILLED_SERVER_DIRECTORY: &str = "ANTTP_TEST_KILLED_SERVER_DIRECTORY";
+const KILLED_SERVER_ADDRESS: &str = "ANTTP_TEST_KILLED_SERVER_ADDRESS";
+
+/// Not a test: the AntTP process that [`resume_public_data_after_kill`] kills. The wallet key is
+/// read from the environment, so it never shows up in a list of processes.
+#[test]
+#[ignore = "only run by resume_public_data_after_kill"]
+fn killed_server_process() {
+    let (Ok(directory), Ok(address)) = (std::env::var(KILLED_SERVER_DIRECTORY), std::env::var(KILLED_SERVER_ADDRESS)) else { return };
+    env_logger::Builder::new().parse_filters("warn,anttp=info").init();
+    let mut args = vec![
+        "anttp".to_string(),
+        "--listen-address".to_string(), address,
+        "--https-listen-address".to_string(), "127.0.0.1:0".to_string(),
+        "--grpc-disabled".to_string(),
+        "--map-cache-directory".to_string(), format!("{}/cache", directory),
+        "--immutable-disk-cache-size".to_string(), "0".to_string(),
+        "--queue-directory".to_string(), format!("{}/queue", directory),
+        "--wallet-private-key".to_string(), std::env::var("ANTTP_TEST_WALLET_KEY").expect("ANTTP_TEST_WALLET_KEY must be set"),
+    ];
+    if let Ok(evm_network) = std::env::var("ANTTP_TEST_EVM_NETWORK") {
+        args.extend(["--evm-network".to_string(), evm_network]);
+    }
+    let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
+    actix_web::rt::System::new().block_on(anttp::run_server(config)).unwrap();
+}
+
+/// An AntTP process that is killed when dropped, and the lines it logs.
+struct ServerProcess {
+    process: std::process::Child,
+    log: std::sync::mpsc::Receiver<String>,
+}
+
+impl ServerProcess {
+    async fn start(directory: &std::path::Path) -> (Self, TestServer) {
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["killed_server_process", "--exact", "--ignored", "--nocapture"])
+            .env(KILLED_SERVER_DIRECTORY, directory).env(KILLED_SERVER_ADDRESS, &address)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let (sender, log) = std::sync::mpsc::channel();
+        let lines = std::io::BufRead::lines(std::io::BufReader::new(process.stderr.take().unwrap()));
+        std::thread::spawn(move || lines.map_while(Result::ok).try_for_each(|line| sender.send(line)));
+        let server = Self { process, log };
+        for _ in 0..300 {
+            if std::net::TcpStream::connect(&address).is_ok() {
+                return (server, TestServer { base_url: format!("http://{}", address) });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("server did not start");
+    }
+
+    /// The transaction in a line that says chunks were paid for.
+    fn payment(line: &str) -> Option<String> {
+        let (_, rest) = line.split_once("paid for [")?.1.split_once("in transaction [")?;
+        Some(rest.split(']').next()?.to_string())
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        // SIGKILL on Unix, so nothing is cleaned up
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+async fn resume_public_data_after_kill() {
+    let directory = tempfile::tempdir().unwrap();
+    let queued = |kind: &str| std::fs::read_dir(directory.path().join("queue").join(kind)).unwrap().count();
+    let content = format!("paid public data, resumed {}", unique_name("data"));
+
+    let (process, server) = ServerProcess::start(directory.path()).await;
+    let created = send_json(Api::new(&server, "network").post("/anttp-0/binary/public_data").body(content.clone()), 201).await;
+    let address = str_field(&created, "address").to_string();
+    let paid = loop {
+        let line = process.log.recv_timeout(Duration::from_secs(300)).expect("nothing was paid for");
+        println!("first run: {}", line);
+        if let Some(transaction) = ServerProcess::payment(&line) {
+            break transaction;
+        }
+    };
+    drop(process);
+    println!("killed after paying in [{}]: [{}] commands, [{}] chunks and [{}] batches left", paid, queued("commands"), queued("chunks"), queued("batches"));
+    assert_eq!((queued("commands"), queued("batches")), (1, 1), "killed too late to have anything to resume");
+
+    let (process, server) = ServerProcess::start(directory.path()).await;
+    let api = Api::new(&server, "network");
+    // the cache is gone, so this comes from the queue
+    let response = send(api.get(&format!("/anttp-0/binary/public_data/{}", address)), 200).await;
+    assert_eq!(response.text().await.unwrap(), content);
+    let commands = wait_for_commands(&api).await.pop().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["state"], "COMPLETED");
+
+    let lines: Vec<String> = process.log.try_iter().collect();
+    lines.iter().for_each(|line| println!("second run: {}", line));
+    // a payment that was not confirmed on disk yet is looked up again, but must be the same one
+    let others: Vec<String> = lines.iter().filter_map(|line| ServerProcess::payment(line)).filter(|transaction| *transaction != paid).collect();
+    assert!(others.is_empty(), "paid again: {:?}", others);
+    assert_eq!((queued("commands"), queued("chunks"), queued("batches")), (0, 0, 0));
+    assert_eq!(download_from_network(&address).await, content.as_bytes());
 }

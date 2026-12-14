@@ -40,6 +40,10 @@ ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --t
 Set `ANTTP_TEST_EVM_NETWORK` (e.g. `arbitrumsepoliatest`) to choose the EVM network. Each paid
 test waits until its network commands have completed (`GET /anttp-0/command`).
 
+`resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
+upload, and checks that the next start finishes the upload with the same payment.
+`killed_server_process` is that process: it does nothing when run by itself.
+
 Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing tests.
 
 ## Adding tests

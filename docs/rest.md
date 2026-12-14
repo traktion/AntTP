@@ -28,7 +28,16 @@ Developers can use the `x-store-type` header to control where data is stored. It
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
-Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk. AntTP cannot resume saved writes after a restart yet ([#288](https://github.com/traktion/AntTP/issues/288)).
+Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk, to be tried again at the next start.
+
+If AntTP stops with writes unfinished, it resumes them at the next start, once it is connected to the network and if a wallet is configured:
+*   They are listed with the same ids and run before any new writes. Their data can be read meanwhile.
+*   Nothing is paid for twice: a payment that was already signed is followed up, and chunks already paid for are stored with the same proof. Payments can only be used for 24 hours, so a write that was paid for longer ago than that fails, and has to be sent (and paid for) again. In the rare case that AntTP stopped between signing a payment and sending it, and stayed off for over 24 hours, the write stays `FAILED`, even if it is sent again, until another payment from the same wallet has gone through.
+*   A pointer write is resumed with the record signed when it was sent, as secret keys are never saved. If the pointer has changed since, the write fails, even if it was paid for, and has to be sent again if it is still wanted.
+
+Until saved writes can be resumed, e.g. while AntTP is offline, new ones wait behind them. Once `--command-buffer-size` writes are waiting, more are refused with `503`.
+
+The queue has a size limit (`--queue-size`). A write that does not fit is refused with `503`, or with `413` if it is larger than the whole queue.
 
 ## Uploading Data
 

@@ -12,7 +12,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandLane};
 use crate::client::POINTER_CACHE_KEY;
-use crate::client::queue_store::QueueStore;
+use crate::client::write_queue::queue_store::QueueStore;
 
 /// Refreshes the cached pointer record from the network. The record is cached in its
 /// signed wire form (`Pointer::to_bytes`), as `Pointer` does not implement serde.

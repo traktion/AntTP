@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.10"
+version = "0.27.11"
 dependencies = [
  "actix-files",
  "actix-http",

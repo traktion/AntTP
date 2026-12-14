@@ -5,8 +5,8 @@ use ant_core::data::{ChunkCache, Client, ClientConfig, Error};
 use evmlib::Network;
 use evmlib::wallet::Wallet;
 use log::{debug, info, warn};
-use crate::client::chunk_batcher::ChunkBatcher;
-use crate::client::queue_store::QueueStore;
+use crate::client::write_queue::chunk_batcher::ChunkBatcher;
+use crate::client::write_queue::queue_store::QueueStore;
 use crate::config::anttp_config::AntTpConfig;
 
 pub struct ClientHarness {

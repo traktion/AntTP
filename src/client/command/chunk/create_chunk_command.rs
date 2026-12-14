@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::{Command, CommandLane};
 use crate::client::command::error::CommandError;
-use crate::client::queue_store::{QueueStore, SavedCommand, SavedWrite};
+use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// Stores a chunk. Its content is only kept on disk while it is queued.
 pub struct CreateChunkCommand {

@@ -5,7 +5,7 @@ use crate::service::crypto_service::{CryptoService, Crypto};
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/crypto/verify/{public_key}",
+    path = "/crypto/verify/{public_key}",
     params(
         ("public_key" = String, Path, description = "Public key as hex string"),
     ),
@@ -34,7 +34,7 @@ pub async fn post_verify(
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/crypto/sign",
+    path = "/crypto/sign",
     request_body(
         content = HashMap<String, Crypto>,
         description = "Map of data hex to Crypto struct",
@@ -57,7 +57,7 @@ pub async fn post_sign(
 
 /*#[utoipa::path(
     post,
-    path = "/anttp-0/crypto/encrypt/{public_key}",
+    path = "/crypto/encrypt/{public_key}",
     params(
         ("public_key" = String, Path, description = "Public key as hex string"),
     ),
@@ -85,7 +85,7 @@ pub async fn post_encrypt(
 
 /*#[utoipa::path(
     post,
-    path = "/anttp-0/crypto/decrypt",
+    path = "/crypto/decrypt",
     request_body(
         content = HashMap<String, CryptoContent>,
         description = "Map of base64 encrypted data to CryptoContent struct",
@@ -128,7 +128,7 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(crypto_service.clone())
-                .route("/anttp-0/crypto/encrypt/{public_key}", web::post().to(post_encrypt))
+                .route("/crypto/encrypt/{public_key}", web::post().to(post_encrypt))
         ).await;
 
         let mut data_map = HashMap::new();
@@ -137,7 +137,7 @@ mod tests {
         });
 
         let req = test::TestRequest::post()
-            .uri(&format!("/anttp-0/crypto/encrypt/{}", public_key_hex))
+            .uri(&format!("/crypto/encrypt/{}", public_key_hex))
             .set_json(&data_map)
             .to_request();
 
@@ -170,7 +170,7 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(crypto_service.clone())
-                .route("/anttp-0/crypto/decrypt", web::post().to(post_decrypt))
+                .route("/crypto/decrypt", web::post().to(post_decrypt))
         ).await;
 
         let mut data_map = HashMap::new();
@@ -179,7 +179,7 @@ mod tests {
         });
 
         let req = test::TestRequest::post()
-            .uri("/anttp-0/crypto/decrypt")
+            .uri("/crypto/decrypt")
             .set_json(&data_map)
             .to_request();
 
@@ -207,7 +207,7 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(crypto_service.clone())
-                .route("/anttp-0/crypto/sign", web::post().to(post_sign))
+                .route("/crypto/sign", web::post().to(post_sign))
         ).await;
 
         let mut data_map = HashMap::new();
@@ -217,7 +217,7 @@ mod tests {
         });
 
         let req = test::TestRequest::post()
-            .uri("/anttp-0/crypto/sign")
+            .uri("/crypto/sign")
             .set_json(&data_map)
             .to_request();
 
@@ -243,7 +243,7 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(crypto_service.clone())
-                .route("/anttp-0/crypto/verify/{public_key}", web::post().to(post_verify))
+                .route("/crypto/verify/{public_key}", web::post().to(post_verify))
         ).await;
 
         let mut data_map = HashMap::new();
@@ -253,7 +253,7 @@ mod tests {
         });
 
         let req = test::TestRequest::post()
-            .uri(&format!("/anttp-0/crypto/verify/{}", public_key))
+            .uri(&format!("/crypto/verify/{}", public_key))
             .set_json(&data_map)
             .to_request();
 

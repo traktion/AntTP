@@ -7,7 +7,7 @@ use crate::service::pointer_service::{Pointer, PointerService};
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/pointer",
+    path = "/pointer",
     request_body(
         content = Pointer
     ),
@@ -35,7 +35,7 @@ pub async fn post_pointer(
 
 #[utoipa::path(
     put,
-    path = "/anttp-0/pointer/{address}",
+    path = "/pointer/{address}",
     params(
         ("address", description = "Address or name of pointer"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -67,7 +67,7 @@ pub async fn put_pointer(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/pointer/{address}",
+    path = "/pointer/{address}",
     params(
         ("address" = String, Path, description = "Pointer address or name"),
         ("x-data-key", Header, description = "Private key used to derive named pointer addresses (personal|resolver|'custom')",

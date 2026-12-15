@@ -32,8 +32,8 @@ The public pointer is frozen on the zone chunk, so the zone can never change. Al
 
 ### Registering a Name
 
-*   **Mutable:** `POST /anttp-0/pnr/mutable`
-*   **Immutable:** `POST /anttp-0/pnr/immutable`
+*   **Mutable:** `POST v1.rest.api/pnr/mutable`
+*   **Immutable:** `POST v1.rest.api/pnr/immutable`
 
 Names are first-come, first-served. AntTP checks the name is free before paying for anything, and the network refuses a second final state for the same public pointer. As with any shared namespace, two people racing for the same new name may compete until the first registration settles.
 
@@ -59,7 +59,7 @@ Names ending in a common public suffix are split DNS-style, so `blog.mysite.com`
 
 ### Transferring Ownership
 
-Ownership is transferred by chaining pointers. The current owner makes their personal pointer final, transferring it to the new owner's pointer (`PUT /anttp-0/pointer/{address}` with `"target_kind": "pointer"` and `"is_final": true`). The new owner's pointer must be a named pointer created with the zone name (e.g. `POST /anttp-0/pointer` with `"name": "mysite"`), so that the PNR update endpoints can find and update it. From then on, only the new owner can change what the name resolves to:
+Ownership is transferred by chaining pointers. The current owner makes their personal pointer final, transferring it to the new owner's pointer (`PUT v1.rest.api/pointer/{address}` with `"target_kind": "pointer"` and `"is_final": true`). The new owner's pointer must be a named pointer created with the zone name (e.g. `POST v1.rest.api/pointer` with `"name": "mysite"`), so that the PNR update endpoints can find and update it. From then on, only the new owner can change what the name resolves to:
 
 `Public Resolver Pointer (final) ⇒ Old Owner Pointer (final) ⇒ New Owner Pointer (mutable) ⇒ PNR Zone`
 

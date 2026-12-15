@@ -2,6 +2,7 @@
 pub mod client;
 pub mod config;
 pub mod cors;
+pub mod reserved_host;
 pub mod controller;
 pub mod service;
 pub mod model;
@@ -15,7 +16,8 @@ use actix_files::Files;
 use actix_multipart::form::MultipartFormConfig;
 use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
-use actix_web::{middleware, middleware::Logger, web, App, HttpServer};
+use actix_web::{middleware, middleware::Logger, web, App, HttpResponse, HttpServer, Scope};
+use actix_web::http::header;
 /*use ant_evm::EvmNetwork::{ArbitrumOne, ArbitrumSepoliaTest};
 use ant_core::data::Wallet;
 use autonomi::Network;*/
@@ -41,7 +43,8 @@ use tokio::sync::Mutex;
 #[cfg(not(grpc_disabled))]
 use tonic::transport::Server;
 use utoipa::OpenApi;
-use utoipa_swagger_ui::SwaggerUi;
+use utoipa_swagger_ui::{Config as SwaggerConfig, SwaggerUi};
+use crate::reserved_host::{AnyReservedGuard, HostGuard, ReservedHost};
 #[double]
 use crate::client::CachingClient;
 #[double]
@@ -105,57 +108,107 @@ static ACTIX_SERVER_HANDLE: Lazy<Mutex<Option<ServerHandle>>> = Lazy::new(|| Mut
 #[cfg(not(grpc_disabled))]
 static TONIC_SERVER_SHUTDOWN_TX: Lazy<Mutex<Option<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(None));
 
-const API_BASE: &'static str = "/anttp-0/";
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
+
+/// OpenAPI document of the REST API.
+#[derive(OpenApi)]
+#[openapi(
+    servers((url = "//v1.rest.api", description = "AntTP REST API, reached with AntTP as the proxy")),
+    paths(
+        chunk_controller::get_chunk,
+        chunk_controller::get_chunk_binary,
+        chunk_controller::post_chunk,
+        chunk_controller::post_chunk_binary,
+        pointer_controller::get_pointer,
+        pointer_controller::post_pointer,
+        pointer_controller::put_pointer,
+        archive_controller::get_archive,
+        archive_controller::get_archive_root,
+        archive_controller::post_archive,
+        archive_controller::post_archive_root,
+        archive_controller::put_archive,
+        archive_controller::put_archive_root,
+        archive_controller::delete_archive,
+        archive_controller::push_archive,
+        public_data_controller::get_public_data,
+        public_data_controller::post_public_data,
+        public_data_controller::push_public_data,
+        command_controller::get_commands,
+        pnr_controller::get_pnr,
+        pnr_controller::post_mutable_pnr,
+        pnr_controller::post_immutable_pnr,
+        pnr_controller::put_pnr,
+        pnr_controller::put_pnr_record,
+        pnr_controller::patch_pnr,
+        /*key_value_controller::post_key_value,
+        key_value_controller::post_key_value_binary,
+        key_value_controller::get_key_value,
+        key_value_controller::get_key_value_binary,*/
+        resolver_controller::resolve,
+        crypto_controller::post_verify,
+        crypto_controller::post_sign,
+        /*crypto_controller::post_encrypt,
+        crypto_controller::post_decrypt*/
+    ),
+    components(
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent)
+    )
+)]
+pub struct ApiDoc;
+
+/// Routes of the REST API. They are only served on the API's own host, with paths from its root.
+pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi) -> Scope {
+    let scope = web::scope("")
+        .guard(HostGuard(ReservedHost::RestApi))
+        .route(reserved_host::OPENAPI_PATH, web::get().to(move || {
+            let openapi = openapi.clone();
+            async move { HttpResponse::Ok().json(openapi) }
+        }))
+        .route("/chunk/{address}", web::get().to(chunk_controller::get_chunk))
+        .route("/binary/chunk/{address}", web::get().to(chunk_controller::get_chunk_binary))
+        .route("/pointer/{address}", web::get().to(pointer_controller::get_pointer))
+        .route("/pnr/{name}", web::get().to(pnr_controller::get_pnr))
+        .route("/binary/public_data/{address}", web::get().to(public_data_controller::get_public_data))
+        .route("/command", web::get().to(command_controller::get_commands))
+        //.route("/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value))
+        //.route("/binary/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value_binary))
+        .route("/archive/{address}", web::get().to(archive_controller::get_archive_root))
+        .route("/archive/{address}/{path:.*}", web::get().to(archive_controller::get_archive))
+        .route("/resolve/{name}", web::get().to(resolver_controller::resolve))
+        .route("/crypto/verify/{public_key}", web::post().to(crypto_controller::post_verify))
+        .route("/crypto/sign", web::post().to(crypto_controller::post_sign))
+        //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))
+        //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
+        .default_service(web::to(reserved_host::not_found));
+    if !is_upload_enabled {
+        return scope;
+    }
+    scope
+        //.route("/key_value/{bucket}/{object}", web::post().to(key_value_controller::post_key_value))
+        //.route("/binary/key_value/{bucket}/{object}", web::post().to(key_value_controller::post_key_value_binary))
+        .route("/chunk", web::post().to(chunk_controller::post_chunk))
+        .route("/binary/chunk", web::post().to(chunk_controller::post_chunk_binary))
+        .route("/pointer", web::post().to(pointer_controller::post_pointer))
+        .route("/pointer/{address}", web::put().to(pointer_controller::put_pointer))
+        .route("/multipart/archive", web::post().to(archive_controller::post_archive_root))
+        .route("/multipart/archive/{path:.*}", web::post().to(archive_controller::post_archive))
+        .route("/multipart/archive/{address}", web::put().to(archive_controller::put_archive_root))
+        .route("/multipart/archive/{address}/{path:.*}", web::put().to(archive_controller::put_archive))
+        .route("/archive/{address}/{path:.*}", web::delete().to(archive_controller::delete_archive))
+        .route("/archive/{address}", web::post().to(archive_controller::push_archive))
+        .route("/public_data/{address}", web::post().to(public_data_controller::push_public_data))
+        .route("/binary/public_data", web::post().to(public_data_controller::post_public_data))
+        .route("/pnr/mutable", web::post().to(pnr_controller::post_mutable_pnr))
+        .route("/pnr/immutable", web::post().to(pnr_controller::post_immutable_pnr))
+        .route("/pnr/{name}", web::put().to(pnr_controller::put_pnr))
+        .route("/pnr/{name}", web::patch().to(pnr_controller::patch_pnr))
+        .route("/pnr/{name}/{record}", web::put().to(pnr_controller::put_pnr_record))
+}
 
 // Wiring instances conflicts with mockall - ignore testing for this function
 #[cfg(not(test))]
 pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
-    #[derive(OpenApi)]
-    #[openapi(
-        paths(
-            chunk_controller::get_chunk,
-            chunk_controller::get_chunk_binary,
-            chunk_controller::post_chunk,
-            chunk_controller::post_chunk_binary,
-            pointer_controller::get_pointer,
-            pointer_controller::post_pointer,
-            pointer_controller::put_pointer,
-            archive_controller::get_archive,
-            archive_controller::get_archive_root,
-            archive_controller::post_archive,
-            archive_controller::post_archive_root,
-            archive_controller::put_archive,
-            archive_controller::put_archive_root,
-            archive_controller::delete_archive,
-            archive_controller::push_archive,
-            public_data_controller::get_public_data,
-            public_data_controller::post_public_data,
-            public_data_controller::push_public_data,
-            command_controller::get_commands,
-            pnr_controller::get_pnr,
-            pnr_controller::post_mutable_pnr,
-            pnr_controller::post_immutable_pnr,
-            pnr_controller::put_pnr,
-            pnr_controller::put_pnr_record,
-            pnr_controller::patch_pnr,
-            /*key_value_controller::post_key_value,
-            key_value_controller::post_key_value_binary,
-            key_value_controller::get_key_value,
-            key_value_controller::get_key_value_binary,*/
-            resolver_controller::resolve,
-            crypto_controller::post_verify,
-            crypto_controller::post_sign,
-            /*crypto_controller::post_encrypt,
-            crypto_controller::post_decrypt*/
-        ),
-        components(
-            schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent)
-        )
-    )]
-    struct ApiDoc;
-
     let listen_address = ant_tp_config.listen_address.clone();
     let https_listen_address = ant_tp_config.https_listen_address.clone();
     #[cfg(not(grpc_disabled))]
@@ -319,80 +372,42 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     }
 
     let actix_config = ant_tp_config.clone();
+    let openapi = ApiDoc::openapi();
     let actix_server = HttpServer::new(move || {
+        let is_upload_enabled = !actix_config.uploads_disabled;
         // the last one added runs first: preflight requests are answered by CORS, and still logged
         let mut app = App::new()
             .wrap(middleware::Compress::default()) // enable compression
             .wrap(cors::build_cors(&actix_config))
+            // stops browsers from treating API responses, or content, as another type
+            .wrap(middleware::DefaultHeaders::new().add((header::X_CONTENT_TYPE_OPTIONS, "nosniff")))
             .wrap(Logger::default())
-            .service(
-                SwaggerUi::new("/swagger-ui/{_:.*}")
-                    .url("/api-docs/openapi.json", ApiDoc::openapi()),
-            )
             .route(
                 "",
                 web::method(Method::CONNECT).to(connect_controller::forward)
             )
-            .route(
-                format!("{}chunk/{{address}}", API_BASE).as_str(),
-                web::get().to(chunk_controller::get_chunk),
+            // reserved hosts come before content, so that they are never resolved as names
+            .service(rest_api_scope(is_upload_enabled, openapi.clone()));
+        if is_upload_enabled && !actix_config.mcp_tools_disabled {
+            app = app.service(
+                web::scope("")
+                    .guard(HostGuard(ReservedHost::McpApi))
+                    .service(mcp_tool_service.clone().scope_with_path("/"))
+                    .default_service(web::to(reserved_host::not_found))
+            );
+        }
+        let app = app
+            .service(
+                web::scope("")
+                    .guard(HostGuard(ReservedHost::Swagger))
+                    .service(SwaggerUi::new("/{_:.*}").config(
+                        // the online validator would send the document's URL to swagger.io
+                        SwaggerConfig::new([reserved_host::OPENAPI_URL]).validator_url("none")
+                    ))
+                    .default_service(web::to(reserved_host::not_found))
             )
-            .route(
-                format!("{}binary/chunk/{{address}}", API_BASE).as_str(),
-                web::get().to(chunk_controller::get_chunk_binary),
-            )
-            .route(
-                format!("{}pointer/{{address}}", API_BASE).as_str(),
-                web::get().to(pointer_controller::get_pointer),
-            )
-            .route(
-                format!("{}pnr/{{name}}", API_BASE).as_str(),
-                web::get().to(pnr_controller::get_pnr)
-            )
-            .route(
-                format!("{}binary/public_data/{{address}}", API_BASE).as_str(),
-                web::get().to(public_data_controller::get_public_data)
-            )
-            .route(
-                format!("{}command", API_BASE).as_str(),
-                web::get().to(command_controller::get_commands)
-            )
-            /*.route(
-                format!("{}key_value/{{bucket}}/{{object}}", API_BASE).as_str(),
-                web::get().to(key_value_controller::get_key_value)
-            )*/
-            /*.route(
-                format!("{}binary/key_value/{{bucket}}/{{object}}", API_BASE).as_str(),
-                web::get().to(key_value_controller::get_key_value_binary)
-            )*/
-            .route(
-                format!("{}archive/{{address}}", API_BASE).as_str(),
-                web::get().to(archive_controller::get_archive_root),
-            )
-            .route(
-                format!("{}archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                web::get().to(archive_controller::get_archive),
-            )
-            .route(
-                format!("{}resolve/{{name}}", API_BASE).as_str(),
-                web::get().to(resolver_controller::resolve)
-            )
-            .route(
-                format!("{}crypto/verify/{{public_key}}", API_BASE).as_str(),
-                web::post().to(crypto_controller::post_verify)
-            )
-            .route(
-                format!("{}crypto/sign", API_BASE).as_str(),
-                web::post().to(crypto_controller::post_sign)
-            )
-            /*.route(
-                format!("{}crypto/encrypt/{{public_key}}", API_BASE).as_str(),
-                web::post().to(crypto_controller::post_encrypt)
-            )
-            .route(
-                format!("{}crypto/decrypt", API_BASE).as_str(),
-                web::post().to(crypto_controller::post_decrypt)
-            )*/
+            // any other reserved host, including the MCP host while MCP is disabled
+            .service(web::scope("").guard(AnyReservedGuard).default_service(web::to(reserved_host::not_found)))
             .route(
                 "/{path:.*}",
                 web::get().to(file_controller::get_public_data),
@@ -422,93 +437,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(web::PayloadConfig::new(1024 * 1024 * 10))
             // the form-wide limit defaults to 50 MiB, which would override the 1 GB file limit of ArchiveForm
             .app_data(MultipartFormConfig::default().total_limit(MULTIPART_TOTAL_LIMIT));
-
-        if !actix_config.uploads_disabled {
-            if !actix_config.mcp_tools_disabled {
-                app = app
-                    .service(
-                        web::scope("/mcp-0")
-                            .service(mcp_tool_service.clone().scope())
-                    );
-            }
-            app = app
-                /*.route(
-                    format!("{}key_value/{{bucket}}/{{object}}", API_BASE).as_str(),
-                    web::post().to(key_value_controller::post_key_value)
-                )*/
-                /*.route(
-                    format!("{}binary/key_value/{{bucket}}/{{object}}", API_BASE).as_str(),
-                    web::post().to(key_value_controller::post_key_value_binary)
-                )*/
-                .route(
-                    format!("{}chunk", API_BASE).as_str(),
-                    web::post().to(chunk_controller::post_chunk),
-                )
-                .route(
-                    format!("{}binary/chunk", API_BASE).as_str(),
-                    web::post().to(chunk_controller::post_chunk_binary),
-                )
-                .route(
-                    format!("{}pointer", API_BASE).as_str(),
-                    web::post().to(pointer_controller::post_pointer),
-                )
-                .route(
-                    format!("{}pointer/{{address}}", API_BASE).as_str(),
-                    web::put().to(pointer_controller::put_pointer),
-                )
-                .route(
-                    format!("{}multipart/archive", API_BASE).as_str(),
-                    web::post().to(archive_controller::post_archive_root),
-                )
-                .route(
-                    format!("{}multipart/archive/{{path:.*}}", API_BASE).as_str(),
-                    web::post().to(archive_controller::post_archive),
-                )
-                .route(
-                    format!("{}multipart/archive/{{address}}", API_BASE).as_str(),
-                    web::put().to(archive_controller::put_archive_root),
-                )
-                .route(
-                    format!("{}multipart/archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::put().to(archive_controller::put_archive),
-                )
-                .route(
-                    format!("{}archive/{{address}}/{{path:.*}}", API_BASE).as_str(),
-                    web::delete().to(archive_controller::delete_archive),
-                )
-                .route(
-                    format!("{}archive/{{address}}", API_BASE).as_str(),
-                    web::post().to(archive_controller::push_archive),
-                )
-                .route(
-                    format!("{}public_data/{{address}}", API_BASE).as_str(),
-                    web::post().to(public_data_controller::push_public_data),
-                )
-                .route(
-                    format!("{}binary/public_data", API_BASE).as_str(),
-                    web::post().to(public_data_controller::post_public_data)
-                )
-                .route(
-                    format!("{}pnr/mutable", API_BASE).as_str(),
-                    web::post().to(pnr_controller::post_mutable_pnr)
-                )
-                .route(
-                    format!("{}pnr/immutable", API_BASE).as_str(),
-                    web::post().to(pnr_controller::post_immutable_pnr)
-                )
-                .route(
-                    format!("{}pnr/{{name}}", API_BASE).as_str(),
-                    web::put().to(pnr_controller::put_pnr)
-                )
-                .route(
-                    format!("{}pnr/{{name}}", API_BASE).as_str(),
-                    web::patch().to(pnr_controller::patch_pnr)
-                )
-                .route(
-                    format!("{}pnr/{{name}}/{{record}}", API_BASE).as_str(),
-                    web::put().to(pnr_controller::put_pnr_record)
-                )
-        };
 
         if actix_config.static_file_directory != "" {
             app.service(Files::new(

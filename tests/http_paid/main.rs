@@ -51,13 +51,13 @@ fn api() -> Api {
 /// Waits until every queued network command has finished, failing if any failed. Aborted
 /// commands were skipped as repeats of the command before them, so they count as finished.
 ///
-/// Progress is read from the command list endpoint (`GET /anttp-0/command`) and printed on
+/// Progress is read from the command list endpoint (`GET http://v1.rest.api/command`) and printed on
 /// every poll (shown with `--nocapture`). Returns every list polled, oldest first.
 async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let started = Instant::now();
     let mut snapshots = Vec::new();
     loop {
-        let commands = send_json(api.get("/anttp-0/command"), 200).await;
+        let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
         let commands = commands.as_array().expect("expected a list of commands").clone();
         println!("{}", progress(started.elapsed(), &commands));
         let failed: Vec<&Value> = commands.iter().filter(|c| c["state"] == "FAILED").collect();
@@ -88,11 +88,11 @@ fn progress(elapsed: Duration, commands: &[Value]) -> String {
 async fn publish_chunk() {
     let api = api();
     let content = format!("paid chunk {}", unique_name("chunk"));
-    let created = send_json(api.post("/anttp-0/chunk")
+    let created = send_json(api.post("http://v1.rest.api/chunk")
         .json(&json!({ "content": BASE64_STANDARD.encode(&content) })), 201).await;
     wait_for_commands(&api).await;
 
-    let response = send(api.get(&format!("/anttp-0/binary/chunk/{}", str_field(&created, "address"))), 200).await;
+    let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
 }
 
@@ -101,10 +101,10 @@ async fn publish_chunk() {
 async fn publish_public_data() {
     let api = api();
     let content = format!("paid public data {}", unique_name("data"));
-    let created = send_json(api.post("/anttp-0/binary/public_data").body(content.clone()), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(content.clone()), 201).await;
     wait_for_commands(&api).await;
 
-    let response = send(api.get(&format!("/anttp-0/binary/public_data/{}", str_field(&created, "address"))), 200).await;
+    let response = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
 
     // the server's cache holds everything it uploads, so check the network has it all too
@@ -117,17 +117,17 @@ async fn publish_public_data() {
 async fn publish_pointer_then_update() {
     let api = api();
     let name = unique_name("paid-pointer");
-    let chunk_a = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
-    let chunk_b = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
+    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
+    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
 
-    let created = send_json(api.post("/anttp-0/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await;
     let address = str_field(&created, "address").to_string();
     wait_for_commands(&api).await;
 
-    send_json(api.put(&format!("/anttp-0/pointer/{}", address)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", address)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
     wait_for_commands(&api).await;
 
-    let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", address)), 200).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
     assert_eq!(str_field(&fetched, "content"), chunk_b);
 }
 
@@ -137,11 +137,11 @@ async fn publish_archive_from_memory() {
     // build the archive locally for free, then publish it in one go
     let memory_api = Api::new(server(), "memory");
     let form = Form::new().part("files", Part::bytes(b"paid archive file".to_vec()).file_name("file.txt"));
-    let created = send_json(memory_api.post("/anttp-0/multipart/archive").multipart(form), 201).await;
+    let created = send_json(memory_api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
     let address = str_field(&created, "address");
 
     let api = api();
-    let pushed = send_json(api.post(&format!("/anttp-0/archive/{}", address)), 200).await;
+    let pushed = send_json(api.post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
     wait_for_commands(&api).await;
 
@@ -154,13 +154,13 @@ async fn publish_archive_from_memory() {
 async fn publish_mutable_pnr() {
     let api = api();
     let name = unique_name("paid-pnr");
-    let home = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} home", name)), 201).await, "address").to_string();
+    let home = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} home", name)), 201).await, "address").to_string();
 
-    send_json(api.post("/anttp-0/pnr/mutable")
+    send_json(api.post("http://v1.rest.api/pnr/mutable")
         .json(&json!({ "name": name, "records": { "": { "address": home, "record_type": "A", "ttl": 60 } } })), 201).await;
     wait_for_commands(&api).await;
 
-    let resolved = send_json(api.get(&format!("/anttp-0/resolve/{}", name)), 200).await;
+    let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
     assert_eq!(str_field(&resolved, "content"), home);
 }
 
@@ -184,7 +184,7 @@ fn millis(command: &Value, field: &str) -> u64 {
 
 /// Registers a mutable PNR name whose root record points at `address`.
 async fn create_pnr(api: &Api, name: &str, address: &str) {
-    send_json(api.post("/anttp-0/pnr/mutable")
+    send_json(api.post("http://v1.rest.api/pnr/mutable")
         .json(&json!({ "name": name, "records": { "": { "address": address, "record_type": "A", "ttl": 60 } } })), 201).await;
 }
 
@@ -204,26 +204,26 @@ async fn publish_types_on_their_own_lanes() {
     let binary = std::fs::read(&binary_path)
         .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
     let form = Form::new().part("files", Part::bytes(binary.clone()).file_name("anttp"));
-    let binary_archive = str_field(&send_json(api.post("/anttp-0/multipart/archive").multipart(form), 201).await, "address").to_string();
+    let binary_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
 
     // smaller writes, queued behind the large upload: each key runs on a keyed lane
     create_pnr(&api, "traktion-blog", BLOG_ADDRESS).await;
     create_pnr(&api, "imim", IMIM_ADDRESS).await;
     let name = unique_name("paid-lanes");
-    let chunk_a = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
-    let chunk_b = str_field(&send_json(api.post("/anttp-0/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
-    let pointer = str_field(&send_json(api.post("/anttp-0/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await, "address").to_string();
+    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
+    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
+    let pointer = str_field(&send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await, "address").to_string();
     // same pointer again: must run after its creation, on the same lane
-    send_json(api.put(&format!("/anttp-0/pointer/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
 
     // download the blog through its new name, as a tarchive (from the network: reads are free)
-    let blog_tar = send(api.get("/anttp-0/binary/public_data/traktion-blog"), 200).await.bytes().await.unwrap();
-    let blog_by_address = send(api.get(&format!("/anttp-0/binary/public_data/{}", BLOG_ADDRESS)), 200).await.bytes().await.unwrap();
+    let blog_tar = send(api.get("http://v1.rest.api/binary/public_data/traktion-blog"), 200).await.bytes().await.unwrap();
+    let blog_by_address = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", BLOG_ADDRESS)), 200).await.bytes().await.unwrap();
     assert!(blog_tar == blog_by_address, "blog downloaded by name differs from the blog at its address");
     assert!(blog_tar.len() > 262 && &blog_tar[257..262] == b"ustar", "blog is not a tarchive");
 
     // re-upload it: queued on the bulk lane, behind the large upload
-    let reuploaded = str_field(&send_json(api.post("/anttp-0/public_data/traktion-blog"), 200).await, "address").to_string();
+    let reuploaded = str_field(&send_json(api.post("http://v1.rest.api/public_data/traktion-blog"), 200).await, "address").to_string();
     println!("blog re-uploaded at [{}] (originally [{}])", reuploaded, BLOG_ADDRESS);
 
     let snapshots = wait_for_commands(&api).await;
@@ -244,7 +244,7 @@ async fn publish_types_on_their_own_lanes() {
     assert!(seen_in_parallel, "the command list never showed a smaller write completed while the large upload was running");
 
     // every type ran, and smaller writes finished while the large upload was still running
-    let commands = send_json(api.get("/anttp-0/command"), 200).await;
+    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
     let commands: Vec<&Value> = commands.as_array().unwrap().iter()
         .filter(|c| millis(c, "waiting_at") >= started_at)
         .collect();
@@ -278,12 +278,12 @@ async fn publish_types_on_their_own_lanes() {
     let body = response.bytes().await.unwrap();
     assert!(body.as_ref() == binary.as_slice(), "large upload content differs");
     for (name, address) in [("traktion-blog", BLOG_ADDRESS), ("imim", IMIM_ADDRESS)] {
-        let resolved = send_json(api.get(&format!("/anttp-0/resolve/{}", name)), 200).await;
+        let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
         assert_eq!(str_field(&resolved, "content"), address);
     }
-    let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", pointer)), 200).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", pointer)), 200).await;
     assert_eq!(str_field(&fetched, "content"), chunk_b);
-    let reuploaded_tar = send(api.get(&format!("/anttp-0/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
+    let reuploaded_tar = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
     assert!(reuploaded_tar == blog_tar, "re-uploaded blog differs");
 }
 
@@ -305,7 +305,7 @@ async fn publish_pointers_paying_one_at_a_time() {
     let started = Instant::now();
     let mut addresses = Vec::new();
     for name in &names {
-        let created = send_json(api.post("/anttp-0/pointer").json(&json!({ "name": name, "content": BLOG_ADDRESS })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": BLOG_ADDRESS })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
@@ -313,18 +313,18 @@ async fn publish_pointers_paying_one_at_a_time() {
 
     // an update and a finalize, on different lanes, plus a mutable PNR name
     let started = Instant::now();
-    send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": IMIM_ADDRESS })), 200).await;
-    send_json(api.put(&format!("/anttp-0/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": IMIM_ADDRESS, "is_final": true })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": IMIM_ADDRESS })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": IMIM_ADDRESS, "is_final": true })), 200).await;
     let pnr_name = unique_name("paid-split-pnr");
     create_pnr(&api, &pnr_name, BLOG_ADDRESS).await;
     wait_for_commands(&api).await;
     println!("update, finalize and PNR name done in {:?}", started.elapsed());
 
     for (address, content) in [(&addresses[0], IMIM_ADDRESS), (&addresses[1], IMIM_ADDRESS), (&addresses[2], BLOG_ADDRESS)] {
-        let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", address)), 200).await;
+        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
         assert_eq!(str_field(&fetched, "content"), content, "pointer [{}]", address);
     }
-    let resolved = send_json(api.get(&format!("/anttp-0/resolve/{}", pnr_name)), 200).await;
+    let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", pnr_name)), 200).await;
     assert_eq!(str_field(&resolved, "content"), BLOG_ADDRESS);
 }
 
@@ -340,13 +340,13 @@ async fn publish_pointers_at_once() {
     let started = Instant::now();
     let mut addresses = Vec::new();
     for i in 0..3 {
-        let created = send_json(api.post("/anttp-0/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": BLOG_ADDRESS })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": BLOG_ADDRESS })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
     println!("3 pointers created in {:?}", started.elapsed());
     for address in &addresses {
-        let fetched = send_json(api.get(&format!("/anttp-0/pointer/{}", address)), 200).await;
+        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
         assert_eq!(str_field(&fetched, "content"), BLOG_ADDRESS, "pointer [{}]", address);
     }
 }
@@ -374,14 +374,14 @@ async fn publish_chunks_in_one_payment() {
     for piece in binary.chunks(CHUNK_SIZE).take(CHUNK_COUNT) {
         let mut content = format!("{} {}\n", prefix, chunks.len()).into_bytes();
         content.extend_from_slice(&piece[..CHUNK_SIZE - content.len()]);
-        let created = send_json(api.post("/anttp-0/binary/chunk").body(content.clone()), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.clone()), 201).await;
         chunks.push((str_field(&created, "address").to_string(), content));
     }
     wait_for_commands(&api).await;
     println!("{} chunks published in {:?}", CHUNK_COUNT, started.elapsed());
 
     for (address, content) in &chunks {
-        let response = send(api.get(&format!("/anttp-0/binary/chunk/{}", address)), 200).await;
+        let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", address)), 200).await;
         assert!(response.bytes().await.unwrap().as_ref() == content.as_slice(), "chunk [{}] content differs", address);
     }
 }
@@ -463,7 +463,7 @@ async fn resume_public_data_after_kill() {
     let content = format!("paid public data, resumed {}", unique_name("data"));
 
     let (process, server) = ServerProcess::start(directory.path()).await;
-    let created = send_json(Api::new(&server, "network").post("/anttp-0/binary/public_data").body(content.clone()), 201).await;
+    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/public_data").body(content.clone()), 201).await;
     let address = str_field(&created, "address").to_string();
     let paid = loop {
         let line = process.log.recv_timeout(Duration::from_secs(300)).expect("nothing was paid for");
@@ -479,7 +479,7 @@ async fn resume_public_data_after_kill() {
     let (process, server) = ServerProcess::start(directory.path()).await;
     let api = Api::new(&server, "network");
     // the cache is gone, so this comes from the queue
-    let response = send(api.get(&format!("/anttp-0/binary/public_data/{}", address)), 200).await;
+    let response = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", address)), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
     let commands = wait_for_commands(&api).await.pop().unwrap();
     assert_eq!(commands.len(), 1);

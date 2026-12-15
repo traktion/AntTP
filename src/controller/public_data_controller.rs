@@ -11,7 +11,7 @@ use crate::service::chunk_service::Chunk;
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/public_data/{address}",
+    path = "/public_data/{address}",
     responses(
         (status = OK, description = "Public data pushed successfully", body = Chunk)
     ),
@@ -35,7 +35,7 @@ pub async fn push_public_data(
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/binary/public_data",
+    path = "/binary/public_data",
     request_body(
         content = PublicData,
         content_type = "application/octet-stream"
@@ -68,7 +68,7 @@ pub async fn post_public_data(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/binary/public_data/{address}",
+    path = "/binary/public_data/{address}",
     responses(
         (status = 200, description = "Public data found successfully", content_type = "application/octet-stream"),
         (status = NOT_FOUND, description = "Public data was not found")

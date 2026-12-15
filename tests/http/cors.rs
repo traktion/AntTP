@@ -92,30 +92,30 @@ async fn content_varies_by_origin() {
 #[tokio::test]
 async fn api_is_not_shared_with_other_origins() {
     let api = api();
-    for (path, method) in [("/anttp-0/pointer", "POST"), ("/anttp-0/archive/address/file", "DELETE"), ("/%61nttp-0/pointer", "POST"), ("/mcp-0", "POST")] {
+    for (path, method) in [("http://v1.rest.api/pointer", "POST"), ("http://v1.rest.api/archive/address/file", "DELETE"), ("http://v1.mcp.api/", "POST")] {
         let response = preflight(&api, path, OTHER_ORIGIN, method, "content-type,x-store-type", 400).await;
         assert_eq!(allowed_origin(&response), None, "{}", path);
     }
-    let response = send(api.get("/anttp-0/command").header("origin", OTHER_ORIGIN), 200).await;
+    let response = send(api.get("http://v1.rest.api/command").header("origin", OTHER_ORIGIN), 200).await;
     assert_eq!(allowed_origin(&response), None);
 }
 
 #[tokio::test]
 async fn api_can_be_used_from_listed_origin() {
     let api = api();
-    for (path, method) in [("/anttp-0/pointer", "POST"), ("/anttp-0/archive/address/file", "DELETE"), ("/mcp-0", "POST")] {
+    for (path, method) in [("http://v1.rest.api/pointer", "POST"), ("http://v1.rest.api/archive/address/file", "DELETE"), ("http://v1.mcp.api/", "POST")] {
         let response = preflight(&api, path, LISTED_ORIGIN, method, "content-type,x-store-type", 200).await;
         assert_eq!(allowed_origin(&response), Some(LISTED_ORIGIN), "{}", path);
         assert!(header_list(&response, "access-control-allow-methods").contains(&method.to_lowercase()));
         assert!(header_list(&response, "access-control-allow-headers").contains(&"x-store-type".to_string()));
     }
 
-    let request = api.post("/anttp-0/binary/public_data").header("origin", LISTED_ORIGIN).body(CONTENT);
+    let request = api.post("http://v1.rest.api/binary/public_data").header("origin", LISTED_ORIGIN).body(CONTENT);
     let response = send(request, 201).await;
     assert_eq!(allowed_origin(&response), Some(LISTED_ORIGIN));
     let created: serde_json::Value = response.json().await.unwrap();
     assert!(!str_field(&created, "address").is_empty());
 
-    let response = send(api.post("/anttp-0/pointer").header("origin", LISTED_ORIGIN).json("not a pointer"), 400).await;
+    let response = send(api.post("http://v1.rest.api/pointer").header("origin", LISTED_ORIGIN).json("not a pointer"), 400).await;
     assert_eq!(allowed_origin(&response), Some(LISTED_ORIGIN));
 }

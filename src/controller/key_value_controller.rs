@@ -11,7 +11,7 @@ use crate::service::key_value_service::KeyValueService;
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/key_value/{bucket}/{object}",
+    path = "/key_value/{bucket}/{object}",
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),
@@ -44,7 +44,7 @@ pub async fn post_key_value(
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/binary/key_value/{bucket}/{object}",
+    path = "/binary/key_value/{bucket}/{object}",
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),
@@ -83,7 +83,7 @@ pub async fn post_key_value_binary(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/key_value/{bucket}/{object}",
+    path = "/key_value/{bucket}/{object}",
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),
@@ -105,7 +105,7 @@ pub async fn get_key_value(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/binary/key_value/{bucket}/{object}",
+    path = "/binary/key_value/{bucket}/{object}",
     params(
         ("bucket" = String, Path, description = "Bucket name"),
         ("object" = String, Path, description = "Object name"),

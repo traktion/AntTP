@@ -15,7 +15,7 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST /anttp-0/multipart/archive
+    Client->>AntTP: POST v1.rest.api/multipart/archive
     AntTP->>AntTP: Build tar from files
     AntTP->>AntTP: Generate and append archive.tar.idx
     AntTP->>Autonomi: Store tar as public data
@@ -47,14 +47,14 @@ sequenceDiagram
 ## API Endpoints
 
 ### REST API
-*   `POST /anttp-0/multipart/archive`: Create a new archive.
-*   `POST /anttp-0/multipart/archive/{path}`: Create a new archive, with all files under `path`.
-*   `PUT /anttp-0/multipart/archive/{address}`: Add files to an existing archive.
-*   `PUT /anttp-0/multipart/archive/{address}/{path}`: Add files to an existing archive, under `path`.
-*   `GET /anttp-0/archive/{address}`: List the root of an archive.
-*   `GET /anttp-0/archive/{address}/{path}`: Get a file (base64 content) or list a directory in an archive.
-*   `DELETE /anttp-0/archive/{address}/{path}`: Remove a file or directory from an archive.
-*   `POST /anttp-0/archive/{address}`: Push a staged archive (from memory or disk cache) to the network.
+*   `POST v1.rest.api/multipart/archive`: Create a new archive.
+*   `POST v1.rest.api/multipart/archive/{path}`: Create a new archive, with all files under `path`.
+*   `PUT v1.rest.api/multipart/archive/{address}`: Add files to an existing archive.
+*   `PUT v1.rest.api/multipart/archive/{address}/{path}`: Add files to an existing archive, under `path`.
+*   `GET v1.rest.api/archive/{address}`: List the root of an archive.
+*   `GET v1.rest.api/archive/{address}/{path}`: Get a file (base64 content) or list a directory in an archive.
+*   `DELETE v1.rest.api/archive/{address}/{path}`: Remove a file or directory from an archive.
+*   `POST v1.rest.api/archive/{address}`: Push a staged archive (from memory or disk cache) to the network.
 
 ### MCP Tools
 *   `create_archive`: Creates a new archive.

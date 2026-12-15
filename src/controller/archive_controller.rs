@@ -5,10 +5,10 @@ use crate::error::archive_error::ArchiveError;
 use log::debug;
 use crate::service::archive_service::{ArchiveForm, ArchiveResponse, ArchiveService, Upload};
 
-/// GET /anttp-0/archive/{address}
+/// GET /archive/{address}
 #[utoipa::path(
     get,
-    path = "/anttp-0/archive/{address}",
+    path = "/archive/{address}",
     responses(
         (status = OK, description = "Archive retrieved successfully", body = ArchiveResponse),
         (status = NOT_FOUND, description = "Archive not found")
@@ -26,10 +26,10 @@ pub async fn get_archive_root(
     Ok(HttpResponse::Ok().json(res))
 }
 
-/// GET /anttp-0/archive/{address}/{path}
+/// GET /archive/{address}/{path}
 #[utoipa::path(
     get,
-    path = "/anttp-0/archive/{address}/{path}",
+    path = "/archive/{address}/{path}",
     responses(
         (status = OK, description = "Archive content retrieved successfully", body = ArchiveResponse),
         (status = NOT_FOUND, description = "Archive or path not found")
@@ -48,10 +48,10 @@ pub async fn get_archive(
     Ok(HttpResponse::Ok().json(res))
 }
 
-/// POST /anttp-0/multipart/archive
+/// POST /multipart/archive
 #[utoipa::path(
     post,
-    path = "/anttp-0/multipart/archive",
+    path = "/multipart/archive",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
         (status = CREATED, description = "Archive created successfully", body = Upload)
@@ -70,10 +70,10 @@ pub async fn post_archive_root(
     Ok(HttpResponse::Created().json(res))
 }
 
-/// POST /anttp-0/multipart/archive/{path}
+/// POST /multipart/archive/{path}
 #[utoipa::path(
     post,
-    path = "/anttp-0/multipart/archive/{path}",
+    path = "/multipart/archive/{path}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
         (status = CREATED, description = "Archive created successfully", body = Upload)
@@ -95,10 +95,10 @@ pub async fn post_archive(
     Ok(HttpResponse::Created().json(res))
 }
 
-/// PUT /anttp-0/multipart/archive/{address}
+/// PUT /multipart/archive/{address}
 #[utoipa::path(
     put,
-    path = "/anttp-0/multipart/archive/{address}",
+    path = "/multipart/archive/{address}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
         (status = OK, description = "Archive updated successfully", body = Upload)
@@ -127,10 +127,10 @@ pub async fn put_archive_root(
     Ok(HttpResponse::Ok().json(res))
 }
 
-/// PUT /anttp-0/multipart/archive/{address}/{path}
+/// PUT /multipart/archive/{address}/{path}
 #[utoipa::path(
     put,
-    path = "/anttp-0/multipart/archive/{address}/{path}",
+    path = "/multipart/archive/{address}/{path}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
         (status = OK, description = "Archive updated successfully", body = Upload)
@@ -160,10 +160,10 @@ pub async fn put_archive(
     Ok(HttpResponse::Ok().json(res))
 }
 
-/// DELETE /anttp-0/archive/{address}/{path}
+/// DELETE /archive/{address}/{path}
 #[utoipa::path(
     delete,
-    path = "/anttp-0/archive/{address}/{path}",
+    path = "/archive/{address}/{path}",
     responses(
         (status = OK, description = "Archive truncated successfully", body = Upload)
     ),
@@ -190,10 +190,10 @@ pub async fn delete_archive(
     Ok(HttpResponse::Ok().json(res))
 }
 
-/// POST /anttp-0/archive/{address} (push)
+/// POST /archive/{address} (push)
 #[utoipa::path(
     post,
-    path = "/anttp-0/archive/{address}",
+    path = "/archive/{address}",
     responses(
         (status = OK, description = "Archive pushed successfully", body = Upload)
     ),

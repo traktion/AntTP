@@ -38,7 +38,7 @@ ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --t
 ```
 
 Set `ANTTP_TEST_EVM_NETWORK` (e.g. `arbitrumsepoliatest`) to choose the EVM network. Each paid
-test waits until its network commands have completed (`GET /anttp-0/command`).
+test waits until its network commands have completed (`GET http://v1.rest.api/command`, through AntTP as the proxy).
 
 `resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
 upload, and checks that the next start finishes the upload with the same payment.
@@ -49,6 +49,8 @@ Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing t
 ## Adding tests
 
 - Add a test to the module for the controller, using `crate::api()` for a memory-only client.
+- Call the API with its full URL (e.g. `api.get("http://v1.rest.api/command")`): the client uses AntTP as its proxy, as
+  browsers do. A path alone (e.g. `/<address>/file.txt`) is content on AntTP's own address.
 - Write multi-step scenarios (create, then read back, update and read again).
 - Use `common::unique_name` for names, as tests run in parallel against the same server.
 - Only read back data the test created: anything else misses the cache and goes to the network.

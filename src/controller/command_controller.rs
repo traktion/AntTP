@@ -5,7 +5,7 @@ use crate::service::command_service::{CommandList, CommandService};
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/command",
+    path = "/command",
     responses(
         (status = OK, response = CommandList),
     )

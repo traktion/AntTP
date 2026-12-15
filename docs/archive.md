@@ -29,12 +29,12 @@ Archives created by AntTP include all five fields. Indexes with only the first t
 ### Via the REST API
 Upload files as `multipart/form-data`:
 
-**Endpoint:** `POST /anttp-0/multipart/archive` (or `POST /anttp-0/multipart/archive/{path}` to place all files under `path`)
+**Endpoint:** `POST v1.rest.api/multipart/archive` (or `POST v1.rest.api/multipart/archive/{path}` to place all files under `path`)
 
 **Body:**
 - `files`: one or more files to upload.
 
-The response contains the address of the new archive. Files can be added with `PUT /anttp-0/multipart/archive/{address}` and removed with `DELETE /anttp-0/archive/{address}/{path}`, each of which returns the address of the updated archive. See the [REST API](rest.md) for all archive endpoints.
+The response contains the address of the new archive. Files can be added with `PUT v1.rest.api/multipart/archive/{address}` and removed with `DELETE v1.rest.api/archive/{address}/{path}`, each of which returns the address of the updated archive. See the [REST API](rest.md) for all archive endpoints.
 
 ### Manually
 You can also build an archive with `tar` and [Tarindexer](https://github.com/devsnd/tarindexer):

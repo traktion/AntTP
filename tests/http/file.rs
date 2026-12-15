@@ -114,7 +114,7 @@ async fn get_file_invalid_range_from_archive_returns_full_file() {
 #[tokio::test]
 async fn get_public_data_directly() {
     let api = api();
-    let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(CONTENT), 201).await;
     let address = str_field(&created, "address");
 
     let response = send(api.get(&format!("/{}", address)), 200).await;
@@ -124,7 +124,7 @@ async fn get_public_data_directly() {
 #[tokio::test]
 async fn head_public_data_directly() {
     let api = api();
-    let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(CONTENT), 201).await;
     let address = str_field(&created, "address");
 
     let response = send(api.head(&format!("/{}", address)), 200).await;
@@ -135,7 +135,7 @@ async fn head_public_data_directly() {
 #[tokio::test]
 async fn head_public_data_range_directly() {
     let api = api();
-    let created = send_json(api.post("/anttp-0/binary/public_data").body(CONTENT), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(CONTENT), 201).await;
     let address = str_field(&created, "address");
 
     let response = send(api.head(&format!("/{}", address)).header("range", "bytes=10-19"), 206).await;

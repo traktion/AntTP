@@ -13,6 +13,7 @@ mod pnr;
 mod pointer;
 mod public_data;
 mod resolver;
+mod reserved_host;
 
 use common::{Api, ServerOptions, TestServer};
 

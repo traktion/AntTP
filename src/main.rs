@@ -15,7 +15,38 @@ async fn main() -> std::io::Result<()> {
         .default_filter_or(DEFAULT_LOGGING))
         .format_timestamp_millis()
         .init();
+    raise_open_files_limit();
     let app_config = AntTpConfig::read_args();
 
     anttp::run_server(app_config).await
 }
+
+// The open files soft limit is often 1024 (e.g. when launched from a desktop session or IDE),
+// which a busy proxy can exhaust with browser connections, network sockets and cache files,
+// leaving actix unable to accept connections. Raise it to the hard limit, as many servers do.
+#[cfg(unix)]
+fn raise_open_files_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        log::warn!("Failed to read open files limit: {}", std::io::Error::last_os_error());
+        return;
+    }
+    let target = limit.rlim_max;
+    // macOS rejects soft limits above OPEN_MAX, even when the hard limit is unlimited
+    #[cfg(target_os = "macos")]
+    let target = target.min(libc::OPEN_MAX as libc::rlim_t);
+    if limit.rlim_cur >= target {
+        log::info!("Open files limit is {}", limit.rlim_cur);
+        return;
+    }
+    let previous = limit.rlim_cur;
+    limit.rlim_cur = target;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+        log::info!("Raised open files limit from {} to {}", previous, target);
+    } else {
+        log::warn!("Failed to raise open files limit from {} to {}: {}", previous, target, std::io::Error::last_os_error());
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_files_limit() {}

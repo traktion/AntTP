@@ -10,7 +10,7 @@ use crate::service::chunk_service::{Chunk, ChunkService};
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/chunk",
+    path = "/chunk",
     request_body(
         content = Chunk
     ),
@@ -34,7 +34,7 @@ pub async fn post_chunk(
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/binary/chunk",
+    path = "/binary/chunk",
     request_body(
         content = Chunk,
         content_type = "application/octet-stream"
@@ -66,7 +66,7 @@ pub async fn post_chunk_binary(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/chunk/{address}",
+    path = "/chunk/{address}",
     responses(
         (status = OK, description = "Chunk found successfully", body = Chunk),
         (status = NOT_FOUND, description = "Chunk was not found")
@@ -86,7 +86,7 @@ pub async fn get_chunk(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/binary/chunk/{address}",
+    path = "/binary/chunk/{address}",
     responses(
         (status = OK, description = "Chunk found successfully", content_type = "application/octet-stream"),
         (status = NOT_FOUND, description = "Chunk was not found")

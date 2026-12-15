@@ -10,7 +10,9 @@ The MCP API exposes the same underlying functionality as the REST and gRPC inter
 
 To use AntTP as an MCP server, you need to point your MCP-enabled agent (such as Claude Code, Antigravity, or other MCP clients) to the AntTP MCP endpoint.
 
-By default, the MCP endpoint is: `http://localhost:18888/mcp-0`
+The MCP endpoint is `http://v1.mcp.api/`. This host only exists inside AntTP, so the MCP client must send its requests through AntTP as an HTTP proxy (by default `http://localhost:18888`). How to set a proxy depends on the client.
+
+MCP is not served on AntTP's own address, so that pages AntTP serves there can't use it as their own origin.
 
 ### Example: Antigravity Configuration
 In your `mcp_servers.json` (or equivalent configuration):
@@ -18,7 +20,7 @@ In your `mcp_servers.json` (or equivalent configuration):
 {
   "mcpServers": {
     "local-anttp": {
-      "serverUrl": "http://localhost:18888/mcp-0",
+      "serverUrl": "http://v1.mcp.api/",
       "headers": {
         "Authorization": "Bearer unknown",
         "Content-Type": "application/json"

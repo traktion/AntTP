@@ -50,8 +50,8 @@ mod tests {
 - Caching is a critical component; see `src/client/caching_client.rs` and the use of `foyer`.
 - If a change makes existing disk cache entries wrong or unreadable, bump `CACHE_GENERATION` in `src/client/disk_cache_generation.rs`, so the disk cache is wiped on upgrade. This also deletes data only stored with `x-store-type: disk`, so say so in the PR.
 - Many controllers and services use the `Command` pattern for asynchronous operations and updates (see `src/client/command/`).
-- REST API endpoints uses utoipa annotations in /src/controller/*_controller.rs files (and lib.rs) and use the URL prefix `/anttp-0/`
-- MCP API endpoints in /src/tool/*_tool.rs files (and lib.rs)
+- REST API endpoints uses utoipa annotations in /src/controller/*_controller.rs files, and are routed in `rest_api_scope` in lib.rs. They are served only on the reserved host `v1.rest.api`, with paths from its root (e.g. `/chunk`). Reserved hosts (`*.api`, `*.anttp`) are defined in src/reserved_host.rs
+- MCP API endpoints in /src/tool/*_tool.rs files (and lib.rs), served only on the reserved host `v1.mcp.api`
 - gRPC API endpoints in /src/grpc/*_handler.rs files (and lib.rs) and protobuffers in /proto/*.proto
 
 #### Key Architectural Components
@@ -64,4 +64,4 @@ mod tests {
 
 #### Debugging
 - Use `RUST_LOG=debug` to see detailed logs from Actix and internal services.
-- Swagger UI is available at `/swagger-ui/` when the server is running.
+- Swagger UI is available at `http://swagger.anttp/` when the server is running, through AntTP as the proxy (e.g. `curl -x localhost:18888 http://swagger.anttp/`).

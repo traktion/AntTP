@@ -8,6 +8,7 @@ use mockall_double::double;
 #[double]
 use crate::client::ArchiveCachingClient;
 use crate::config::anttp_config::AntTpConfig;
+use crate::reserved_host;
 #[double]
 use crate::client::ChunkCachingClient;
 #[double]
@@ -76,6 +77,10 @@ async fn fetch_public_data(
     let crypto_service = crypto_service_data.get_ref().clone();
     let resolver_service = resolver_service_data.get_ref().clone();
 
+    // reserved hosts are routed to AntTP's services first, but must never be looked up as names
+    if reserved_host::of_request(request.head()).is_some() {
+        return Ok(reserved_host::not_found().await);
+    }
     // a request addressed to AntTP itself (e.g. 127.0.0.1:18888) has no name in its host to
     // resolve, so skip the (network) name lookup and resolve the path only
     let host = if ant_tp_config.is_own_host(conn.host()) { "" } else { conn.host() };

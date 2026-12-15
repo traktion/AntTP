@@ -6,9 +6,25 @@ AntTP exposes a comprehensive REST API for interacting with the Autonomi Network
 
 The easiest way to explore and test the REST API is through the built-in Swagger UI. It provides an interactive documentation where you can see all available endpoints, their parameters, and even execute requests directly from your browser.
 
-Access the Swagger UI at:
-`http://localhost:18888/swagger-ui/`
-*(Assuming AntTP is running locally on the default port)*
+Access the Swagger UI at `anttp://swagger.anttp/` in a browser that uses AntTP (or `http://swagger.anttp/` with AntTP as the browser's proxy).
+
+The Swagger UI has its own host, so it is a cross-origin app like any other (see [CORS](#cross-origin-requests-cors)). Requests that it sends with "Try it out" need its origin in `--cors-allowed-origins`: `anttp://swagger.anttp` in chromium-anttp, or `http://swagger.anttp` in other browsers using AntTP as their proxy.
+
+## Where the API is served
+
+The REST API is served only on its own host, `v1.rest.api`, with all paths from its root, e.g. `GET http://v1.rest.api/chunk/{address}`. The OpenAPI document is at `http://v1.rest.api/api-docs/openapi.json`.
+
+`v1.rest.api` is not a real domain: it only exists inside AntTP, so requests must go through AntTP as their proxy. Browsers using AntTP already do this. For other tools, set AntTP as the proxy, e.g.:
+
+```bash
+curl -x localhost:18888 http://v1.rest.api/command
+```
+
+The API is not served on AntTP's own address (e.g. `http://localhost:18888/command`), nor at a path on other hosts.
+
+Every name under the `api` and `anttp` top level domains is reserved for AntTP's own services. These names are never looked up as bookmarks or PNR names, and unknown ones return `404`.
+
+All API responses are JSON or `application/octet-stream`. Every response, from the API or of content, has `X-Content-Type-Options: nosniff`, so browsers never treat it as another type.
 
 ## Key Features
 
@@ -43,11 +59,13 @@ The queue has a size limit (`--queue-size`). A write that does not fit is refuse
 Browsers limit what a page can do with data from another origin (scheme, host and port):
 
 *   **Content** can be read by pages from any origin, including errors and ranges. An app can therefore show data from other addresses, e.g. with `fetch("http://<address>/article.md")`.
-*   **The API** (`/anttp-0`), MCP (`/mcp-0`) and local files (`/static`) can only be read by pages from the same origin. An app opened at `http://<address>/` should call the API with a relative URL, e.g. `fetch("/anttp-0/command")`, as AntTP serves it on every host.
+*   **The API** (`v1.rest.api`), MCP (`v1.mcp.api`), the Swagger UI and local files (`/static`) can only be read by pages from the origins listed in `--cors-allowed-origins`.
+
+Apps are never on the same origin as the API, so browsers always apply CORS and send `Origin`. Apps should call the API with a scheme-relative URL, e.g. `fetch("//v1.rest.api/command")`, so that it works both at `anttp://` and at `http://` through the proxy.
 
 To use the API from another origin, such as a development server, list it with `--cors-allowed-origins http://localhost:4200`. Use the form shown by `window.location.origin`, with `http://` rather than `anttp://`.
 
-CORS does not protect your wallet from the apps you open: every app can call the API on its own origin, and browsers send some uploads from other origins without asking first. Use `--uploads-disabled` if you don't need to upload.
+CORS does not fully protect your wallet from the apps you open: browsers send some uploads from other origins without asking first. Use `--uploads-disabled` if you don't need to upload.
 
 ## Uploading Data
 

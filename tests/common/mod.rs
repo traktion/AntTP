@@ -108,13 +108,17 @@ impl Api {
     pub fn new(server: &TestServer, store_type: &str) -> Self {
         Api {
             base_url: server.base_url.clone(),
-            client: Client::builder().no_proxy().build().expect("failed to build HTTP client"),
+            // AntTP is the proxy, as for browsers, so that the API's own hosts reach it
+            client: Client::builder()
+                .proxy(reqwest::Proxy::http(&server.base_url).expect("invalid proxy address"))
+                .build().expect("failed to build HTTP client"),
             store_type: store_type.to_string(),
         }
     }
 
+    /// A full URL (e.g. on `http://v1.rest.api`) as it is, or a path on AntTP's own address.
     pub fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+        if path.starts_with("http://") { path.to_string() } else { format!("{}{}", self.base_url, path) }
     }
 
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {

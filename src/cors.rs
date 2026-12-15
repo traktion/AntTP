@@ -2,18 +2,19 @@
 //!
 //! Content is public data with no logins, so pages from any origin may read it. The API and MCP
 //! can spend from the wallet and use the personal key, and `/static` holds local files, so only
-//! their own origin and those in `--cors-allowed-origins` may read them.
+//! the origins in `--cors-allowed-origins` may use them. The same goes for AntTP's other reserved
+//! hosts (see [`crate::reserved_host`]), such as the Swagger UI.
 //!
 //! This only tells browsers what other origins may read or send. It does not stop same-origin
 //! apps, or requests that need no preflight, from calling the API.
 
 use actix_cors::Cors;
-use actix_web::dev::Url;
+use actix_web::dev::{RequestHead, Url};
 use actix_web::http::Uri;
 use crate::config::anttp_config::AntTpConfig;
+use crate::reserved_host;
+use crate::reserved_host::ReservedHost;
 
-/// Paths, along with everything below them, that other origins may only use if they are listed.
-const API_PATHS: [&str; 2] = ["/anttp-0", "/mcp-0"];
 /// As above, while a local directory is hosted there. Otherwise, it is a name like any other.
 const STATIC_PATH: &str = "/static";
 /// Response headers that cross-origin apps may read, besides those that browsers always allow.
@@ -29,7 +30,7 @@ pub fn build_cors(ant_tp_config: &AntTpConfig) -> Cors {
     let is_static_hosted = !ant_tp_config.static_file_directory.is_empty();
     Cors::default()
         .allowed_origin_fn(move |origin, request| {
-            is_content(&request.uri, is_static_hosted)
+            is_content(request, is_static_hosted)
                 || allowed_origins.iter().any(|allowed| allowed.as_bytes() == origin.as_bytes())
         })
         .allow_any_method()
@@ -40,13 +41,19 @@ pub fn build_cors(ant_tp_config: &AntTpConfig) -> Cors {
         .block_on_origin_mismatch(false)
 }
 
-/// Whether a URI is for content, rather than the API or local files.
-fn is_content(uri: &Uri, is_static_hosted: bool) -> bool {
-    // decoded as the router does, so that an encoded API path can't pass as content
-    let url = Url::new(uri.clone());
+/// Whether a request is for content, rather than a reserved host (e.g. the API) or local files.
+fn is_content(request: &RequestHead, is_static_hosted: bool) -> bool {
+    match reserved_host::of_request(request) {
+        // the OpenAPI document only describes the API, so any app (e.g. the Swagger UI) may read it
+        Some(ReservedHost::RestApi) => return Url::new(request.uri.clone()).path() == reserved_host::OPENAPI_PATH,
+        Some(_) => return false,
+        None => {}
+    }
+    // decoded as the router does, so that an encoded path can't pass as content
+    let url = Url::new(request.uri.clone());
     let path = url.path();
-    let is_in = |base: &str| path.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    !API_PATHS.iter().any(|base| is_in(base)) && !(is_static_hosted && is_in(STATIC_PATH))
+    let is_static = path.strip_prefix(STATIC_PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    !(is_static_hosted && is_static)
 }
 
 /// Parses an origin given on the command line into the form that browsers send, so that it can be
@@ -75,15 +82,14 @@ mod tests {
     const OTHER: &str = "http://other";
     const LISTED: &str = "http://listed:4200";
 
-    async fn call(args: &[&str], method: Method, origin: &str, path: &str) -> ServiceResponse<impl actix_web::body::MessageBody + use<>> {
+    async fn call(args: &[&str], method: Method, origin: &str, uri: &str) -> ServiceResponse<impl actix_web::body::MessageBody + use<>> {
         let all_args = ["anttp", "--cors-allowed-origins", LISTED].iter().chain(args);
         let config = AntTpConfig::try_parse_from(all_args).unwrap();
         let app = init_service(App::new()
             .wrap(build_cors(&config))
-            .route("/anttp-0/chunk", web::to(|| async { HttpResponse::Ok().body("api") }))
-            .default_service(web::to(|| async { HttpResponse::NotFound().body("content") }))
+            .default_service(web::to(|| async { HttpResponse::Ok().body("any") }))
         ).await;
-        let mut request = TestRequest::default().method(method.clone()).uri(path).insert_header((header::ORIGIN, origin));
+        let mut request = TestRequest::default().method(method.clone()).uri(uri).insert_header((header::ORIGIN, origin));
         if method == Method::OPTIONS {
             request = request
                 .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "PUT"))
@@ -98,33 +104,45 @@ mod tests {
 
     #[actix_web::test]
     async fn test_content_is_allowed_for_any_origin() {
-        for path in ["/", "/address/file.txt", "/address/anttp-0/chunk", "/anttp-01", "/static/file.txt"] {
+        for uri in ["/", "/address/file.txt", "http://someapp/chunk", "http://someapp/anttp-0/chunk", "/mcp-0", "/static/file.txt", "http://api.com/", "http://v1.rest.api.evil/"] {
             for method in [Method::GET, Method::OPTIONS] {
-                assert_eq!(allowed_origin(&call(&[], method, OTHER, path).await), Some(OTHER), "{}", path);
+                assert_eq!(allowed_origin(&call(&[], method, OTHER, uri).await), Some(OTHER), "{}", uri);
             }
         }
     }
 
     #[actix_web::test]
-    async fn test_api_is_only_allowed_for_listed_origins() {
-        for path in ["/anttp-0/chunk", "/%61nttp-0/chunk", "/anttp%2D0/chunk", "http://host/anttp-0/chunk", "/anttp-0", "/mcp-0", "/mcp-0/"] {
+    async fn test_reserved_hosts_are_only_allowed_for_listed_origins() {
+        for uri in ["http://v1.rest.api/chunk", "http://V1.Rest.Api:80/chunk", "http://v1.mcp.api/", "http://swagger.anttp/", "http://foo.api/"] {
             for method in [Method::GET, Method::OPTIONS] {
-                assert_eq!(allowed_origin(&call(&[], method.clone(), OTHER, path).await), None, "{}", path);
-                assert_eq!(allowed_origin(&call(&[], method, LISTED, path).await), Some(LISTED), "{}", path);
+                assert_eq!(allowed_origin(&call(&[], method.clone(), OTHER, uri).await), None, "{}", uri);
+                assert_eq!(allowed_origin(&call(&[], method, LISTED, uri).await), Some(LISTED), "{}", uri);
             }
         }
     }
 
     #[actix_web::test]
-    async fn test_encoded_api_path_reaches_the_api() {
-        // if this changes, is_content no longer needs to decode the path
-        assert_eq!(call(&[], Method::GET, OTHER, "/%61nttp-0/chunk").await.status(), StatusCode::OK);
+    async fn test_openapi_document_is_allowed_for_any_origin() {
+        for method in [Method::GET, Method::OPTIONS] {
+            assert_eq!(allowed_origin(&call(&[], method, OTHER, "http://v1.rest.api/api-docs/openapi.json").await), Some(OTHER));
+        }
+        assert_eq!(allowed_origin(&call(&[], Method::GET, OTHER, "http://swagger.anttp/api-docs/openapi.json").await), None);
+        assert_eq!(allowed_origin(&call(&[], Method::GET, OTHER, "http://v1.rest.api/api-docs/openapi.json/x").await), None);
+    }
+
+    #[actix_web::test]
+    async fn test_reserved_host_header_is_only_allowed_for_listed_origins() {
+        let request = TestRequest::get().uri("/chunk").insert_header((header::HOST, "v1.rest.api")).insert_header((header::ORIGIN, OTHER));
+        let config = AntTpConfig::try_parse_from(["anttp"]).unwrap();
+        let app = init_service(App::new().wrap(build_cors(&config)).default_service(web::to(HttpResponse::Ok))).await;
+        assert_eq!(allowed_origin(&call_service(&app, request.to_request()).await), None);
     }
 
     #[actix_web::test]
     async fn test_hosted_static_files_are_only_allowed_for_listed_origins() {
         let args = ["--static-file-directory", "/tmp"];
         assert_eq!(allowed_origin(&call(&args, Method::GET, OTHER, "/static/file.txt").await), None);
+        assert_eq!(allowed_origin(&call(&args, Method::GET, OTHER, "/%73tatic/file.txt").await), None);
         assert_eq!(allowed_origin(&call(&args, Method::GET, LISTED, "/static/file.txt").await), Some(LISTED));
     }
 

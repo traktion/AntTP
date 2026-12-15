@@ -6,7 +6,7 @@ use crate::service::resolver_service::ResolverService;
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/resolve/{name}",
+    path = "/resolve/{name}",
     params(
         ("name" = String, Path, description = "Source name or address"),
     ),

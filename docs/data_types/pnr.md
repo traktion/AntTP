@@ -13,7 +13,7 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST /anttp-0/pnr/mutable
+    Client->>AntTP: POST v1.rest.api/pnr/mutable
     AntTP->>AntTP: Check name is not registered
     AntTP->>Autonomi: Create Chunk (PNR Zone)
     AntTP->>Autonomi: Create Personal Pointer (Personal Key) ⇒ Zone
@@ -21,7 +21,7 @@ sequenceDiagram
     AntTP-->>Client: PNR Zone Info
 ```
 
-An immutable zone (`POST /anttp-0/pnr/immutable`) skips the personal pointer: the public pointer is frozen directly on the zone chunk.
+An immutable zone (`POST v1.rest.api/pnr/immutable`) skips the personal pointer: the public pointer is frozen directly on the zone chunk.
 
 ### Update Zone Flow
 Updating a mutable zone stores the new zone as a chunk and updates the personal pointer to it. Only the owner of the personal pointer can do this; immutable zones cannot be updated.
@@ -32,7 +32,7 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: PUT/PATCH /anttp-0/pnr/{name}
+    Client->>AntTP: PUT/PATCH v1.rest.api/pnr/{name}
     AntTP->>Autonomi: Follow Public Pointer ⇒ Personal Pointer
     AntTP->>Autonomi: Create Chunk (PNR Zone)
     AntTP->>Autonomi: Update Personal Pointer ⇒ Zone
@@ -64,12 +64,12 @@ sequenceDiagram
 ## API Endpoints
 
 ### REST API
-*   `POST /anttp-0/pnr/mutable`: Register a name with a mutable zone.
-*   `POST /anttp-0/pnr/immutable`: Register a name with an immutable zone.
-*   `PUT /anttp-0/pnr/{name}`: Replace the records of a mutable zone.
-*   `PATCH /anttp-0/pnr/{name}`: Add or replace records in a mutable zone.
-*   `PUT /anttp-0/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
-*   `GET /anttp-0/pnr/{name}`: Retrieve the zone for a name.
+*   `POST v1.rest.api/pnr/mutable`: Register a name with a mutable zone.
+*   `POST v1.rest.api/pnr/immutable`: Register a name with an immutable zone.
+*   `PUT v1.rest.api/pnr/{name}`: Replace the records of a mutable zone.
+*   `PATCH v1.rest.api/pnr/{name}`: Add or replace records in a mutable zone.
+*   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
+*   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name.
 
 All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
 

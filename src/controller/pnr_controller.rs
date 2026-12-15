@@ -8,7 +8,7 @@ use crate::service::pnr_service::PnrService;
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/pnr/mutable",
+    path = "/pnr/mutable",
     request_body(
         content = PnrZone
     ),
@@ -34,7 +34,7 @@ pub async fn post_mutable_pnr(
 
 #[utoipa::path(
     post,
-    path = "/anttp-0/pnr/immutable",
+    path = "/pnr/immutable",
     request_body(
         content = PnrZone
     ),
@@ -60,7 +60,7 @@ pub async fn post_immutable_pnr(
 
 #[utoipa::path(
     put,
-    path = "/anttp-0/pnr/{name}",
+    path = "/pnr/{name}",
     params(
         ("name", description = "PNR name"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -90,7 +90,7 @@ pub async fn put_pnr(
 
 #[utoipa::path(
     patch,
-    path = "/anttp-0/pnr/{name}",
+    path = "/pnr/{name}",
     params(
         ("name", description = "PNR name"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -120,7 +120,7 @@ pub async fn patch_pnr(
 
 #[utoipa::path(
     get,
-    path = "/anttp-0/pnr/{name}",
+    path = "/pnr/{name}",
     params(
         ("name", description = "PNR name"),
     ),
@@ -143,7 +143,7 @@ pub async fn get_pnr(
 
 #[utoipa::path(
     put,
-    path = "/anttp-0/pnr/{name}/{record}",
+    path = "/pnr/{name}/{record}",
     params(
         ("name", description = "PNR zone name"),
         ("record", description = "PNR record key"),

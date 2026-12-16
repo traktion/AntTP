@@ -9,7 +9,9 @@
 //! cross-origin: browsers then apply CORS and send `Origin`, and content can't be served with the
 //! API's origin.
 
-use actix_web::dev::RequestHead;
+use actix_web::body::MessageBody;
+use actix_web::dev::{RequestHead, ServiceRequest, ServiceResponse};
+use actix_web::middleware::Next;
 use actix_web::guard::{Guard, GuardContext};
 use actix_web::http::header;
 use actix_web::http::header::ContentType;
@@ -70,8 +72,9 @@ pub fn classify(host: &str) -> Option<ReservedHost> {
 /// Headers like `Forwarded` or `X-Forwarded-Host` are ignored, as an app could set them on a
 /// same-origin request to reach the API as its own origin.
 pub fn of_request(head: &RequestHead) -> Option<ReservedHost> {
+    // the host alone, so that user info (e.g. `u:p@v1.rest.api`) can't hide a reserved name
     let host = match head.uri.authority() {
-        Some(authority) => Some(authority.as_str()),
+        Some(authority) => Some(authority.host()),
         None => head.headers.get(header::HOST).and_then(|value| value.to_str().ok()),
     };
     host.and_then(classify)
@@ -93,6 +96,20 @@ impl Guard for AnyReservedGuard {
     fn check(&self, ctx: &GuardContext<'_>) -> bool {
         of_request(ctx.head()).is_some()
     }
+}
+
+/// Adds `X-Content-Type-Options: nosniff` to responses from reserved hosts, so that browsers never
+/// treat an API response as another type (e.g. data uploaded by an app as HTML or a script).
+///
+/// Content is left alone: its type is guessed from the file extension (`text/html` if there is
+/// none), and sites load scripts and stylesheets by address, which `nosniff` would block.
+pub async fn add_nosniff(request: ServiceRequest, next: Next<impl MessageBody>) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
+    let is_reserved = of_request(request.head()).is_some();
+    let mut response = next.call(request).await?;
+    if is_reserved {
+        response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    }
+    Ok(response)
 }
 
 /// Response for anything on a reserved host that has no route.
@@ -160,6 +177,25 @@ mod tests {
     async fn test_reserved_hosts_never_fall_through_to_content() {
         for uri in ["http://v1.rest.api/missing", "http://v1.rest.api/", "http://foo.api/chunk", "http://x.anttp/"] {
             assert_eq!(call(TestRequest::get().uri(uri)).await, (StatusCode::NOT_FOUND, r#"{"error":"Not found"}"#.to_string()), "{}", uri);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_user_info_does_not_hide_a_reserved_host() {
+        assert_eq!(call(TestRequest::get().uri("http://u:p@v1.rest.api/chunk")).await.1, "api");
+        assert_eq!(call(TestRequest::get().uri("http://u:p@foo.api/")).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn test_nosniff_is_only_added_for_reserved_hosts() {
+        let app = init_service(App::new()
+            .wrap(actix_web::middleware::from_fn(add_nosniff))
+            .default_service(web::to(|| async { "any" }))
+        ).await;
+        let nosniff = |uri: &'static str| TestRequest::get().uri(uri).to_request();
+        for (uri, expected) in [("http://v1.rest.api/chunk", true), ("http://foo.anttp/", true), ("http://someapp/script", false), ("/address", false)] {
+            let response = call_service(&app, nosniff(uri)).await;
+            assert_eq!(response.headers().contains_key(header::X_CONTENT_TYPE_OPTIONS), expected, "{}", uri);
         }
     }
 

@@ -24,7 +24,7 @@ The API is not served on AntTP's own address (e.g. `http://localhost:18888/comma
 
 Every name under the `api` and `anttp` top level domains is reserved for AntTP's own services. These names are never looked up as bookmarks or PNR names, and unknown ones return `404`.
 
-All API responses are JSON or `application/octet-stream`. Every response, from the API or of content, has `X-Content-Type-Options: nosniff`, so browsers never treat it as another type.
+All API responses are JSON or `application/octet-stream`, with `X-Content-Type-Options: nosniff`, so browsers never treat them as another type.
 
 ## Key Features
 

@@ -36,18 +36,21 @@ async fn api_is_not_served_on_old_paths_or_on_anttp_own_address() {
 }
 
 #[tokio::test]
-async fn api_and_content_responses_are_nosniff() {
+async fn only_reserved_host_responses_are_nosniff() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", "data")]).await;
     for url in [
         "http://v1.rest.api/command".to_string(),
         format!("http://v1.rest.api/archive/{}", address),
         "http://foo.api/".to_string(),
-        format!("/{}/data.txt", address),
+        "http://swagger.anttp/".to_string(),
     ] {
         let response = api.get(&url).send().await.unwrap();
         assert_eq!(nosniff(&response), Some("nosniff"), "{}", url);
     }
+    // content types are guessed from the extension, and sites load scripts by address
+    let response = send(api.get(&format!("/{}/data.txt", address)), 200).await;
+    assert_eq!(nosniff(&response), None);
 }
 
 #[tokio::test]

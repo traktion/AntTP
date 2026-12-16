@@ -8,6 +8,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::CachingClient;
+use crate::client::Written;
 use crate::client::command::public_data::create_public_data_command::CreatePublicDataCommand;
 #[double]
 use crate::client::StreamingClient;
@@ -28,9 +29,9 @@ mock! {
             &self,
             data: Bytes,
             store_type: StoreType,
-        ) -> Result<XorName, PublicDataError>;
+        ) -> Result<Written<XorName>, PublicDataError>;
         pub async fn data_get_public(&self, addr: &XorName) -> Result<Bytes, PublicDataError>;
-        pub async fn file_content_upload_public(&self, path: PathBuf, store_type: StoreType) -> Result<XorName, PublicDataError>;
+        pub async fn file_content_upload_public(&self, path: PathBuf, store_type: StoreType) -> Result<Written<XorName>, PublicDataError>;
     }
     impl Clone for PublicDataCachingClient {
         fn clone(&self) -> Self;
@@ -46,13 +47,14 @@ impl PublicDataCachingClient {
         &self,
         data: Bytes,
         store_type: StoreType,
-    ) -> Result<XorName, PublicDataError> {
+    ) -> Result<Written<XorName>, PublicDataError> {
         let (data_address, chunks) = Self::encrypt_public_data(data).await?;
+        let mut command_id = None;
         if store_type == StoreType::Network {
             let command = Box::new(
                 CreatePublicDataCommand::new(self.caching_client.get_client_harness().clone(), data_address, chunks.clone(), self.caching_client.get_queue_store().clone())
             );
-            self.caching_client.send_create_command(command).await?;
+            command_id = Some(self.caching_client.send_create_command(command).await?);
         }
         // only once the write is accepted, so a refused one is not served
         for chunk in &chunks {
@@ -60,7 +62,7 @@ impl PublicDataCachingClient {
             info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
             self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
         }
-        Ok(data_address)
+        Ok(Written::new(data_address, command_id))
     }
 
     /// Encrypts `data` into every chunk needed to read it back, and the address to read it from.
@@ -104,13 +106,9 @@ impl PublicDataCachingClient {
         }
     }
 
-    pub async fn file_content_upload_public(&self, path: PathBuf, store_type: StoreType) -> Result<XorName, PublicDataError> {
+    pub async fn file_content_upload_public(&self, path: PathBuf, store_type: StoreType) -> Result<Written<XorName>, PublicDataError> {
         match tokio::fs::read(path.clone()).await {
-            Ok(vec_data) => {
-                let data = Bytes::from(vec_data);
-                let addr = self.data_put_public(data, store_type).await?;
-                Ok(addr)
-            },
+            Ok(vec_data) => self.data_put_public(Bytes::from(vec_data), store_type).await,
             Err(e) => Err(CreateError::TemporaryStorage(e.to_string()).into())
         }
     }
@@ -157,7 +155,11 @@ mod tests {
         let (client, hybrid_cache) = test_client().await;
         let data = test_blob(size);
 
-        let address = client.data_put_public(data.clone(), store_type).await.unwrap();
+        let is_network = store_type == StoreType::Network;
+        let written = client.data_put_public(data.clone(), store_type).await.unwrap();
+        // only network writes queue a command
+        assert_eq!(written.command_ids.is_empty(), !is_network);
+        let address = written.value;
 
         // root data map is cached under its own address
         let root_data_map: DataMap = rmp_serde::from_slice(&cached(&hybrid_cache, &address).await).unwrap();
@@ -223,11 +225,13 @@ mod tests {
         let sent_commands = sent.clone();
         caching_client.expect_send_create_command().times(1).returning(move |command| {
             sent_commands.lock().unwrap().push(command.properties());
-            Ok(())
+            Ok(9)
         });
         let client = PublicDataCachingClient::new(caching_client, MockStreamingClient::default());
 
-        let address = client.data_put_public(test_blob(3 * MB), StoreType::Network).await.unwrap();
+        let written = client.data_put_public(test_blob(3 * MB), StoreType::Network).await.unwrap();
+        assert_eq!(written.command_ids, vec![9]);
+        let address = written.value;
 
         // 3 content chunks and the root data map, which the address refers to
         let sent = sent.lock().unwrap();

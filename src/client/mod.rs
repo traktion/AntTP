@@ -18,6 +18,20 @@ pub mod hybrid_cache_ext;
 pub mod disk_cache_generation;
 
 pub use caching_client::{CachingClient, MockCachingClient};
+
+/// Something written, with the IDs of the commands queued to send it to the network. There are
+/// none when it is only kept locally (memory or disk).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written<T> {
+    pub value: T,
+    pub command_ids: Vec<u128>,
+}
+
+impl<T> Written<T> {
+    pub fn new(value: T, command_id: Option<u128>) -> Self {
+        Self { value, command_ids: command_id.into_iter().collect() }
+    }
+}
 pub use chunk_caching_client::{ChunkCachingClient, MockChunkCachingClient};
 pub use pointer_caching_client::{PointerCachingClient, MockPointerCachingClient};
 pub use archive_caching_client::{ArchiveCachingClient, MockArchiveCachingClient};

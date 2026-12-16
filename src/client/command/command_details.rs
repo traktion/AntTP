@@ -27,7 +27,7 @@ pub struct CommandDetails {
 }
 
 impl CommandDetails {
-    pub fn new(command: &Box<dyn Command>) -> Self {
+    pub fn new(command: &dyn Command) -> Self {
         let id = command.id();
         let name = command.name();
         let properties = command.properties();
@@ -52,6 +52,11 @@ impl CommandDetails {
     /// Records why the command failed, as the `error` property.
     pub fn set_error(&mut self, error: String) {
         self.properties.insert("error".to_string(), error);
+    }
+
+    /// Whether the command has finished, and will not change again.
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state, CommandState::COMPLETED | CommandState::ABORTED | CommandState::FAILED)
     }
 
     pub fn id(&self) -> u128 {

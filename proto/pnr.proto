@@ -14,6 +14,8 @@ message PnrZone {
   map<string, PnrRecord> records = 2;
   optional string resolver_address = 3;
   optional string personal_address = 4;
+  // IDs of the commands queued to send a write to the network. Empty when reading.
+  repeated string command_ids = 5;
 }
 
 message PnrRecord {

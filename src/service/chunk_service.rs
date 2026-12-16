@@ -20,11 +20,22 @@ pub struct Chunk {
     pub content: Option<String>,
     #[schema(read_only)]
     pub address: Option<String>,
+    /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
+    /// Empty when nothing is sent to the network, and not set when reading.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub command_ids: Option<Vec<String>>,
 }
 
 impl Chunk {
     pub fn new(content: Option<String>, address: Option<String>) -> Self {
-        Chunk { content, address }
+        Chunk { content, address, command_ids: None }
+    }
+
+    /// Adds the IDs of the commands queued to write it.
+    pub fn with_command_ids(mut self, command_ids: &[u128]) -> Self {
+        self.command_ids = Some(crate::service::command_ids(command_ids));
+        self
     }
 }
 
@@ -57,9 +68,9 @@ impl ChunkService {
 
     pub async fn create_chunk_raw(&self, chunk: DataChunk, store_type: StoreType) -> Result<Chunk, ChunkError> {
         info!("Create chunk at address [{}]", hex::encode(chunk.address));
-        let chunk_address = self.chunk_caching_client.chunk_put(&chunk, store_type).await?;
-        info!("Queued command to create chunk at [{}]", hex::encode(chunk_address));
-        Ok(Chunk::new(None, Some(chunk_address.encode_hex())))
+        let written = self.chunk_caching_client.chunk_put(&chunk, store_type).await?;
+        info!("Queued command to create chunk at [{}]", hex::encode(written.value));
+        Ok(Chunk::new(None, Some(written.value.encode_hex())).with_command_ids(&written.command_ids))
     }
 
     pub async fn get_chunk_binary(&self, address: String) -> Result<DataChunk, ChunkError> {
@@ -102,6 +113,7 @@ mod tests {
     use super::*;
     use mockall::predicate::*;
     use crate::client::MockChunkCachingClient;
+    use crate::client::Written;
     use crate::service::resolver_service::MockResolverService;
 
     fn create_test_service(mock_client: MockChunkCachingClient, mock_resolver: MockResolverService) -> ChunkService {
@@ -119,7 +131,7 @@ mod tests {
             .expect_chunk_put()
             .with(always(), eq(store_type.clone()))
             .times(1)
-            .returning(|_, _| Ok(XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap()));
+            .returning(|_, _| Ok(Written::new(XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(), Some(5))));
 
         let service = create_test_service(mock_client, mock_resolver);
         let result = service.create_chunk_binary(bytes, store_type).await;
@@ -127,6 +139,7 @@ mod tests {
         assert!(result.is_ok());
         let chunk = result.unwrap();
         assert_eq!(chunk.address, Some("0000000000000000000000000000000000000000000000000000000000000000".to_string()));
+        assert_eq!(chunk.command_ids, Some(vec!["5".to_string()]));
     }
 
     #[tokio::test]
@@ -141,7 +154,7 @@ mod tests {
             .expect_chunk_put()
             .with(always(), eq(store_type.clone()))
             .times(1)
-            .returning(|_, _| Ok(XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap()));
+            .returning(|_, _| Ok(Written::new(XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(), Some(5))));
 
         let service = create_test_service(mock_client, mock_resolver);
         let result = service.create_chunk(chunk_input, store_type).await;
@@ -149,6 +162,7 @@ mod tests {
         assert!(result.is_ok());
         let chunk = result.unwrap();
         assert_eq!(chunk.address, Some("0000000000000000000000000000000000000000000000000000000000000000".to_string()));
+        assert_eq!(chunk.command_ids, Some(vec!["5".to_string()]));
     }
 
     #[tokio::test]
@@ -331,5 +345,21 @@ mod tests {
             ChunkError::GetError(GetError::BadAddress(_)) => (),
             _ => panic!("Expected BadAddress error"),
         }
+    }
+
+    #[test]
+    fn test_command_ids_are_only_returned_by_writes() {
+        // reads have none
+        let read = serde_json::to_value(Chunk::new(None, Some("ab".to_string()))).unwrap();
+        assert!(read.get("command_ids").is_none());
+        // writes kept locally have an empty list
+        let local = serde_json::to_value(Chunk::new(None, Some("ab".to_string())).with_command_ids(&[])).unwrap();
+        assert_eq!(local["command_ids"], serde_json::json!([]));
+        // IDs are strings, as they do not fit in a JavaScript number
+        let queued = serde_json::to_value(Chunk::new(None, Some("ab".to_string())).with_command_ids(&[u128::MAX])).unwrap();
+        assert_eq!(queued["command_ids"], serde_json::json!([u128::MAX.to_string()]));
+        // clients cannot send them
+        let request: Chunk = serde_json::from_str(r#"{"content": "YQ==", "command_ids": ["1"]}"#).unwrap();
+        assert_eq!(request.command_ids, None);
     }
 }

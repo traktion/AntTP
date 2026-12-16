@@ -27,6 +27,12 @@ use crate::model::pnr::PnrRecord;
 use std::collections::HashMap;
 use saorsa_pqc::api::sig::{ml_dsa_65, MlDsaPublicKey, MlDsaSecretKey, MlDsaVariant};
 
+/// IDs of queued commands, as returned to clients. They are strings, as a `u128` does not fit in a
+/// JavaScript number.
+pub fn command_ids(ids: &[u128]) -> Vec<String> {
+    ids.iter().map(u128::to_string).collect()
+}
+
 pub fn get_secret_key(ant_tp_config: &AntTpConfig, data_key: DataKey) -> Result<MlDsaSecretKey, CreateError> {
     match data_key {
         DataKey::Resolver => ant_tp_config.get_resolver_private_key(),

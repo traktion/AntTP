@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use crate::client::cache_item::CacheItem;
 #[double]
 use crate::client::CachingClient;
+use crate::client::Written;
 use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::command::Command;
@@ -38,21 +39,21 @@ mock! {
             owner: &MlDsaPublicKey,
             target: PointerTarget,
             store_type: StoreType,
-        ) -> Result<Pointer, PointerError>;
+        ) -> Result<Written<Pointer>, PointerError>;
         pub async fn pointer_update(
             &self,
             secret_key: &MlDsaSecretKey,
             owner: &MlDsaPublicKey,
             target: PointerTarget,
             store_type: StoreType,
-        ) -> Result<Pointer, PointerError>;
+        ) -> Result<Written<Pointer>, PointerError>;
         pub async fn pointer_finalize(
             &self,
             secret_key: &MlDsaSecretKey,
             owner: &MlDsaPublicKey,
             target: PointerTarget,
             store_type: StoreType,
-        ) -> Result<Pointer, PointerError>;
+        ) -> Result<Written<Pointer>, PointerError>;
         pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError>;
         pub async fn pointer_get_cached(&self, address: &XorName) -> Result<Option<Pointer>, PointerError>;
         pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError>;
@@ -70,9 +71,9 @@ impl PointerCachingClient {
     /// Runs `write` while holding the write lock of the pointer at `address`. It is not stopped part
     /// way if the caller goes away (e.g. the client disconnects), as the pointer could then be
     /// queued but not cached, or overtaken by the next write.
-    async fn write_in_order<F>(&self, address: XorName, write: impl FnOnce(Self) -> F) -> Result<Pointer, PointerError>
+    async fn write_in_order<F>(&self, address: XorName, write: impl FnOnce(Self) -> F) -> Result<Written<Pointer>, PointerError>
     where
-        F: Future<Output = Result<Pointer, PointerError>> + Send + 'static,
+        F: Future<Output = Result<Written<Pointer>, PointerError>> + Send + 'static,
     {
         let locks = self.write_locks.clone();
         let write = write(self.clone());
@@ -90,21 +91,22 @@ impl PointerCachingClient {
         owner: &MlDsaPublicKey,
         target: PointerTarget,
         store_type: StoreType,
-    ) -> Result<Pointer, PointerError> {
+    ) -> Result<Written<Pointer>, PointerError> {
         let (secret_key, owner) = (secret_key.clone(), owner.clone());
         self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
             let pointer = Pointer::create(&secret_key, &owner, target)
                 .map_err(|e| CreateError::InvalidData(format!("cannot sign pointer: {}", e)))?;
 
+            let mut command_id = None;
             if store_type == StoreType::Network {
                 let command = Box::new(
                     CreatePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
                 );
-                client.caching_client.send_create_command(command).await?;
+                command_id = Some(client.caching_client.send_create_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
             client.cache_pointer(&pointer, &store_type);
-            Ok(pointer)
+            Ok(Written::new(pointer, command_id))
         }).await
     }
 
@@ -117,7 +119,7 @@ impl PointerCachingClient {
         owner: &MlDsaPublicKey,
         target: PointerTarget,
         store_type: StoreType,
-    ) -> Result<Pointer, PointerError> {
+    ) -> Result<Written<Pointer>, PointerError> {
         let (secret_key, owner) = (secret_key.clone(), owner.clone());
         self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
             let address = ant_core::data::pointer_address(&owner);
@@ -128,15 +130,16 @@ impl PointerCachingClient {
                     .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer: {}", e)))?,
             };
 
+            let mut command_id = None;
             if store_type == StoreType::Network {
                 let command = Box::new(
                     UpdatePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
                 );
-                client.caching_client.send_update_command(command).await?;
+                command_id = Some(client.caching_client.send_update_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
             client.cache_pointer(&pointer, &store_type);
-            Ok(pointer)
+            Ok(Written::new(pointer, command_id))
         }).await
     }
 
@@ -150,7 +153,7 @@ impl PointerCachingClient {
         owner: &MlDsaPublicKey,
         target: PointerTarget,
         store_type: StoreType,
-    ) -> Result<Pointer, PointerError> {
+    ) -> Result<Written<Pointer>, PointerError> {
         let (secret_key, owner) = (secret_key.clone(), owner.clone());
         self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
             let address = ant_core::data::pointer_address(&owner);
@@ -161,15 +164,16 @@ impl PointerCachingClient {
             let pointer = Pointer::sign(&secret_key, &owner, FINAL_COUNTER, target)
                 .map_err(|e| UpdateError::InvalidData(format!("cannot sign final pointer: {}", e)))?;
 
+            let mut command_id = None;
             if store_type == StoreType::Network {
                 let command = Box::new(
                     FinalizePointerCommand::new(client.caching_client.get_client_harness().clone(), secret_key, &pointer, client.caching_client.get_queue_store().clone())
                 );
-                client.caching_client.send_update_command(command).await?;
+                command_id = Some(client.caching_client.send_update_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
             client.cache_pointer(&pointer, &store_type);
-            Ok(pointer)
+            Ok(Written::new(pointer, command_id))
         }).await
     }
 
@@ -335,7 +339,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
             targets.lock().unwrap().push(command.properties()["target"].clone());
-            Ok(())
+            Ok(command.id())
         });
         client.expect_clone().returning(move || caching_client_with(cache.clone(), queued.clone(), refuse, store.clone()));
         client
@@ -385,8 +389,10 @@ mod tests {
             pointers.push(write.await.unwrap());
         }
 
-        pointers.sort_by_key(|pointer| pointer.counter());
-        let signed: Vec<(u64, String)> = pointers.iter().map(|pointer| (pointer.counter(), hex::encode(pointer.target().address))).collect();
+        // each network write returns the command that was queued for it
+        assert!(pointers.iter().all(|written| written.command_ids.len() == 1));
+        pointers.sort_by_key(|written| written.value.counter());
+        let signed: Vec<(u64, String)> = pointers.iter().map(|written| (written.value.counter(), hex::encode(written.value.target().address))).collect();
         let expected: Vec<(u64, String)> = (1..=8).zip(queued.lock().unwrap().iter().cloned()).collect();
         assert_eq!(signed, expected, "each write must follow on from the one queued before it");
         let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();

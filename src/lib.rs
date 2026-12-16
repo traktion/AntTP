@@ -32,7 +32,6 @@ use async_job::Runner;
 use evmlib::Network::{ArbitrumOne, ArbitrumSepoliaTest};
 use evmlib::wallet::Wallet;
 use foyer::{BlockEngineConfig, Compression, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder, HybridCachePolicy, LfuConfig, PsyncIoEngineConfig, RecoverMode};
-use indexmap::IndexMap;
 use mockall_double::double;
 use rmcp_actix_web::transport::{StreamableHttpService};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -62,7 +61,7 @@ use client::command::executor::Executor;
 use client::command::resume::{saved_commands, wait_until_ready};
 /*use crate::client::command::access_checker::update_access_checker_command::UpdateAccessCheckerCommand;
 use crate::client::command::bookmark_resolver::update_bookmark_resolver_command::UpdateBookmarkResolverCommand;*/
-use crate::client::command::command_details::CommandDetails;
+use crate::client::command::registry::CommandRegistry;
 /*#[double]
 use crate::service::access_checker::AccessChecker;
 #[double]
@@ -109,6 +108,8 @@ static TONIC_SERVER_SHUTDOWN_TX: Lazy<Mutex<Option<oneshot::Sender<()>>>> = Lazy
 
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
+/// Finished commands kept in the history, for each slot of the command buffer.
+const COMMAND_HISTORY_PER_SLOT: usize = 128;
 
 /// OpenAPI document of the REST API.
 #[derive(OpenApi)]
@@ -245,7 +246,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
 
-    let command_status_data = Data::new(Mutex::new(IndexMap::<u128, CommandDetails>::with_capacity(ant_tp_config.command_buffer_size * 2)));
+    let command_registry = Arc::new(CommandRegistry::new(ant_tp_config.command_buffer_size.saturating_mul(COMMAND_HISTORY_PER_SLOT)));
     let mut saved_commands = saved_commands(&client_harness_data, &queue_store);
     if !saved_commands.is_empty() && wallet_private_key.is_empty() {
         // they would fail for good without a wallet
@@ -256,11 +257,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         info!("Resuming [{}] network writes from an earlier run once connected", saved_commands.len());
         queue_store.resuming.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let command_executor = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_status_data.clone(),
-        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone())).await;
-    let command_executor_data = Data::new(command_executor.clone());
+    let command_queue = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_registry.clone(),
+        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone()));
 
-    let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), command_executor_data.clone(), queue_store);
+    let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), Data::new(command_queue), queue_store);
     let caching_client_data = Data::new(caching_client.clone());
 
     let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
@@ -286,7 +286,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
 
     // define services
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
-    let command_service_data = Data::new(CommandService::new(command_status_data.clone()));
+    let command_service_data = Data::new(CommandService::new(command_registry));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
@@ -419,7 +419,6 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(streaming_client_data.clone())
             .app_data(evm_wallet_data.clone())
             .app_data(hybrid_cache_data.clone())
-            .app_data(command_status_data.clone())
             //.app_data(access_checker_data.clone())
             //.app_data(bookmark_resolver_data.clone())
             .app_data(pointer_name_resolver_data.clone())

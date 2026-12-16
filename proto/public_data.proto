@@ -18,6 +18,8 @@ message CreatePublicDataRequest {
 
 message PublicDataResponse {
   string address = 1;
+  // IDs of the commands queued to send a write to the network. Empty when reading.
+  repeated string command_ids = 2;
 }
 
 message GetPublicDataRequest {

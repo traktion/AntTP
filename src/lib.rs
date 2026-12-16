@@ -17,7 +17,6 @@ use actix_multipart::form::MultipartFormConfig;
 use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
 use actix_web::{middleware, middleware::Logger, web, App, HttpResponse, HttpServer, Scope};
-use actix_web::http::header;
 /*use ant_evm::EvmNetwork::{ArbitrumOne, ArbitrumSepoliaTest};
 use ant_core::data::Wallet;
 use autonomi::Network;*/
@@ -379,8 +378,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         let mut app = App::new()
             .wrap(middleware::Compress::default()) // enable compression
             .wrap(cors::build_cors(&actix_config))
-            // stops browsers from treating API responses, or content, as another type
-            .wrap(middleware::DefaultHeaders::new().add((header::X_CONTENT_TYPE_OPTIONS, "nosniff")))
+            .wrap(middleware::from_fn(reserved_host::add_nosniff))
             .wrap(Logger::default())
             .route(
                 "",

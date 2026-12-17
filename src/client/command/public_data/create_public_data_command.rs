@@ -68,6 +68,11 @@ impl UploadProgress {
         Self { pending: chunks, failures: vec![] }
     }
 
+    /// How many of the upload's `total` chunks are stored: those neither still to send nor failed.
+    fn stored(&self, total: usize) -> usize {
+        total - self.pending.len() - self.failures.len()
+    }
+
     /// Records the outcome of sending each pending chunk, in order. Returns a recoverable error
     /// while chunks are left to retry, then an unresolved one if any chunk was paid for but not
     /// stored, or an unrecoverable one if any failed for good.
@@ -122,8 +127,10 @@ const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 impl Command for CreatePublicDataCommand {
     async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         let data_address_hex = hex::encode(self.data_address);
-        let addresses = self.progress.lock().unwrap().pending.clone();
-        let stored_before = self.chunk_count - addresses.len();
+        let (addresses, stored_before) = {
+            let progress = self.progress.lock().unwrap();
+            (progress.pending.clone(), progress.stored(self.chunk_count))
+        };
         ctx.progress(stored_before, self.chunk_count);
         // all read before any is sent, so that they are gathered into full batches, and nothing is
         // paid for if one cannot be read, as the data would be of no use without it
@@ -313,6 +320,16 @@ mod tests {
         let outcomes = counting.await.unwrap();
         assert!(outcomes[0].is_err() && outcomes[1].is_ok());
         assert_eq!(progress(), Some((2, 3)));
+    }
+
+    #[test]
+    fn test_failed_chunks_are_not_counted_as_stored() {
+        let mut progress = UploadProgress::new((1..=4).map(|byte| chunk(byte).address).collect());
+        assert_eq!(progress.stored(4), 0);
+        let _ = progress.settle(vec![Ok(()), unrecoverable(), recoverable(), recoverable()]);
+        assert_eq!(progress.stored(4), 1);
+        let _ = progress.settle(vec![Ok(()), Ok(())]);
+        assert_eq!(progress.stored(4), 3);
     }
 
     #[test]

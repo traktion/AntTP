@@ -85,12 +85,12 @@ async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
     }
 }
 
-/// One line of progress: the number of commands in each state, and which are running.
+/// One line of progress: the number of commands in each state, and which are running, at what stage.
 fn progress(elapsed: Duration, commands: &[Value]) -> String {
     let count = |state: &str| commands.iter().filter(|c| c["state"] == state).count();
-    let running: Vec<&str> = commands.iter()
+    let running: Vec<String> = commands.iter()
         .filter(|c| c["state"] == "RUNNING")
-        .map(|c| c["name"].as_str().unwrap_or("?"))
+        .map(|c| format!("{}: {}", c["name"].as_str().unwrap_or("?"), c["stage"].as_str().unwrap_or("?")))
         .collect();
     format!("[{:>4}s] commands: {} waiting, {} running {:?}, {} completed, {} aborted, {} failed",
         elapsed.as_secs(), count("WAITING"), count("RUNNING"), running, count("COMPLETED"), count("ABORTED"), count("FAILED"))
@@ -276,6 +276,12 @@ async fn publish_types_on_their_own_lanes() {
     assert_eq!(named("FinalizePointerCommand").len(), 2, "expected 2 PNR resolver transfers: {:?}", commands);
 
     let large_upload = uploads[0];
+    // the upload's chunks were all stored, in batches, on the bulk queue
+    assert_eq!(large_upload["queue"]["type"], "BULK", "{:?}", large_upload);
+    let chunks = &large_upload["payload"]["chunks"];
+    assert_eq!((&large_upload["progress"]["stored"], &large_upload["progress"]["total"]), (chunks, chunks), "{:?}", large_upload);
+    assert!(!large_upload["batch_ids"].as_array().unwrap().is_empty(), "{:?}", large_upload);
+    assert!(named("CreateChunkCommand").iter().all(|c| c["queue"]["type"] == "UNORDERED"), "{:?}", commands);
     let finished_alongside = commands.iter()
         .filter(|c| c["name"] != "CreatePublicDataCommand"
             && millis(c, "waiting_at") > millis(large_upload, "waiting_at")
@@ -287,7 +293,7 @@ async fn publish_types_on_their_own_lanes() {
 
     // the pointer update ran after its creation
     let pointer_commands: Vec<&Value> = commands.iter().copied()
-        .filter(|c| c["properties"].as_array().unwrap().iter().any(|p| p["value"] == pointer))
+        .filter(|c| c["payload"]["address"] == pointer)
         .collect();
     assert_eq!(pointer_commands.len(), 2, "{:?}", pointer_commands);
     assert!(millis(pointer_commands[1], "running_at") >= millis(pointer_commands[0], "terminated_at"), "{:?}", pointer_commands);

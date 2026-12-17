@@ -3,12 +3,12 @@ use std::sync::Arc;
 use actix_web::web::Data;
 use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerFinality, PointerTargetKind};
 use async_trait::async_trait;
-use indexmap::IndexMap;
 use log::info;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::{Command, CommandContext, CommandLane};
+use crate::client::command::command_details::CommandPayload;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore, SavedCommand, SavedPointer};
 
@@ -97,7 +97,7 @@ fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer
 
 #[async_trait]
 impl Command for ResumePointerCommand {
-    async fn execute(&self) -> Result<(), CommandError> {
+    async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         let client = self.client_harness.get_ref().lock().await.get_client().await
             .map_err(CommandError::before_payment)?;
         let address_hex = hex::encode(self.record.address());
@@ -105,7 +105,7 @@ impl Command for ResumePointerCommand {
             info!("pointer at address [{}] was stored before", address_hex);
             return Ok(());
         }
-        self.write.put(&client, || async { Ok(self.record.clone()) }).await?;
+        self.write.put(ctx, &client, || async { Ok(self.record.clone()) }).await?;
         info!("pointer at address [{}] stored successfully after a restart", address_hex);
         Ok(())
     }
@@ -144,11 +144,12 @@ impl Command for ResumePointerCommand {
         }.to_string()
     }
 
-    fn properties(&self) -> IndexMap<String, String> {
-        let mut properties = IndexMap::new();
-        properties.insert("address".to_string(), hex::encode(self.record.address()));
-        properties.insert("target".to_string(), hex::encode(self.record.target().address));
-        properties
+    fn payload(&self) -> CommandPayload {
+        CommandPayload {
+            address: Some(hex::encode(self.record.address())),
+            target: Some(hex::encode(self.record.target().address)),
+            ..Default::default()
+        }
     }
 }
 

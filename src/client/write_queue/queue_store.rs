@@ -35,8 +35,10 @@ pub struct SavedCommand {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SavedWrite {
-    Chunk { address: XorName },
-    PublicData { address: XorName, chunks: Vec<XorName> },
+    /// `size` is the chunk's size in bytes. Writes saved before it was added have 0.
+    Chunk { address: XorName, #[serde(default)] size: u64 },
+    /// `size` is the size of every chunk, in bytes. Writes saved before it was added have 0.
+    PublicData { address: XorName, chunks: Vec<XorName>, #[serde(default)] size: u64 },
     Pointer(SavedPointer),
 }
 
@@ -92,7 +94,7 @@ impl SavedCommand {
 
     fn chunks(&self) -> Vec<XorName> {
         match &self.write {
-            SavedWrite::Chunk { address } => vec![*address],
+            SavedWrite::Chunk { address, .. } => vec![*address],
             SavedWrite::PublicData { chunks, .. } => chunks.clone(),
             SavedWrite::Pointer(_) => vec![],
         }
@@ -629,7 +631,7 @@ mod tests {
 
     fn upload(id: u128, chunks: &[DataChunk]) -> SavedCommand {
         let addresses = chunks.iter().map(|chunk| chunk.address).collect();
-        SavedCommand::new(id, SavedWrite::PublicData { address: chunks[0].address, chunks: addresses })
+        SavedCommand::new(id, SavedWrite::PublicData { address: chunks[0].address, chunks: addresses, size: 0 })
     }
 
     fn files(store: &QueueStore, kind: &str) -> usize {
@@ -640,7 +642,7 @@ mod tests {
     fn test_saved_command_survives_reopening() {
         let directory = tempfile::tempdir().unwrap();
         let first = upload(1, &[chunk(1), chunk(2)]);
-        let second = SavedCommand::new(2, SavedWrite::Chunk { address: chunk(3).address });
+        let second = SavedCommand::new(2, SavedWrite::Chunk { address: chunk(3).address, size: 8 });
         {
             let store = open(&directory);
             store.add_command(&first, &[chunk(1), chunk(2)]).unwrap();

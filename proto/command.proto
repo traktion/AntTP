@@ -8,19 +8,103 @@ service CommandService {
 
 message GetCommandsRequest {}
 
+enum CommandState {
+  STATE_UNSPECIFIED = 0;
+  WAITING = 1;
+  RUNNING = 2;
+  COMPLETED = 3;
+  ABORTED = 4;
+  FAILED = 5;
+}
+
+// What a command is doing, in more detail than its state. Unspecified when it is completed or failed.
+enum Stage {
+  STAGE_UNSPECIFIED = 0;
+  // Waiting: restored from disk, and waiting for a network connection.
+  OFFLINE = 1;
+  // Waiting for its turn in its queue.
+  QUEUED = 2;
+  // Waiting at the front of its queue for the commands in blocked_by.
+  BLOCKED = 3;
+  // Running, with no more detail.
+  EXECUTING = 4;
+  // Running: chunks are waiting to join a payment batch.
+  BATCHING = 5;
+  // Running: getting prices.
+  QUOTING = 6;
+  // Running: waiting for the wallet, or for the payment to confirm.
+  PAYING = 7;
+  // Running: following up a payment with an unclear outcome.
+  CHECKING_PAYMENT = 8;
+  // Running: paid for, and being sent to the network.
+  STORING = 9;
+  // Running: waiting to try again after a recoverable error.
+  RETRYING = 10;
+  // Aborted, as it was identical to the last successful command on its queue.
+  DUPLICATE = 11;
+}
+
+enum QueueType {
+  QUEUE_TYPE_UNSPECIFIED = 0;
+  BULK = 1;
+  KEYED = 2;
+  UNORDERED = 3;
+}
+
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  RECOVERABLE = 1;
+  UNRECOVERABLE = 2;
+  UNRESOLVED = 3;
+}
+
 message Command {
   string id = 1;
   string name = 2;
-  repeated Property properties = 3;
-  string state = 4;
-  uint64 waiting_at = 5;
-  optional uint64 running_at = 6;
-  optional uint64 terminated_at = 7;
+  CommandState state = 3;
+  Stage stage = 4;
+  Queue queue = 5;
+  // IDs of the commands it is waiting for.
+  repeated string blocked_by = 6;
+  uint32 attempt = 7;
+  uint32 max_attempts = 8;
+  optional uint64 next_attempt_at = 9;
+  // Also set while retrying.
+  Error error = 10;
+  // Resumed from disk after a restart.
+  bool restored = 11;
+  Payload payload = 12;
+  Progress progress = 13;
+  // The payment batches its chunks were paid in, in the order they joined.
+  repeated string batch_ids = 14;
+  // Times are in milliseconds since the Unix epoch.
+  uint64 waiting_at = 15;
+  optional uint64 running_at = 16;
+  optional uint64 terminated_at = 17;
+  uint64 updated_at = 18;
 }
 
-message Property {
-  string name = 1;
-  string value = 2;
+message Queue {
+  QueueType type = 1;
+  uint32 lane = 2;
+}
+
+message Error {
+  ErrorKind kind = 1;
+  string message = 2;
+  uint64 at = 3;
+}
+
+message Payload {
+  optional string address = 1;
+  optional string target = 2;
+  optional uint64 size = 3;
+  optional uint64 chunks = 4;
+}
+
+message Progress {
+  uint64 stored = 1;
+  uint64 total = 2;
 }
 
 message CommandList {

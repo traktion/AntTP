@@ -3,14 +3,14 @@ use actix_web::web::Data;
 use ant_core::data::{Pointer, XorName};
 use async_trait::async_trait;
 use foyer::HybridCache;
-use indexmap::IndexMap;
 use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::cache_item::CacheItem;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::{Command, CommandContext, CommandLane};
+use crate::client::command::command_details::CommandPayload;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::write_queue::queue_store::QueueStore;
 
@@ -64,7 +64,7 @@ const STRUCT_NAME: &'static str = "GetPointerCommand";
 
 #[async_trait]
 impl Command for GetPointerCommand {
-    async fn execute(&self) -> Result<(), CommandError> {
+    async fn execute(&self, _: &CommandContext) -> Result<(), CommandError> {
         let client = self.client_harness.get_ref().lock().await.get_client().await
             .map_err(CommandError::before_payment)?;
         let pointer_address_hex = hex::encode(self.pointer_address);
@@ -103,10 +103,8 @@ impl Command for GetPointerCommand {
         STRUCT_NAME.to_string()
     }
 
-    fn properties(&self) -> IndexMap<String, String> {
-        let mut properties = IndexMap::new();
-        properties.insert("pointer_address".to_string(), hex::encode(self.pointer_address));
-        properties
+    fn payload(&self) -> CommandPayload {
+        CommandPayload { address: Some(hex::encode(self.pointer_address)), ..Default::default() }
     }
 }
 

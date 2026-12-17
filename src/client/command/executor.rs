@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,9 +6,9 @@ use log::{error, warn};
 use tokio::sync::mpsc::{channel, Receiver};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::sleep;
-use crate::client::command::{Command, CommandLane};
-use crate::client::command::command_details::CommandState;
-use crate::client::command::command_details::CommandState::{ABORTED, COMPLETED, FAILED, RUNNING};
+use crate::client::command::{Command, CommandContext, CommandLane};
+use crate::client::command::command_details::{now, CommandQueuePosition, CommandState, QueueType, Stage, MAX_ATTEMPTS};
+use crate::client::command::command_details::CommandState::{ABORTED, COMPLETED, RUNNING};
 use crate::client::command::error::CommandError;
 use crate::client::command::queue::CommandQueue;
 use crate::client::command::registry::CommandRegistry;
@@ -28,11 +28,11 @@ struct QueuedCommand {
     pending: Option<PendingKey>,
 }
 
-/// Tracks the commands sent but not yet finished for each key, so a command can wait for
-/// those it depends on.
+/// Tracks the commands sent but not yet finished for each key, by sequence number, so a command
+/// can wait for those it depends on.
 #[derive(Default)]
 struct PendingKeys {
-    pending: std::sync::Mutex<HashMap<Vec<u8>, BTreeSet<u64>>>,
+    pending: std::sync::Mutex<HashMap<Vec<u8>, BTreeMap<u64, u128>>>,
     finished: Notify,
 }
 
@@ -71,10 +71,13 @@ impl Unfinished {
         Self { registry: registry.clone(), command_id: Some(command_id), lane_name }
     }
 
-    /// Records the command's final state; it is no longer failed on drop.
-    fn finish(mut self, state: CommandState, error: Option<String>) {
+    /// Records the command's final state, with the error if it failed; it is no longer failed on drop.
+    fn finish(mut self, state: CommandState, error: Option<CommandError>) {
         if let Some(command_id) = self.command_id.take() {
-            self.registry.set_state(command_id, state, error);
+            match error {
+                Some(error) => self.registry.fail(command_id, &error),
+                None => self.registry.set_state(command_id, state),
+            }
         }
     }
 }
@@ -83,7 +86,7 @@ impl Drop for Unfinished {
     fn drop(&mut self) {
         if let Some(command_id) = self.command_id.take() {
             error!("{} stopped before command [{}] finished", self.lane_name, command_id);
-            self.registry.set_state(command_id, FAILED, Some(format!("{} stopped before the command finished", self.lane_name)));
+            self.registry.fail(command_id, &CommandError::Unrecoverable(format!("{} stopped before the command finished", self.lane_name)));
         }
     }
 }
@@ -108,36 +111,48 @@ impl Drop for LaneReceiver {
         self.receiver.close();
         while let Ok(QueuedCommand { command, .. }) = self.receiver.try_recv() {
             error!("{} has stopped: dropping command [{}]", self.lane_name, command.id());
-            self.registry.set_state(command.id(), FAILED, Some(format!("{} has stopped", self.lane_name)));
+            self.registry.fail(command.id(), &CommandError::Unrecoverable(format!("{} has stopped", self.lane_name)));
         }
     }
 }
 
 impl PendingKeys {
     /// Marks the key of a keyed lane as pending. Other lanes have no key to wait for.
-    fn add(self: &Arc<Self>, lane: &CommandLane, sequence: u64) -> Option<PendingKey> {
+    fn add(self: &Arc<Self>, lane: &CommandLane, sequence: u64, command_id: u128) -> Option<PendingKey> {
         let CommandLane::Keyed(key) = lane else { return None };
-        self.pending.lock().unwrap().entry(key.clone()).or_default().insert(sequence);
+        self.pending.lock().unwrap().entry(key.clone()).or_default().insert(sequence, command_id);
         Some(PendingKey { keys: self.clone(), key: key.clone(), sequence })
     }
 
-    fn has_earlier(&self, keys: &[Vec<u8>], sequence: u64) -> bool {
+    /// The IDs of the commands with one of `keys` that were sent before `sequence` and are pending.
+    fn earlier(&self, keys: &[Vec<u8>], sequence: u64) -> Vec<u128> {
         let pending = self.pending.lock().unwrap();
-        keys.iter().any(|key| pending.get(key)
-            .and_then(|sequences| sequences.first())
-            .is_some_and(|first| *first < sequence))
+        keys.iter()
+            .filter_map(|key| pending.get(key))
+            .flat_map(|commands| commands.range(..sequence).map(|(_, command_id)| *command_id))
+            .collect()
     }
 
-    /// Waits until no command with one of `keys` that was sent before `sequence` is pending.
-    /// Only earlier commands are waited for, and every command finishes in the end (following up
-    /// an unclear payment has its own time limit), so this cannot deadlock.
-    async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64) {
+    /// Waits until no command with one of `keys` that was sent before `sequence` is pending,
+    /// showing the command as blocked by them meanwhile. Only earlier commands are waited for, and
+    /// every command finishes in the end (following up an unclear payment has its own time limit),
+    /// so this cannot deadlock.
+    async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64, registry: &CommandRegistry, command_id: u128) {
+        let mut shown = vec![];
         loop {
             let finished = self.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            if !self.has_earlier(keys, sequence) {
+            let earlier = self.earlier(keys, sequence);
+            if earlier.is_empty() {
                 return;
+            }
+            if earlier != shown {
+                registry.update(command_id, |details| {
+                    details.set_stage(Stage::Blocked);
+                    details.set_blocked_by(earlier.clone());
+                });
+                shown = earlier;
             }
             finished.await;
         }
@@ -175,13 +190,18 @@ impl Executor {
         // so they can be looked up while they wait for room here
         let (command_queue_sender, mut command_queue_receiver) = channel::<Box<dyn Command>>(buffer_size);
         for command in &resumed {
-            registry.register(command.as_ref());
+            registry.register(command.as_ref(), Self::queue_position(&command.lane(), lane_count), true);
         }
-        let command_queue = CommandQueue::new(command_queue_sender, registry.clone());
+        let command_queue = CommandQueue::new(command_queue_sender, registry.clone(), lane_count);
         tokio::spawn(async move {
             let mut sequence = 0u64;
             if !resumed.is_empty() {
                 ready.await;
+                for command in &resumed {
+                    registry.update(command.id(), |details| if details.stage() == Some(Stage::Offline) {
+                        details.set_stage(Stage::Queued);
+                    });
+                }
             }
             let mut resumed = resumed.into_iter();
             loop {
@@ -199,22 +219,32 @@ impl Executor {
                     let command_id = command.id();
                     if unordered_sender.send(QueuedCommand { sequence, command, pending: None }).await.is_err() {
                         error!("unordered command lane has stopped: dropping command [{}]", command_id);
-                        registry.set_state(command_id, FAILED, Some("unordered command lane has stopped".to_string()));
+                        registry.fail(command_id, &CommandError::Unrecoverable("unordered command lane has stopped".to_string()));
                     }
                     continue;
                 }
                 let lane_index = Self::lane_index(&lane, lane_count);
-                let pending = pending_keys.add(&lane, sequence);
                 let command_id = command.id();
+                let pending = pending_keys.add(&lane, sequence, command_id);
                 if lane_senders[lane_index].send(QueuedCommand { sequence, command, pending }).await.is_err() {
                     error!("command lane [{}] has stopped: dropping command [{}]", lane_index, command_id);
                     // listed as finished, or it would be kept as unfinished for good
-                    registry.set_state(command_id, FAILED, Some(format!("command lane [{}] has stopped", lane_index)));
+                    registry.fail(command_id, &CommandError::Unrecoverable(format!("command lane [{}] has stopped", lane_index)));
                 }
             }
         });
 
         command_queue
+    }
+
+    /// The queue a command on `lane` runs on. The same command always runs on the same queue.
+    pub(crate) fn queue_position(lane: &CommandLane, lane_count: usize) -> CommandQueuePosition {
+        let queue_type = match lane {
+            CommandLane::Bulk => QueueType::Bulk,
+            CommandLane::Keyed(_) => QueueType::Keyed,
+            CommandLane::Unordered => QueueType::Unordered,
+        };
+        CommandQueuePosition { queue_type, lane: Self::lane_index(lane, lane_count.max(1)) as u32 }
     }
 
     fn lane_index(lane: &CommandLane, lane_count: usize) -> usize {
@@ -237,16 +267,18 @@ impl Executor {
         let mut receiver = LaneReceiver { receiver, registry: registry.clone(), lane_name: LANE_NAME };
         let mut last_hash = vec![];
         while let Some(QueuedCommand { sequence, command, pending: _pending }) = receiver.recv().await {
-            let unfinished = Unfinished::new(&registry, command.id(), LANE_NAME);
+            let command_id = command.id();
+            let unfinished = Unfinished::new(&registry, command_id, LANE_NAME);
             let command_action_hash = command.action_hash();
             if last_hash == command_action_hash {
                 Self::finish(command, Ok(())).await.ok();
                 unfinished.finish(ABORTED, None);
             } else {
-                pending_keys.wait_for_earlier(&command.depends_on(), sequence).await;
+                pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
 
-                registry.set_state(command.id(), RUNNING, None);
-                match Self::execute_with_retries(command).await {
+                registry.set_state(command_id, RUNNING);
+                let ctx = CommandContext::new(registry.clone(), command_id);
+                match Self::execute_with_retries(command, &ctx).await {
                     Ok(()) => {
                         unfinished.finish(COMPLETED, None);
                         // only a success makes an identical command redundant: one sent after
@@ -254,7 +286,7 @@ impl Executor {
                         last_hash = command_action_hash;
                     }
                     Err(error) => {
-                        unfinished.finish(FAILED, Some(error.to_string()));
+                        unfinished.finish(CommandState::FAILED, Some(error));
                         last_hash = vec![];
                     }
                 }
@@ -275,40 +307,36 @@ impl Executor {
             let registry = registry.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                registry.set_state(command.id(), RUNNING, None);
-                match Self::execute_with_retries(command).await {
+                let ctx = CommandContext::new(registry.clone(), command.id());
+                registry.set_state(command.id(), RUNNING);
+                match Self::execute_with_retries(command, &ctx).await {
                     Ok(()) => unfinished.finish(COMPLETED, None),
-                    Err(error) => unfinished.finish(FAILED, Some(error.to_string())),
+                    Err(error) => unfinished.finish(CommandState::FAILED, Some(error)),
                 }
             });
         }
     }
 
     // takes the command by value: a borrow held across an await would need `Command: Sync`
-    /// Runs the command, retrying recoverable errors. Returns the last error if it failed.
-    async fn execute_with_retries(command: Box<dyn Command>) -> Result<(), CommandError> {
+    /// Runs the command, retrying recoverable errors, up to [`MAX_ATTEMPTS`] times in all. Returns the
+    /// last error if it failed.
+    async fn execute_with_retries(command: Box<dyn Command>, ctx: &CommandContext) -> Result<(), CommandError> {
+        let registry = ctx.registry();
         let mut attempt = 1;
         loop {
-            match command.execute().await {
+            registry.update(command.id(), |details| details.start_attempt(attempt));
+            match command.execute(ctx).await {
                 Ok(_) => return Self::finish(command, Ok(())).await,
+                Err(error @ CommandError::Recoverable(_)) if attempt < MAX_ATTEMPTS => {
+                    warn!("failed to execute command [{}] on attempt [{}] (retrying): [{:?}]", command.id(), attempt, error);
+                    let backoff = Duration::from_secs(u64::from(attempt * attempt));
+                    registry.update(command.id(), |details| details.set_retrying(&error, now() + backoff.as_millis() as u64));
+                    sleep(backoff).await;
+                    attempt += 1;
+                }
                 Err(error) => {
-                    match error {
-                        CommandError::Unrecoverable(_) | CommandError::Unresolved(_) => {
-                            error!("failed to execute command [{}] with single attempt (skipping): [{:?}]", command.id(), error);
-                            return Self::finish(command, Err(error)).await;
-                        },
-                        CommandError::Recoverable(_) => {
-                            if attempt <= 5 {
-                                warn!("failed to execute command [{}] on attempt [{}] (retrying): [{:?}]", command.id(), attempt, error);
-                                let backoff =  attempt * attempt;
-                                sleep(Duration::from_secs(backoff)).await;
-                                attempt += 1;
-                            } else {
-                                error!("failed to execute command [{}] after attempt [{}] (skipping): [{:?}]", command.id(), attempt, error);
-                                return Self::finish(command, Err(error)).await;
-                            }
-                        }
-                    }
+                    error!("failed to execute command [{}] on attempt [{}] (skipping): [{:?}]", command.id(), attempt, error);
+                    return Self::finish(command, Err(error)).await;
                 }
             }
         }
@@ -329,7 +357,8 @@ mod tests {
     use std::sync::Arc;
     use async_trait::async_trait;
     use tokio::sync::{Mutex, Semaphore};
-    use crate::client::command::command_details::CommandState;
+    use crate::client::command::command_details::{CommandState, ErrorKind};
+    use crate::client::command::command_details::CommandState::FAILED;
     use crate::client::command::Command;
     use crate::client::command::error::CommandError;
 
@@ -404,7 +433,7 @@ mod tests {
 
     #[async_trait]
     impl Command for MockCommand {
-        async fn execute(&self) -> Result<(), CommandError> {
+        async fn execute(&self, _: &CommandContext) -> Result<(), CommandError> {
             self.started.lock().unwrap().push(self.id);
             if let Some(gate) = &self.gate {
                 gate.acquire().await.unwrap().forget();
@@ -451,6 +480,21 @@ mod tests {
         panic!("Timed out waiting for command {} to reach state {:?}", command_id, expected_state);
     }
 
+    async fn wait_for_stage(registry: &CommandRegistry, command_id: u128, expected_stage: Stage) {
+        for _ in 0..100 {
+            if registry.get(command_id).is_some_and(|details| details.stage() == Some(expected_stage)) {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Timed out waiting for command {} to reach stage {:?}", command_id, expected_stage);
+    }
+
+    fn error_of(registry: &CommandRegistry, command_id: u128) -> (ErrorKind, String) {
+        let error = registry.get(command_id).unwrap().error().cloned().unwrap();
+        (error.kind, error.message)
+    }
+
     async fn assert_stays_waiting(registry: &CommandRegistry, command_id: u128) {
         sleep(Duration::from_millis(300)).await;
         assert_eq!(registry.get(command_id).unwrap().state(), &CommandState::WAITING);
@@ -492,8 +536,8 @@ mod tests {
         for id in 1..=3 {
             wait_for_state(&registry, id, FAILED).await;
         }
-        assert_eq!(registry.get(1).unwrap().properties().get("error").unwrap(), "command lane stopped before the command finished");
-        assert_eq!(registry.get(3).unwrap().properties().get("error").unwrap(), "command lane has stopped");
+        assert_eq!(error_of(&registry, 1), (ErrorKind::Unrecoverable, "command lane stopped before the command finished".to_string()));
+        assert_eq!(error_of(&registry, 3), (ErrorKind::Unrecoverable, "command lane has stopped".to_string()));
         assert_eq!(*started.lock().unwrap(), vec![1]);
 
         // commands sent once the lane has stopped are failed by the dispatcher
@@ -628,7 +672,8 @@ mod tests {
 
         wait_for_state(&registry, 3, FAILED).await;
         let details = registry.get(3).unwrap();
-        assert_eq!(details.properties().get("error").unwrap(), "unrecoverable error: fail");
+        assert_eq!(error_of(&registry, 3), (ErrorKind::Unrecoverable, "fail".to_string()));
+        assert_eq!((details.attempt(), details.stage()), (1, None));
         assert!(details.terminated_at().is_some());
     }
 
@@ -643,10 +688,12 @@ mod tests {
         sender.send(Box::new(command1)).await.unwrap();
         // Wait for first to complete
         wait_for_state(&registry, 4, COMPLETED).await;
+        assert_eq!(registry.get(4).unwrap().stage(), None);
 
         sender.send(Box::new(command2)).await.unwrap();
         // Second should be aborted because hash matches last executed
         wait_for_state(&registry, 5, ABORTED).await;
+        assert_eq!(registry.get(5).unwrap().stage(), Some(Stage::Duplicate));
     }
 
     #[tokio::test]
@@ -729,9 +776,12 @@ mod tests {
         sender.send(Box::new(MockCommand::keyed(51, owner, &started).depending_on(recipient))).await.unwrap();
         wait_for_state(&registry, 50, RUNNING).await;
         assert_stays_waiting(&registry, 51).await;
+        let blocked = registry.get(51).unwrap();
+        assert_eq!((blocked.stage(), blocked.blocked_by()), (Some(Stage::Blocked), &[50][..]));
 
         gate.add_permits(1);
         wait_for_state(&registry, 51, COMPLETED).await;
+        assert!(registry.get(51).unwrap().blocked_by().is_empty());
         assert_eq!(*started.lock().unwrap(), vec![50, 51]);
     }
 
@@ -799,13 +849,19 @@ mod tests {
         let sender = Executor::start_with(10, 4, registry.clone(), resumed, async move { ready.acquire().await.unwrap().forget() });
 
         // listed straight away, although they cannot run yet
-        assert!(registry.get(81).is_some());
+        let restored = registry.get(81).unwrap();
+        assert!(restored.restored());
+        assert_eq!(restored.stage(), Some(Stage::Offline));
         sender.send(Box::new(MockCommand::keyed(82, 1, &started))).await.unwrap();
         assert_stays_waiting(&registry, 80).await;
+        let new = registry.get(82).unwrap();
+        assert!(!new.restored());
+        assert_eq!(new.stage(), Some(Stage::Queued));
         assert!(started.lock().unwrap().is_empty());
 
         online.add_permits(1);
         wait_for_state(&registry, 82, COMPLETED).await;
+        assert!(registry.get(80).unwrap().restored());
         assert_eq!(*started.lock().unwrap(), vec![80, 81, 82]);
     }
 
@@ -842,5 +898,109 @@ mod tests {
 
         gate.add_permits(1);
         wait_for_state(&registry, 93, COMPLETED).await;
+    }
+
+    #[test]
+    fn test_queue_position() {
+        let keyed = Executor::queue_position(&CommandLane::Keyed(vec![1, 2, 3]), 4);
+        assert_eq!(keyed.queue_type, QueueType::Keyed);
+        assert_eq!(keyed.lane as usize, Executor::lane_index(&CommandLane::Keyed(vec![1, 2, 3]), 4));
+        assert_eq!(Executor::queue_position(&CommandLane::Keyed(vec![1, 2, 3]), 4), keyed);
+        assert_eq!(Executor::queue_position(&CommandLane::Bulk, 4), CommandQueuePosition { queue_type: QueueType::Bulk, lane: 0 });
+        assert_eq!(Executor::queue_position(&CommandLane::Unordered, 4), CommandQueuePosition { queue_type: QueueType::Unordered, lane: 0 });
+        assert_eq!(Executor::queue_position(&CommandLane::Keyed(vec![1]), 1).lane, 0);
+    }
+
+    #[tokio::test]
+    async fn test_commands_are_queued_then_executing() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 1, registry.clone());
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+        sender.send(Box::new(MockCommand::bulk(1, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::bulk(2, &started))).await.unwrap();
+        wait_for_state(&registry, 1, RUNNING).await;
+        let running = registry.get(1).unwrap();
+        assert_eq!((running.stage(), running.attempt(), running.max_attempts()), (Some(Stage::Executing), 1, 6));
+        assert_eq!(registry.get(2).unwrap().stage(), Some(Stage::Queued));
+        assert_eq!(registry.get(2).unwrap().attempt(), 0);
+        gate.add_permits(1);
+        wait_for_state(&registry, 2, COMPLETED).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retries_show_their_progress_and_error() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 1, registry.clone());
+        let results = vec![Ok(()), Err(CommandError::Recoverable("fail 2".to_string())), Err(CommandError::Recoverable("fail 1".to_string()))];
+        sender.send(Box::new(MockCommand::new(1, vec![1], results))).await.unwrap();
+
+        wait_for_stage(&registry, 1, Stage::Retrying).await;
+        let retrying = registry.get(1).unwrap();
+        assert_eq!(retrying.attempt(), 1);
+        assert_eq!(error_of(&registry, 1), (ErrorKind::Recoverable, "fail 1".to_string()));
+        // waits 1 second after the first attempt
+        let next_attempt_at = retrying.next_attempt_at().unwrap();
+        assert!(next_attempt_at > retrying.error().unwrap().at && next_attempt_at <= retrying.error().unwrap().at + 1_000);
+
+        wait_for_state(&registry, 1, COMPLETED).await;
+        let completed = registry.get(1).unwrap();
+        assert_eq!(completed.attempt(), 3);
+        assert!(completed.error().is_none() && completed.next_attempt_at().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_recoverable_error_fails_after_the_last_attempt() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 1, registry.clone());
+        let results = (0..MAX_ATTEMPTS).map(|_| Err(CommandError::Recoverable("down".to_string()))).collect();
+        sender.send(Box::new(MockCommand::new(1, vec![1], results))).await.unwrap();
+        // waits 1 + 4 + 9 + 16 + 25 seconds between attempts
+        sleep(Duration::from_secs(55)).await;
+        wait_for_state(&registry, 1, FAILED).await;
+        let failed = registry.get(1).unwrap();
+        assert_eq!((failed.attempt(), failed.stage(), failed.next_attempt_at()), (MAX_ATTEMPTS, None, None));
+        assert_eq!(error_of(&registry, 1), (ErrorKind::Recoverable, "down".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_unresolved_error_keeps_its_kind() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 1, registry.clone());
+        sender.send(Box::new(MockCommand::new(1, vec![1], vec![Err(CommandError::Unresolved("paid for".to_string()))]))).await.unwrap();
+        wait_for_state(&registry, 1, FAILED).await;
+        assert_eq!(error_of(&registry, 1), (ErrorKind::Unresolved, "paid for".to_string()));
+        assert_eq!(registry.get(1).unwrap().attempt(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_blocked_by_lists_each_earlier_command_until_it_finishes() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 4, registry.clone());
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let first_gate = Arc::new(Semaphore::new(0));
+        let second_gate = Arc::new(Semaphore::new(0));
+        let (recipient, owner) = keys_on_different_lanes(4);
+
+        sender.send(Box::new(MockCommand::keyed(1, recipient, &started).gated(&first_gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(2, recipient, &started).gated(&second_gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(3, owner, &started).depending_on(recipient))).await.unwrap();
+        wait_for_stage(&registry, 3, Stage::Blocked).await;
+        assert_eq!(registry.get(3).unwrap().blocked_by(), [1, 2]);
+
+        first_gate.add_permits(1);
+        wait_for_state(&registry, 1, COMPLETED).await;
+        for _ in 0..100 {
+            if registry.get(3).unwrap().blocked_by() == [2] {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(registry.get(3).unwrap().blocked_by(), [2]);
+        assert_eq!(registry.get(3).unwrap().stage(), Some(Stage::Blocked));
+
+        second_gate.add_permits(1);
+        wait_for_state(&registry, 3, COMPLETED).await;
+        assert!(registry.get(3).unwrap().blocked_by().is_empty());
     }
 }

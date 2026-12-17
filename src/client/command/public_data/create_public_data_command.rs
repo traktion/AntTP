@@ -1,17 +1,18 @@
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use actix_web::web::Data;
 use ant_core::data::{DataChunk, XorName};
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use indexmap::IndexMap;
 use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::{Command, CommandContext, CommandLane};
+use crate::client::command::command_details::CommandPayload;
 use crate::client::write_queue::queue_store::{QueueStore, SavedCommand, SavedWrite};
 
 /// Stores public data that is already encrypted: its content chunks, any child data map chunks
@@ -23,6 +24,8 @@ pub struct CreatePublicDataCommand {
     client_harness: Data<Mutex<ClientHarness>>,
     data_address: XorName,
     chunk_count: usize,
+    /// The size of every chunk, in bytes. 0 if it is not known.
+    size: u64,
     /// The chunks, until they are saved.
     unsaved: StdMutex<Vec<DataChunk>>,
     progress: StdMutex<UploadProgress>,
@@ -38,16 +41,17 @@ impl CreatePublicDataCommand {
         let mut seen = HashSet::new();
         chunks.retain(|chunk| seen.insert(chunk.address));
         let addresses: Vec<XorName> = chunks.iter().map(|chunk| chunk.address).collect();
-        let saved = SavedCommand::new(id, SavedWrite::PublicData { address: data_address, chunks: addresses.clone() });
-        Self { unsaved: StdMutex::new(chunks), ..Self::resume(id, client_harness, data_address, addresses, saved, queue_store) }
+        let size = chunks.iter().map(|chunk| chunk.content.len() as u64).sum();
+        let saved = SavedCommand::new(id, SavedWrite::PublicData { address: data_address, chunks: addresses.clone(), size });
+        Self { unsaved: StdMutex::new(chunks), ..Self::resume(id, client_harness, data_address, addresses, size, saved, queue_store) }
     }
 
     /// Carries on with a write saved by an earlier run. Chunks that it already stored are not paid for
     /// again, as the network reports that it has them.
-    pub fn resume(id: u128, client_harness: Data<Mutex<ClientHarness>>, data_address: XorName, chunks: Vec<XorName>, saved: SavedCommand, queue_store: Arc<QueueStore>) -> Self {
+    pub fn resume(id: u128, client_harness: Data<Mutex<ClientHarness>>, data_address: XorName, chunks: Vec<XorName>, size: u64, saved: SavedCommand, queue_store: Arc<QueueStore>) -> Self {
         let chunk_count = chunks.len();
         let progress = StdMutex::new(UploadProgress::new(chunks));
-        Self { id, client_harness, data_address, chunk_count, unsaved: StdMutex::new(vec![]), progress, queue_store, saved }
+        Self { id, client_harness, data_address, chunk_count, size, unsaved: StdMutex::new(vec![]), progress, queue_store, saved }
     }
 }
 
@@ -96,13 +100,31 @@ impl UploadProgress {
     }
 }
 
+/// Waits for the outcome of every chunk, in order, counting each chunk in `ctx`'s progress as soon
+/// as it is stored rather than once every outcome is known.
+async fn count_stored<F>(ctx: &CommandContext, stored_before: usize, total: usize, puts: impl IntoIterator<Item = F>) -> Vec<Result<(), CommandError>>
+where
+    F: Future<Output = Result<(), CommandError>>,
+{
+    let stored = AtomicUsize::new(stored_before);
+    join_all(puts.into_iter().map(|put| async {
+        let outcome = put.await;
+        if outcome.is_ok() {
+            ctx.progress(stored.fetch_add(1, Ordering::Relaxed) + 1, total);
+        }
+        outcome
+    })).await
+}
+
 const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 
 #[async_trait]
 impl Command for CreatePublicDataCommand {
-    async fn execute(&self) -> Result<(), CommandError> {
+    async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         let data_address_hex = hex::encode(self.data_address);
         let addresses = self.progress.lock().unwrap().pending.clone();
+        let stored_before = self.chunk_count - addresses.len();
+        ctx.progress(stored_before, self.chunk_count);
         // all read before any is sent, so that they are gathered into full batches, and nothing is
         // paid for if one cannot be read, as the data would be of no use without it
         let chunks = join_all(addresses.into_iter().map(|address| self.queue_store.load_chunk(address))).await
@@ -113,7 +135,8 @@ impl Command for CreatePublicDataCommand {
             (client, client_harness.chunk_batcher())
         };
         debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, chunks.len(), self.chunk_count);
-        let outcomes = join_all(chunks.into_iter().map(|chunk| batcher.put(client.clone(), chunk))).await;
+        let puts = chunks.into_iter().map(|chunk| batcher.put(ctx, client.clone(), chunk));
+        let outcomes = count_stored(ctx, stored_before, self.chunk_count, puts).await;
         self.progress.lock().unwrap().settle(outcomes)?;
         info!("public data at address [{}] created successfully with [{}] chunks", data_address_hex, self.chunk_count);
         Ok(())
@@ -161,11 +184,13 @@ impl Command for CreatePublicDataCommand {
         STRUCT_NAME.to_string()
     }
 
-    fn properties(&self) -> IndexMap<String, String> {
-        let mut properties = IndexMap::new();
-        properties.insert("address".to_string(), hex::encode(self.data_address));
-        properties.insert("chunks".to_string(), self.chunk_count.to_string());
-        properties
+    fn payload(&self) -> CommandPayload {
+        CommandPayload {
+            address: Some(hex::encode(self.data_address)),
+            size: (self.size > 0).then_some(self.size),
+            chunks: Some(self.chunk_count as u64),
+            ..Default::default()
+        }
     }
 }
 
@@ -211,7 +236,7 @@ mod tests {
         std::fs::write(directory.path().join("chunks").join(hex::encode(chunk(2).address)), b"damaged").unwrap();
 
         // fails before it even connects, so nothing can be paid for
-        let error = command.execute().await.unwrap_err();
+        let error = command.execute(&CommandContext::detached()).await.unwrap_err();
         assert!(matches!(&error, CommandError::Unrecoverable(message) if message.contains("damaged")));
         assert_eq!(command.progress.lock().unwrap().pending.len(), 2);
     }
@@ -249,7 +274,45 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let command = saved_command(&directory, vec![chunk(1), chunk(2), chunk(1)]);
         assert_eq!(command.progress.lock().unwrap().pending, vec![chunk(1).address, chunk(2).address]);
-        assert_eq!(command.properties().get("chunks").unwrap(), "2");
+        assert_eq!(command.payload(), CommandPayload { address: Some(hex::encode(chunk(1).address)), size: Some(16), chunks: Some(2), target: None });
+    }
+
+    #[tokio::test]
+    async fn test_chunks_are_counted_as_soon_as_they_are_stored() {
+        use crate::client::command::command_details::{CommandQueuePosition, CommandState, QueueType};
+        use crate::client::command::registry::CommandRegistry;
+        let directory = tempfile::tempdir().unwrap();
+        let command = saved_command(&directory, vec![chunk(1), chunk(2), chunk(3)]);
+        let registry = Arc::new(CommandRegistry::new(10));
+        registry.register(&command, CommandQueuePosition { queue_type: QueueType::Bulk, lane: 0 }, false);
+        registry.set_state(command.id(), CommandState::RUNNING);
+        let ctx = CommandContext::new(registry.clone(), command.id());
+        let progress = || registry.get(command.id()).unwrap().progress().map(|progress| (progress.stored, progress.total));
+
+        // one chunk was stored by an earlier attempt; of the others, the last is stored first
+        let (first, first_outcome) = tokio::sync::oneshot::channel();
+        let (second, second_outcome) = tokio::sync::oneshot::channel::<Result<(), CommandError>>();
+        let puts: Vec<std::pin::Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send>>> = vec![
+            Box::pin(async move { first_outcome.await.unwrap() }),
+            Box::pin(async move { second_outcome.await.unwrap() }),
+        ];
+        let counting = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { count_stored(&ctx, 1, 3, puts).await }
+        });
+        second.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            if progress() == Some((2, 3)) { break }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(progress(), Some((2, 3)));
+        assert!(!counting.is_finished());
+
+        // the outcomes are in order, and a failed chunk is not counted
+        first.send(recoverable()).unwrap();
+        let outcomes = counting.await.unwrap();
+        assert!(outcomes[0].is_err() && outcomes[1].is_ok());
+        assert_eq!(progress(), Some((2, 3)));
     }
 
     #[test]

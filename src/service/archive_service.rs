@@ -39,16 +39,27 @@ use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
 use crate::service::resolver_service::ResolvedAddress;
+use crate::service::chunk_service::Chunk;
 
 #[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 pub struct Upload {
     #[schema(read_only)]
     pub address: Option<String>,
+    /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
+    /// Empty when nothing is sent to the network, and not set when reading.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub command_ids: Option<Vec<String>>,
 }
 
 impl Upload {
     pub fn new(address: Option<String>) -> Self {
-        Upload { address }
+        Upload { address, command_ids: None }
+    }
+
+    /// The upload of public data, with the IDs of the commands queued to write it.
+    fn from_chunk(chunk: Chunk) -> Self {
+        Upload { address: chunk.address, command_ids: chunk.command_ids }
     }
 }
 
@@ -155,7 +166,7 @@ impl ArchiveService {
     pub async fn push_archive(&self, address: String, store_type: StoreType) -> Result<Upload, ArchiveError> {
         let resolved_address = self.resolve_archive(address).await?;
         Ok(self.public_data_service.push_public_data(resolved_address, store_type).await
-            .map(|chunk| Upload::new(chunk.address))?)
+            .map(Upload::from_chunk)?)
     }
 
     pub async fn update_archive(&self, address: String, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>, store_type: StoreType) -> Result<Upload, ArchiveError> {
@@ -337,7 +348,7 @@ impl ArchiveService {
     async fn upload_tar(&self, tar_path: &PathBuf, store_type: StoreType) -> Result<Upload, ArchiveError> {
         let tar_data = fs::read(tar_path)?;
         let chunk = self.public_data_service.create_public_data(Bytes::from(tar_data), store_type).await?;
-        Ok(Upload::new(chunk.address))
+        Ok(Upload::from_chunk(chunk))
     }
 
     fn create_tmp_dir() -> Result<PathBuf, io::Error> {

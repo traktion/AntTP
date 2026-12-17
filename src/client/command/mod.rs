@@ -62,5 +62,7 @@ pub mod public_data;
 pub mod error;
 pub mod resume;
 pub mod command_details;
+pub mod registry;
+pub mod queue;
 //pub mod access_checker;
 //pub mod bookmark_resolver;

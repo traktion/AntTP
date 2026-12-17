@@ -16,6 +16,8 @@ message Pointer {
   optional string cost = 5;
   optional string target_kind = 6;
   optional bool is_final = 7;
+  // IDs of the commands queued to send a write to the network. Empty when reading.
+  repeated string command_ids = 8;
 }
 
 message CreatePointerRequest {

@@ -7,6 +7,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::CachingClient;
+use crate::client::Written;
 use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::command::chunk::create_chunk_command::CreateChunkCommand;
 use crate::error::chunk_error::ChunkError;
@@ -24,7 +25,7 @@ mock! {
             &self,
             chunk: &DataChunk,
             store_type: StoreType
-        ) -> Result<XorName, ChunkError>;
+        ) -> Result<Written<XorName>, ChunkError>;
         pub async fn chunk_get_internal(&self, address: &XorName) -> Result<DataChunk, ChunkError>;
     }
     impl Clone for ChunkCachingClient {
@@ -45,17 +46,18 @@ impl ChunkCachingClient {
         &self,
         chunk: &DataChunk,
         store_type: StoreType
-    ) -> Result<XorName, ChunkError> {
+    ) -> Result<Written<XorName>, ChunkError> {
+        let mut command_id = None;
         if store_type == StoreType::Network {
             let command = Box::new(
                 CreateChunkCommand::new(self.caching_client.get_client_harness().clone(), chunk.clone(), self.caching_client.get_queue_store().clone())
             );
-            self.caching_client.send_create_command(command).await?;
+            command_id = Some(self.caching_client.send_create_command(command).await?);
         }
         // only once the write is accepted, so a refused one is not served
         debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
         self.caching_client.get_hybrid_cache().insert(hex::encode(chunk.address), Vec::from(chunk.content.clone()));
-        Ok(chunk.address)
+        Ok(Written::new(chunk.address, command_id))
     }
 
     pub async fn chunk_get_internal(&self, address: &XorName) -> Result<DataChunk, ChunkError> {

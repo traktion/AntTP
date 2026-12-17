@@ -72,6 +72,19 @@ async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     }
 }
 
+/// Checks that a write returned `count` command IDs, and that each is listed straight away, so a
+/// client can follow it.
+async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
+    let ids: Vec<&str> = response["command_ids"].as_array()
+        .unwrap_or_else(|| panic!("expected command IDs in {}", response))
+        .iter().map(|id| id.as_str().expect("command IDs are strings")).collect();
+    assert_eq!(ids.len(), count, "unexpected command IDs in {}", response);
+    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
+    for id in ids {
+        assert!(commands.as_array().unwrap().iter().any(|c| c["id"] == id), "command [{}] is not listed", id);
+    }
+}
+
 /// One line of progress: the number of commands in each state, and which are running.
 fn progress(elapsed: Duration, commands: &[Value]) -> String {
     let count = |state: &str| commands.iter().filter(|c| c["state"] == state).count();
@@ -90,6 +103,7 @@ async fn publish_chunk() {
     let content = format!("paid chunk {}", unique_name("chunk"));
     let created = send_json(api.post("http://v1.rest.api/chunk")
         .json(&json!({ "content": BASE64_STANDARD.encode(&content) })), 201).await;
+    assert_commands_listed(&api, &created, 1).await;
     wait_for_commands(&api).await;
 
     let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", str_field(&created, "address"))), 200).await;
@@ -102,6 +116,7 @@ async fn publish_public_data() {
     let api = api();
     let content = format!("paid public data {}", unique_name("data"));
     let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(content.clone()), 201).await;
+    assert_commands_listed(&api, &created, 1).await;
     wait_for_commands(&api).await;
 
     let response = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", str_field(&created, "address"))), 200).await;
@@ -122,6 +137,7 @@ async fn publish_pointer_then_update() {
 
     let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await;
     let address = str_field(&created, "address").to_string();
+    assert_commands_listed(&api, &created, 1).await;
     wait_for_commands(&api).await;
 
     send_json(api.put(&format!("http://v1.rest.api/pointer/{}", address)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
@@ -143,6 +159,7 @@ async fn publish_archive_from_memory() {
     let api = api();
     let pushed = send_json(api.post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
+    assert_commands_listed(&api, &pushed, 1).await;
     wait_for_commands(&api).await;
 
     let response = send(api.get(&format!("/{}/file.txt", address)), 200).await;
@@ -156,8 +173,10 @@ async fn publish_mutable_pnr() {
     let name = unique_name("paid-pnr");
     let home = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} home", name)), 201).await, "address").to_string();
 
-    send_json(api.post("http://v1.rest.api/pnr/mutable")
+    let created = send_json(api.post("http://v1.rest.api/pnr/mutable")
         .json(&json!({ "name": name, "records": { "": { "address": home, "record_type": "A", "ttl": 60 } } })), 201).await;
+    // the zone chunk, the personal pointer and the public resolver pointer
+    assert_commands_listed(&api, &created, 3).await;
     wait_for_commands(&api).await;
 
     let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;

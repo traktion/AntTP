@@ -1,10 +1,8 @@
+use std::sync::Arc;
 use actix_web::Error;
-use actix_web::web::Data;
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 use utoipa::ToSchema;
-use crate::client::command::command_details::CommandDetails;
+use crate::client::command::registry::CommandRegistry;
 
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone)]
 pub struct Command {
@@ -41,19 +39,19 @@ pub struct CommandList(pub Vec<Command>);
 
 #[derive(Debug)]
 pub struct CommandService {
-    commands_map: Data<Mutex<IndexMap<u128, CommandDetails>>>,
+    registry: Arc<CommandRegistry>,
 }
 
 impl CommandService {
-    pub fn new(commands_map: Data<Mutex<IndexMap<u128, CommandDetails>>>) -> Self {
-        Self { commands_map }
+    pub fn new(registry: Arc<CommandRegistry>) -> Self {
+        Self { registry }
     }
 
     pub async fn get_commands(&self) -> Result<CommandList, Error> {
-        let commands_map = self.commands_map.get_ref().lock().await;
-        let mut commands = Vec::<Command>::with_capacity(commands_map.len());
+        let listed = self.registry.list();
+        let mut commands = Vec::<Command>::with_capacity(listed.len());
 
-        commands_map.values().for_each(|v|{
+        listed.iter().for_each(|v|{
             let mut properties = Vec::<Property>::with_capacity(v.properties().len());
             v.properties().iter().for_each(|(k, v)|properties.push(Property::new(k.clone(), v.clone())));
             commands.push(
@@ -69,6 +67,7 @@ impl CommandService {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use indexmap::IndexMap;
     use crate::client::command::Command as ClientCommand;
     use crate::client::command::command_details::CommandState;
     use crate::client::command::error::CommandError;
@@ -86,31 +85,18 @@ mod tests {
         }
     }
 
-    fn details(id: u128, state: Option<CommandState>, error: Option<&str>) -> CommandDetails {
-        let command: Box<dyn ClientCommand> = Box::new(TestCommand(id));
-        let mut details = CommandDetails::new(&command);
-        if let Some(state) = state {
-            details.set_state(state);
-        }
-        if let Some(error) = error {
-            details.set_error(error.to_string());
-        }
-        details
-    }
-
     #[tokio::test]
     async fn test_get_commands_lists_every_state() {
-        let commands_map = Data::new(Mutex::new(IndexMap::new()));
-        {
-            let mut map = commands_map.lock().await;
-            map.insert(1, details(1, None, None));
-            map.insert(2, details(2, Some(CommandState::RUNNING), None));
-            map.insert(3, details(3, Some(CommandState::COMPLETED), None));
-            map.insert(4, details(4, Some(CommandState::ABORTED), None));
-            map.insert(5, details(5, Some(CommandState::FAILED), Some("unrecoverable error: no funds")));
+        let registry = Arc::new(CommandRegistry::new(10));
+        for id in 1..=5 {
+            registry.register(&TestCommand(id));
         }
+        registry.set_state(2, CommandState::RUNNING, None);
+        registry.set_state(3, CommandState::COMPLETED, None);
+        registry.set_state(4, CommandState::ABORTED, None);
+        registry.set_state(5, CommandState::FAILED, Some("unrecoverable error: no funds".to_string()));
 
-        let CommandList(commands) = CommandService::new(commands_map).get_commands().await.unwrap();
+        let CommandList(commands) = CommandService::new(registry).get_commands().await.unwrap();
 
         let states: Vec<&str> = commands.iter().map(|c| c.state.as_str()).collect();
         assert_eq!(states, vec!["WAITING", "RUNNING", "COMPLETED", "ABORTED", "FAILED"]);

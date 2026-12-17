@@ -43,6 +43,7 @@ impl PublicServiceTrait for PublicDataHandler {
 
         Ok(Response::new(PublicDataResponse {
             address: result.address.unwrap_or_default(),
+            command_ids: result.command_ids.unwrap_or_default(),
         }))
     }
 

@@ -48,7 +48,7 @@ impl PnrService {
         self.ensure_name_available(&pnr_zone.name, &store_type).await?;
 
         // 1. zone chunk, 2. mutable personal pointer to it, 3. public resolver pointer transferred to it
-        let zone_address = self.put_zone(&pnr_zone, store_type.clone()).await?;
+        let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
         let personal_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), zone_address, None, None, None, Some("chunk".to_string())),
             store_type.clone(),
@@ -56,14 +56,16 @@ impl PnrService {
         ).await?;
         let personal_address = personal_pointer.address.clone()
             .ok_or_else(|| CreateError::InvalidData("personal pointer has no address".to_string()))?;
+        command_ids.extend(personal_pointer.command_ids.unwrap_or_default());
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), personal_address.clone(), None, None, None, Some("pointer".to_string())).with_final(true),
             store_type,
             DataKey::Resolver,
         ).await?;
         info!("Created mutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
+        command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
 
-        Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, Some(personal_address)))
+        Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, Some(personal_address)).with_command_ids(command_ids))
     }
 
     pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
@@ -72,15 +74,16 @@ impl PnrService {
         self.ensure_name_available(&pnr_zone.name, &store_type).await?;
 
         // 1. zone chunk, 2. public resolver pointer frozen on it
-        let zone_address = self.put_zone(&pnr_zone, store_type.clone()).await?;
+        let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), zone_address, None, None, None, Some("chunk".to_string())).with_final(true),
             store_type,
             DataKey::Resolver,
         ).await?;
         info!("Created immutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
+        command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
 
-        Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, None))
+        Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, None).with_command_ids(command_ids))
     }
 
     pub async fn update_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
@@ -93,16 +96,17 @@ impl PnrService {
             None => return Err(UpdateError::InvalidData("Cannot update an immutable PNR zone".to_string()).into()),
         };
 
-        let zone_address = self.put_zone(&pnr_zone, store_type.clone()).await?;
+        let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
         // only the owner of the personal pointer can update it (address must derive from name + personal key)
-        self.pointer_service.update_pointer(
+        let personal_pointer = self.pointer_service.update_pointer(
             personal_address.clone(),
             Pointer::new(Some(name.clone()), zone_address, None, None, None, Some("chunk".to_string())),
             store_type,
             DataKey::Personal,
         ).await?;
+        command_ids.extend(personal_pointer.command_ids.unwrap_or_default());
 
-        Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), Some(personal_address)))
+        Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), Some(personal_address)).with_command_ids(command_ids))
     }
 
     pub async fn get_pnr(&self, name: String) -> Result<PnrZone, PointerError> {
@@ -148,13 +152,14 @@ impl PnrService {
         self.update_pnr(name, existing_pnr_zone, store_type).await
     }
 
-    async fn put_zone(&self, pnr_zone: &PnrZone, store_type: StoreType) -> Result<String, PointerError> {
+    /// Writes the zone chunk, and returns its address and the IDs of the commands queued to write it.
+    async fn put_zone(&self, pnr_zone: &PnrZone, store_type: StoreType) -> Result<(String, Vec<String>), PointerError> {
         let zone_json = serde_json::to_vec(pnr_zone)
             .map_err(|e| CreateError::Serialization(e.to_string()))?;
-        let zone_address = self.chunk_caching_client
+        let written = self.chunk_caching_client
             .chunk_put(&DataChunk::from_content(Bytes::from(zone_json)), store_type).await
             .map_err(zone_error)?;
-        Ok(hex::encode(zone_address))
+        Ok((hex::encode(written.value), crate::service::command_ids(&written.command_ids)))
     }
 
     /// Names are first-come, first-served: refuse before paying if the resolver pointer exists.

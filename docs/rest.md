@@ -44,6 +44,17 @@ Developers can use the `x-store-type` header to control where data is stored. It
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
+Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write in `GET http://v1.rest.api/command`. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: memory` or `disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
+
+```json
+{
+  "address": "a1b2...",
+  "command_ids": ["216170123456789012345678901234567890"]
+}
+```
+
+The command list keeps unfinished commands until they finish. Once it holds more than 128 times `--command-buffer-size` commands, those that finished longest ago are dropped.
+
 Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk, to be tried again at the next start.
 
 If AntTP stops with writes unfinished, it resumes them at the next start, once it is connected to the network and if a wallet is configured:

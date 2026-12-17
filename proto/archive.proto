@@ -61,6 +61,8 @@ message ArchiveResponse {
   optional string address = 1;
   repeated Item items = 2;
   optional bytes content = 3;
+  // IDs of the commands queued to send a write to the network. Empty when reading.
+  repeated string command_ids = 4;
 }
 
 message Item {

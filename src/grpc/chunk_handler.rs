@@ -25,10 +25,8 @@ impl ChunkHandler {
 
 impl From<Chunk> for ServiceChunk {
     fn from(c: Chunk) -> Self {
-        ServiceChunk {
-            content: c.content,
-            address: c.address,
-        }
+        // command IDs are only returned
+        ServiceChunk::new(c.content, c.address)
     }
 }
 
@@ -37,6 +35,7 @@ impl From<ServiceChunk> for Chunk {
         Chunk {
             content: c.content,
             address: c.address,
+            command_ids: c.command_ids.unwrap_or_default(),
         }
     }
 }
@@ -116,20 +115,21 @@ mod tests {
         let proto_chunk = Chunk {
             content: Some("test content".to_string()),
             address: Some("0x123".to_string()),
+            command_ids: vec!["1".to_string()],
         };
         let service_chunk = ServiceChunk::from(proto_chunk.clone());
         assert_eq!(service_chunk.content, proto_chunk.content);
         assert_eq!(service_chunk.address, proto_chunk.address);
+        assert_eq!(service_chunk.command_ids, None);
     }
 
     #[test]
     fn test_from_service_chunk() {
-        let service_chunk = ServiceChunk {
-            content: Some("test content".to_string()),
-            address: Some("0x123".to_string()),
-        };
+        let service_chunk = ServiceChunk::new(Some("test content".to_string()), Some("0x123".to_string()))
+            .with_command_ids(&[7]);
         let proto_chunk = Chunk::from(service_chunk.clone());
         assert_eq!(proto_chunk.content, service_chunk.content);
         assert_eq!(proto_chunk.address, service_chunk.address);
+        assert_eq!(proto_chunk.command_ids, vec!["7".to_string()]);
     }
 }

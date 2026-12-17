@@ -32,6 +32,8 @@ impl From<Pointer> for ServicePointer {
             cost: p.cost,
             target_kind: p.target_kind,
             is_final: p.is_final,
+            // only returned
+            command_ids: None,
         }
     }
 }
@@ -46,6 +48,7 @@ impl From<ServicePointer> for Pointer {
             cost: p.cost,
             target_kind: p.target_kind,
             is_final: p.is_final,
+            command_ids: p.command_ids.unwrap_or_default(),
         }
     }
 }

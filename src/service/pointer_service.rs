@@ -32,11 +32,22 @@ pub struct Pointer {
     /// target hands the address over to that pointer (transfer) and a chunk target freezes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_final: Option<bool>,
+    /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
+    /// Empty when nothing is sent to the network, and not set when reading.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub command_ids: Option<Vec<String>>,
 }
 
 impl Pointer {
     pub fn new(name: Option<String>, content: String, address: Option<String>, counter: Option<u64>, cost: Option<String>, target_kind: Option<String>) -> Self {
-        Pointer { name, content, address, counter, cost, target_kind, is_final: None }
+        Pointer { name, content, address, counter, cost, target_kind, is_final: None, command_ids: None }
+    }
+
+    /// Adds the IDs of the commands queued to write it.
+    pub fn with_command_ids(mut self, command_ids: &[u128]) -> Self {
+        self.command_ids = Some(crate::service::command_ids(command_ids));
+        self
     }
 
     pub fn with_final(mut self, is_final: bool) -> Self {
@@ -97,8 +108,8 @@ impl PointerService {
         } else {
             self.pointer_caching_client.pointer_create(&secret_key, &owner, target, store_type).await?
         };
-        info!("Queued command to create pointer at [{}]", hex::encode(record.address()));
-        Ok(Pointer::from_record(Some(name), &record))
+        info!("Queued command to create pointer at [{}]", hex::encode(record.value.address()));
+        Ok(Pointer::from_record(Some(name), &record.value).with_command_ids(&record.command_ids))
     }
 
     pub async fn update_pointer(&self, address: String, pointer: Pointer, store_type: StoreType, data_key: DataKey) -> Result<Pointer, PointerError> {
@@ -122,8 +133,8 @@ impl PointerService {
         } else {
             self.pointer_caching_client.pointer_update(&secret_key, &owner, target, store_type).await?
         };
-        info!("Queued command to update pointer at [{}]", hex::encode(record.address()));
-        Ok(Pointer::from_record(Some(name), &record))
+        info!("Queued command to update pointer at [{}]", hex::encode(record.value.address()));
+        Ok(Pointer::from_record(Some(name), &record.value).with_command_ids(&record.command_ids))
     }
 
     pub async fn get_pointer(&self, address: String, data_key: DataKey) -> Result<Pointer, PointerError> {
@@ -183,6 +194,7 @@ fn parse_target(content: &String, target_kind: &Option<String>) -> Result<Pointe
 mod tests {
     use super::*;
     use crate::client::pointer_caching_client::MockPointerCachingClient;
+    use crate::client::Written;
     use crate::service::resolver_service::MockResolverService;
     use ant_core::data::ml_dsa_65;
     use clap::Parser;
@@ -248,7 +260,7 @@ mod tests {
             .withf(move |_, o, t, s| pointer_address(o) == expected_address
                 && t.kind() == Some(PointerTargetKind::Chunk) && *s == StoreType::Network)
             .times(1)
-            .returning(move |_, _, _, _| Ok(record.clone()));
+            .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), MockResolverService::default());
         let created = service.create_pointer(pointer_request(Some("test_pointer"), None), StoreType::Network, data_key).await.unwrap();
@@ -258,6 +270,7 @@ mod tests {
         assert_eq!(created.address, Some(hex::encode(expected_address)));
         assert_eq!(created.counter, Some(0));
         assert_eq!(created.target_kind, Some("chunk".to_string()));
+        assert_eq!(created.command_ids, Some(vec!["3".to_string()]));
     }
 
     #[tokio::test]
@@ -297,7 +310,7 @@ mod tests {
             .expect_pointer_update()
             .withf(|_, _, t, s| t.kind() == Some(PointerTargetKind::Pointer) && *s == StoreType::Memory)
             .times(1)
-            .returning(move |_, _, _, _| Ok(record.clone()));
+            .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
         let updated = service.update_pointer(address_hex.clone(), pointer_request(Some("test_pointer"), Some("pointer")), StoreType::Memory, data_key).await.unwrap();
@@ -319,12 +332,13 @@ mod tests {
         mock_pointer_caching_client
             .expect_pointer_update()
             .times(1)
-            .returning(move |_, _, _, _| Ok(record.clone()));
+            .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
         let updated = service.update_pointer("test_pointer".to_string(), pointer_request(Some("test_pointer"), None), StoreType::Network, data_key).await.unwrap();
 
         assert_eq!(updated.address, Some(hex::encode(pointer_address(&owner))));
+        assert_eq!(updated.command_ids, Some(vec!["3".to_string()]));
     }
 
     #[tokio::test]
@@ -455,7 +469,7 @@ mod tests {
             .expect_pointer_finalize()
             .withf(|_, _, t, _| t.kind() == Some(PointerTargetKind::Pointer))
             .times(1)
-            .returning(move |_, _, _, _| Ok(record.clone()));
+            .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
         let request = pointer_request(Some("test_pointer"), Some("pointer")).with_final(true);
@@ -478,7 +492,7 @@ mod tests {
         mock_pointer_caching_client
             .expect_pointer_finalize()
             .times(1)
-            .returning(move |_, _, _, _| Ok(record.clone()));
+            .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), MockResolverService::default());
         let request = pointer_request(Some("frozen"), None).with_final(true);

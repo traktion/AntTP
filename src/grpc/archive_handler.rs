@@ -59,6 +59,7 @@ impl From<ServiceUpload> for ArchiveResponse {
     fn from(upload: ServiceUpload) -> Self {
         ArchiveResponse {
             address: upload.address,
+            command_ids: upload.command_ids.unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -70,6 +71,7 @@ impl From<ServiceArchiveRaw> for ArchiveResponse {
             address: Some(res.address),
             items: ArchiveHandler::map_items(res.items),
             content: Some(res.content.into()),
+            command_ids: vec![],
         }
     }
 }

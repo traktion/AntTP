@@ -45,10 +45,10 @@ impl PublicDataService {
     }
 
     pub async fn create_public_data(&self, bytes: Bytes, store_type: StoreType) -> Result<Chunk, PublicDataError> {
-        let xor_name: XorName = self.public_data_caching_client.data_put_public(bytes, store_type).await?;
-        let xor_name_hex: String = xor_name.encode_hex();
+        let written = self.public_data_caching_client.data_put_public(bytes, store_type).await?;
+        let xor_name_hex: String = written.value.encode_hex();
         info!("Queued command to create public data at [{}]", xor_name_hex);
-        Ok(Chunk::new(None, Some(xor_name_hex)))
+        Ok(Chunk::new(None, Some(xor_name_hex)).with_command_ids(&written.command_ids))
     }
 
     pub async fn push_public_data(&self, address: String, store_type: StoreType) -> Result<Chunk, PublicDataError> {
@@ -60,8 +60,8 @@ impl PublicDataService {
         // Retrieve the public data (from cache or network)
         let bytes = self.public_data_caching_client.data_get_public(&data_address).await?;
         // Push to the target store type (memory/disk/network)
-        let new_data_address = self.public_data_caching_client.data_put_public(bytes, store_type).await?;
-        Ok(Chunk::new(None, Some(new_data_address.encode_hex())))
+        let written = self.public_data_caching_client.data_put_public(bytes, store_type).await?;
+        Ok(Chunk::new(None, Some(written.value.encode_hex())).with_command_ids(&written.command_ids))
     }
 
     pub async fn get_public_data_binary(&self, address: String) -> Result<Bytes, PublicDataError> {
@@ -77,6 +77,7 @@ impl PublicDataService {
 mod tests {
     use super::*;
     use crate::client::MockPublicDataCachingClient;
+    use crate::client::Written;
     use crate::service::resolver_service::MockResolverService;
 
     fn create_test_service(mock_client: MockPublicDataCachingClient) -> PublicDataService {
@@ -94,7 +95,7 @@ mod tests {
 
         mock_client
             .expect_data_put_public()
-            .returning(move |_, _| Ok(xor_name));
+            .returning(move |_, _| Ok(Written::new(xor_name, Some(4))));
 
         let service = create_test_service(mock_client);
         let bytes = Bytes::from("test data");
@@ -103,6 +104,7 @@ mod tests {
         assert!(result.is_ok());
         let chunk = result.unwrap();
         assert_eq!(chunk.address, Some(expected_hex));
+        assert_eq!(chunk.command_ids, Some(vec!["4".to_string()]));
     }
 
     #[tokio::test]
@@ -119,7 +121,7 @@ mod tests {
 
         mock_client
             .expect_data_put_public()
-            .returning(move |_, _| Ok(xor_name));
+            .returning(move |_, _| Ok(Written::new(xor_name, Some(4))));
 
         let service = create_test_service(mock_client);
 

@@ -67,6 +67,8 @@ impl From<PnrZone> for ServicePnrZone {
             records: z.records.into_iter().map(|(k, v)| (k, ServicePnrRecord::from(v))).collect(),
             resolver_address: z.resolver_address,
             personal_address: z.personal_address,
+            // only returned
+            command_ids: None,
         }
     }
 }
@@ -78,6 +80,7 @@ impl From<ServicePnrZone> for PnrZone {
             records: z.records.into_iter().map(|(k, v)| (k, PnrRecord::from(v))).collect(),
             resolver_address: z.resolver_address,
             personal_address: z.personal_address,
+            command_ids: z.command_ids.unwrap_or_default(),
         }
     }
 }
@@ -175,6 +178,7 @@ mod tests {
                 records: HashMap::new(),
                 resolver_address: None,
                 personal_address: None,
+                command_ids: vec![],
             }),
             store_type: Some("memory".to_string()),
             is_immutable: true,
@@ -202,6 +206,7 @@ mod tests {
             records: HashMap::from([("www".to_string(), proto_record)]),
             resolver_address: None,
             personal_address: None,
+            command_ids: vec![],
         };
         
         let service_zone = ServicePnrZone::from(proto_zone.clone());
@@ -219,6 +224,7 @@ mod tests {
                 records: HashMap::new(),
                 resolver_address: None,
                 personal_address: None,
+                command_ids: vec![],
             }),
             store_type: Some("memory".to_string()),
         };

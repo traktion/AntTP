@@ -67,15 +67,13 @@ impl CommandServiceTrait for CommandHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::Mutex;
-    use indexmap::IndexMap;
-    use crate::client::command::command_details::CommandDetails;
+    use std::sync::Arc;
+    use crate::client::command::registry::CommandRegistry;
     use crate::service::command_service::Property as ServiceProperty;
 
     #[tokio::test]
     async fn test_get_commands() {
-        let commands_map = Data::new(Mutex::new(IndexMap::<u128, CommandDetails>::new()));
-        let command_service = Data::new(CommandService::new(commands_map.clone()));
+        let command_service = Data::new(CommandService::new(Arc::new(CommandRegistry::new(10))));
         let handler = CommandHandler::new(command_service);
 
         let request = Request::new(GetCommandsRequest {});

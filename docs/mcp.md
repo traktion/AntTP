@@ -42,6 +42,8 @@ The MCP server provides tools for interacting with various Autonomi data types:
 *   **Archives:** Create, update, list and retrieve archives.
 *   **PNR:** Resolve human-readable names via the Pointer Name Resolver.
 
+Tools that write return `command_ids`, the IDs of the commands queued to send the write to the network, which `get_commands` lists as soon as the write is accepted. The list is empty when nothing is sent to the network.
+
 For more information on the Model Context Protocol, visit [modelcontextprotocol.io](https://modelcontextprotocol.io/).
 
 ### Archive Tools

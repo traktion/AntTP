@@ -12,6 +12,8 @@ service ChunkService {
 message Chunk {
   optional string content = 1;
   optional string address = 2;
+  // IDs of the commands queued to send a write to the network. Empty when reading.
+  repeated string command_ids = 3;
 }
 
 message CreateChunkRequest {

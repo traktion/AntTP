@@ -24,6 +24,9 @@ To use the gRPC API, you can generate client libraries in your preferred languag
 
 For Rust developers, AntTP uses `tonic` for its gRPC implementation.
 
+### Following writes
+Write responses carry `command_ids`, the IDs of the commands queued to send the write to the network, as in the [REST API](rest.md#async-operations). They are listed by `CommandService.GetCommands` (`proto/command.proto`) as soon as the write is accepted. The list is empty when nothing is sent to the network.
+
 ### Disabling gRPC
 If you do not require gRPC functionality, it can be disabled using the `--grpc-disabled` flag when starting AntTP.
 

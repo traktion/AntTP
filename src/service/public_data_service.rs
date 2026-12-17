@@ -132,6 +132,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_push_public_data_uploads_nothing_when_the_read_fails() {
+        let mut mock_client = MockPublicDataCachingClient::default();
+        mock_client
+            .expect_data_get_public()
+            .returning(|_| Err(GetError::RecordNotFound("chunk missing".to_string()).into()));
+        mock_client.expect_data_put_public().never();
+
+        let service = create_test_service(mock_client);
+
+        let result = service.push_public_data(XorName::default().encode_hex(), StoreType::Network).await;
+        assert!(matches!(result, Err(PublicDataError::GetError(GetError::RecordNotFound(_)))));
+    }
+
+    #[tokio::test]
     async fn test_get_public_data_binary_success() {
         let mut mock_client = MockPublicDataCachingClient::default();
         let xor_name = XorName::default();

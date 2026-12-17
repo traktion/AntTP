@@ -61,8 +61,40 @@ impl From<GetStreamError> for ChunkError {
     }
 }
 
+/// A missing chunk is not found (404), a chunk that couldn't be fetched is a network error (502),
+/// and anything else, such as data that can't be decrypted, is an internal error (500).
+impl From<chunk_streamer::Error> for ChunkError {
+    fn from(value: chunk_streamer::Error) -> Self {
+        match value {
+            chunk_streamer::Error::ChunkNotFound { .. } => GetError::RecordNotFound(value.to_string()).into(),
+            chunk_streamer::Error::ChunkFetch { .. } => GetError::NetworkOffline(value.to_string()).into(),
+            _ => GetStreamError::BadReceiver(value.to_string()).into(),
+        }
+    }
+}
+
 impl From<ant_core::data::Error> for ChunkError {
     fn from(value: ant_core::data::Error) -> Self {
         Self::GetError(GetError::NetworkOffline(value.to_string()))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::ResponseError;
+
+    #[test]
+    fn test_chunk_streamer_errors_map_to_status_codes() {
+        let not_found = ChunkError::from(chunk_streamer::Error::ChunkNotFound { address: [1; 32] });
+        assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
+
+        let fetch_failed = ChunkError::from(chunk_streamer::Error::ChunkFetch {
+            address: [1; 32],
+            source: ant_core::data::Error::Network("connection reset".to_string()),
+        });
+        assert_eq!(fetch_failed.status_code(), StatusCode::BAD_GATEWAY);
+
+        let bad_data_map = ChunkError::from(chunk_streamer::Error::DataMap("bad data map".to_string()));
+        assert_eq!(bad_data_map.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

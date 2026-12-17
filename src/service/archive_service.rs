@@ -179,11 +179,11 @@ impl ArchiveService {
 
         let resolved_address = self.resolve_archive(address).await?;
         info!("Updating archive at address [{}]", resolved_address);
+
+        // Download existing tar, failing before anything is built or uploaded if it can't be read in full
+        let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
         let tmp_dir = Self::create_tmp_dir()?;
         let tar_path = tmp_dir.join("archive.tar");
-
-        // Download existing tar
-        let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
         let mut tar_file = fs::File::create(&tar_path)?;
         tar_file.write_all(&existing_data)?;
 
@@ -231,11 +231,11 @@ impl ArchiveService {
 
         let resolved_address = self.resolve_archive(address).await?;
         info!("Truncating archive at address [{}]", resolved_address);
+
+        // Download existing tar, failing before anything is built or uploaded if it can't be read in full
+        let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
         let tmp_dir = Self::create_tmp_dir()?;
         let tar_path = tmp_dir.join("archive.tar");
-
-        // Download existing tar
-        let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
         let mut tar_file = fs::File::create(&tar_path)?;
         tar_file.write_all(&existing_data)?;
 
@@ -457,141 +457,90 @@ mod index_tests {
     }
 }
 
-/*#[cfg(test)]
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::resolver_service::MockResolverService;
-    use crate::service::file_service::MockFileService;
-    use crate::client::{MockPublicDataCachingClient, MockChunkCachingClient, MockArchiveCachingClient};
+    use std::time::Duration;
     use clap::Parser;
+    use crate::client::MockArchiveCachingClient;
+    use crate::error::GetError;
+    use crate::error::public_data_error::PublicDataError;
+    use crate::service::chunk_service::Chunk;
+    use crate::service::file_service::MockFileService;
+    use crate::service::public_data_service::MockPublicDataService;
+    use crate::service::resolver_service::MockResolverService;
 
+    const APP_PRIVATE_SEED: &str = "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce";
 
-    fn create_mock_service() -> ArchiveService {
-        let mock_client = MockPublicDataCachingClient::default();
-        let mut mock_chunk_client = MockChunkCachingClient::default();
-        mock_chunk_client.expect_clone()
-            .returning(|| {
-                let mut m = MockChunkCachingClient::default();
-                m.expect_clone().returning(MockChunkCachingClient::default);
-                m
-            });
-        let mock_archive_client = MockArchiveCachingClient::default();
-        let mut mock_resolver = MockResolverService::default();
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
-
-        mock_resolver.expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone()
-            .returning(|| {
-                let mut m = MockResolverService::default();
-                m.expect_resolve_name()
-                    .returning(|address| Some(address.clone()));
-                m
-            });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-
-        ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config)
+    fn config() -> AntTpConfig {
+        AntTpConfig::parse_from(&["anttp", "--app-private-seed", APP_PRIVATE_SEED])
     }
 
-    #[test]
-    fn test_truncate_archive() {
-        let mut mock_client = MockPublicDataCachingClient::default();
+    fn resolver() -> MockResolverService {
+        let mut resolver_service = MockResolverService::default();
+        resolver_service.expect_resolve_name().returning(|address| Some(address.clone()));
+        resolver_service
+    }
 
-        // Prepare initial tar data
-        let mut initial_tar = Vec::new();
+    // an archive client holding an archive with the given index
+    fn archive_client(index: &'static str) -> MockArchiveCachingClient {
+        let mut archive_caching_client = MockArchiveCachingClient::default();
+        archive_caching_client.expect_archive_get()
+            .returning(move |address| Ok(Archive::build_from_tar(&address, Bytes::from(index))));
+        archive_caching_client
+    }
+
+    fn service(public_data_service: MockPublicDataService, archive_caching_client: MockArchiveCachingClient, file_service: MockFileService) -> ArchiveService {
+        ArchiveService::new(public_data_service, archive_caching_client, file_service, resolver(), config())
+    }
+
+    fn tar_of(files: &[(&str, &[u8])]) -> Bytes {
+        let mut tar = Vec::new();
         {
-            let mut builder = Builder::new(&mut initial_tar);
-            let data = b"content1";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_path("keep.txt").unwrap();
-            header.set_cksum();
-            builder.append(&header, &data[..]).unwrap();
-
-            let data2 = b"content2";
-            let mut header2 = tar::Header::new_gnu();
-            header2.set_size(data2.len() as u64);
-            header2.set_path("delete.txt").unwrap();
-            header2.set_cksum();
-            builder.append(&header2, &data2[..]).unwrap();
-
+            let mut builder = Builder::new(&mut tar);
+            for (path, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_path(path).unwrap();
+                header.set_cksum();
+                builder.append(&header, *data).unwrap();
+            }
             builder.finish().unwrap();
         }
-
-        let initial_tar_bytes = Bytes::from(initial_tar);
-        let get_tar_bytes = initial_tar_bytes.clone();
-        mock_client.expect_data_get_public()
-            .returning(move |_| Ok(get_tar_bytes.clone()));
-
-        let xor_name = XorName::default();
-
-        mock_client.expect_data_put_public()
-            .returning(|_, _| Ok(XorName::default()));
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver.expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone()
-            .returning(|| {
-                let mut m = MockResolverService::default();
-                m.expect_resolve_name()
-                    .returning(|address| Some(address.clone()));
-                m
-            });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mock_archive_client = MockArchiveCachingClient::default();
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
-
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-
-        let wallet = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-        let result = tokio::runtime::Runtime::new().unwrap().block_on(
-            service.truncate_archive(xor_name.encode_hex(), "delete.txt".to_string(), wallet, StoreType::Memory)
-        ).unwrap();
-
-        assert!(result.address.is_some());
+        Bytes::from(tar)
     }
 
-    #[test]
-    fn test_get_archive_directory_listing() {
-        let mock_client = MockPublicDataCachingClient::default();
-        let mut mock_archive_client = MockArchiveCachingClient::default();
+    fn tar_paths(tar: &[u8]) -> Vec<String> {
+        tar::Archive::new(tar).entries().unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_str().unwrap().to_string())
+            .collect()
+    }
 
-        // Prepare index data
-        let index_data = "file1.txt 512 11\n";
+    #[tokio::test]
+    async fn test_truncate_archive() {
+        let mut public_data_service = MockPublicDataService::default();
+        let tar = tar_of(&[("keep.txt", b"content1"), ("delete.txt", b"content2")]);
+        public_data_service.expect_get_public_data_binary().returning(move |_| Ok(tar.clone()));
+        let uploaded = Arc::new(std::sync::Mutex::new(Bytes::new()));
+        let uploaded_by_mock = uploaded.clone();
+        public_data_service.expect_create_public_data().times(1).returning(move |bytes, _| {
+            *uploaded_by_mock.lock().unwrap() = bytes;
+            Ok(Chunk::new(None, Some(XorName::from([1; 32]).encode_hex())))
+        });
+        let service = service(public_data_service, archive_client(""), MockFileService::default());
 
-        mock_archive_client.expect_archive_get()
-            .returning(move |_| Ok(Bytes::from(index_data)));
+        let result = service.truncate_archive(XorName::default().encode_hex(), "delete.txt".to_string(), StoreType::Memory).await.unwrap();
 
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver.expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone()
-            .returning(|| {
-                let mut m = MockResolverService::default();
-                m.expect_resolve_name()
-                    .returning(|address| Some(address.clone()));
-                m
-            });
+        assert_eq!(result.address, Some(XorName::from([1; 32]).encode_hex()));
+        assert_eq!(tar_paths(&uploaded.lock().unwrap()), vec!["keep.txt", "archive.tar.idx"]);
+    }
 
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        let config = AntTpConfig::parse_from(&["anttp"]);
+    #[tokio::test]
+    async fn test_get_archive_directory_listing() {
+        let service = service(MockPublicDataService::default(), archive_client("file1.txt 512 11\n"), MockFileService::default());
 
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-
-        let xor_name = XorName::default();
-
-        let result = tokio::runtime::Runtime::new().unwrap().block_on(
-            service.get_archive(xor_name.encode_hex(), None)
-        ).unwrap();
+        let result = service.get_archive(XorName::default().encode_hex(), None).await.unwrap();
 
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].display, "file1.txt");
@@ -599,341 +548,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_push_archive_success() {
-        let mut mock_client = MockPublicDataCachingClient::default();
-        let xor_name = XorName::default();
-        let expected_hex = xor_name.encode_hex();
-        let bytes = Bytes::from("test tar data");
-
-        let get_bytes = bytes.clone();
-        mock_client
-            .expect_data_get_public()
-            .returning(move |_| Ok(get_bytes.clone()));
-
-        mock_client
-            .expect_data_put_public()
-            .returning(move |_, _| Ok(xor_name));
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver.expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone()
-            .returning(|| {
-                let mut m = MockResolverService::default();
-                m.expect_resolve_name()
-                    .returning(|address| Some(address.clone()));
-                m
-            });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
+    async fn test_get_archive_file() {
         let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        let mock_archive_client = MockArchiveCachingClient::default();
-        let config = AntTpConfig::parse_from(&["anttp"]);
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-        
-        let wallet = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-
-        let result = service.push_archive(xor_name.encode_hex(), wallet, StoreType::Network).await;
-        assert!(result.is_ok());
-        let upload = result.unwrap();
-        assert_eq!(upload.address, Some(expected_hex));
-    }
-
-    #[test]
-    fn test_get_archive_file() {
-        let mock_client = MockPublicDataCachingClient::default();
-        let mut mock_archive_client = MockArchiveCachingClient::default();
-
-        // Prepare index data
-        let index_data = "file1.txt 512 8\n";
-
-        mock_archive_client.expect_archive_get()
-            .returning(move |_| Ok(Bytes::from(index_data)));
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver.expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone()
-            .returning(|| {
-                let mut m = MockResolverService::default();
-                m.expect_resolve_name()
-                    .returning(|address| Some(address.clone()));
-                m
-            });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        
         file_service.expect_download_data_bytes()
+            .withf(|_, offset, size| *offset == 512 && *size == 8)
             .returning(|_, _, _| Ok(bytes::BytesMut::from(b"content1".as_slice())));
+        let service = service(MockPublicDataService::default(), archive_client("file1.txt 512 8\n"), file_service);
 
-        let config = AntTpConfig::parse_from(&["anttp"]);
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-
-        let xor_name = XorName::default();
-        let address = xor_name.encode_hex();
-
-        let result = tokio::runtime::Runtime::new().unwrap().block_on(
-            service.get_archive(address, Some("file1.txt".to_string()))
-        ).unwrap();
+        let result = service.get_archive(XorName::default().encode_hex(), Some("file1.txt".to_string())).await.unwrap();
 
         assert!(result.items.is_empty());
         assert_eq!(BASE64_STANDARD.decode(result.content).unwrap(), b"content1");
     }
 
+    #[tokio::test]
+    async fn test_push_archive_success() {
+        let mut public_data_service = MockPublicDataService::default();
+        let expected_hex: String = XorName::from([2; 32]).encode_hex();
+        let returned_hex = expected_hex.clone();
+        public_data_service.expect_push_public_data()
+            .returning(move |_, _| Ok(Chunk::new(None, Some(returned_hex.clone()))));
+        let service = service(public_data_service, archive_client(""), MockFileService::default());
+
+        let upload = service.push_archive(XorName::default().encode_hex(), StoreType::Network).await.unwrap();
+
+        assert_eq!(upload.address, Some(expected_hex));
+    }
+
     #[test]
     fn test_rebuild_with_index() {
-        let service = create_mock_service();
+        let service = service(MockPublicDataService::default(), MockArchiveCachingClient::default(), MockFileService::default());
         let tmp_dir = ArchiveService::create_tmp_dir().unwrap();
         let tar_path = tmp_dir.join("test.tar");
-        
-        // Create initial tar
-        {
-            let file = fs::File::create(&tar_path).unwrap();
-            let mut builder = Builder::new(file);
-            let mut header = tar::Header::new_gnu();
-            let data = b"content";
-            header.set_size(data.len() as u64);
-            header.set_path("test.txt").unwrap();
-            header.set_cksum();
-            builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
-        }
-        
+        fs::write(&tar_path, tar_of(&[("test.txt", b"content")])).unwrap();
+
         let final_tar_path = service.rebuild_with_index(&tar_path, &tmp_dir).unwrap();
-        assert!(final_tar_path.exists());
-        
-        // Verify final tar contains both file and index
-        let file = fs::File::open(final_tar_path).unwrap();
-        let mut archive = tar::Archive::new(file);
-        let entries: Vec<_> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_str().unwrap().to_string()).collect();
-        
-        assert!(entries.contains(&"test.txt".to_string()));
-        assert!(entries.contains(&"archive.tar.idx".to_string()));
-        
+
+        assert_eq!(tar_paths(&fs::read(final_tar_path).unwrap()), vec!["test.txt", "archive.tar.idx"]);
         ArchiveService::purge_tmp_dir(&tmp_dir);
     }
 
-    #[test]
-    fn test_concurrent_truncate_same_address_serialized() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
-        use std::thread::sleep;
-
-        let mut mock_client = MockPublicDataCachingClient::default();
-
-        // Prepare minimal tar data returned by get
-        let mut initial_tar = Vec::new();
-        {
-            let mut builder = Builder::new(&mut initial_tar);
-            let data = b"content1";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_path("keep.txt").unwrap();
-            header.set_cksum();
-            builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
-        }
-        let initial_tar_bytes = Bytes::from(initial_tar);
-        // Shared counter across clones
-        let put_counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_orig = Arc::clone(&put_counter);
-        let getb_for_orig = initial_tar_bytes.clone();
-        mock_client
-            .expect_data_get_public()
-            .returning(move |_| Ok(getb_for_orig.clone()));
-        mock_client
-            .expect_data_put_public()
-            .returning(move |_, _| {
-                counter_for_orig.fetch_add(1, Ordering::SeqCst);
-                sleep(Duration::from_millis(100));
-                Ok(XorName::from([1; 32]))
-            });
-        // Service clones underlying client during concurrent calls; configure clones similarly
-        let getb_for_clone = initial_tar_bytes.clone();
-        let counter_for_clone = Arc::clone(&put_counter);
-        mock_client
-            .expect_clone()
-            .returning(move || {
-                let mut m = MockPublicDataCachingClient::default();
-                let getb = getb_for_clone.clone();
-                let c = Arc::clone(&counter_for_clone);
-                m.expect_data_get_public().returning(move |_| Ok(getb.clone()));
-                m.expect_data_put_public().returning(move |_, _| {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    sleep(Duration::from_millis(100));
-                    Ok(XorName::from([1; 32]))
-                });
-                m
-            });
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver
-            .expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone().returning(|| {
-            let mut m = MockResolverService::default();
-            m.expect_resolve_name()
-                .returning(|address| Some(address.clone()));
-            // Allow further clones of the resolver mock
-            m.expect_clone()
-                .returning(|| {
-                    let mut inner = MockResolverService::default();
-                    inner.expect_resolve_name().returning(|address| Some(address.clone()));
-                    inner.expect_clone().returning(MockResolverService::default);
-                    inner
-                });
-            m
+    // an archive service whose uploads take a while, recording each read, and each upload as it finishes.
+    // mockall runs one call of a method at a time, so overlapping uploads can't be seen directly: a
+    // truncate that isn't waiting for another reads while the other's upload is still in progress.
+    fn slow_upload_service() -> (Arc<ArchiveService>, Arc<std::sync::Mutex<Vec<&'static str>>>) {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut public_data_service = MockPublicDataService::default();
+        let tar = tar_of(&[("keep.txt", b"content1")]);
+        let read_events = events.clone();
+        public_data_service.expect_get_public_data_binary().returning(move |_| {
+            read_events.lock().unwrap().push("read");
+            Ok(tar.clone())
         });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        let mut mock_archive_client = MockArchiveCachingClient::default();
-        mock_archive_client.expect_clone().returning(MockArchiveCachingClient::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let wallet1 = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-        let wallet2 = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-        let addr = hex::encode(XorName::from([9; 32]));
-
-        let start = Instant::now();
-        rt.block_on(async {
-            let s1 = service.clone();
-            let s2 = service.clone();
-            let addr_a = addr.clone();
-            let addr_b = addr.clone();
-            let f1 = tokio::spawn(async move {
-                s1.truncate_archive(addr_a, "keep.txt".to_string(), wallet1, StoreType::Memory)
-                    .await
-                    .unwrap()
-            });
-            let f2 = tokio::spawn(async move {
-                s2.truncate_archive(addr_b, "keep.txt".to_string(), wallet2, StoreType::Memory)
-                    .await
-                    .unwrap()
-            });
-            let _ = futures_util::future::join(f1, f2).await;
+        let upload_events = events.clone();
+        public_data_service.expect_create_public_data().returning(move |_, _| {
+            // block_in_place, so the other truncate isn't left queued behind this one on the same worker
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+            upload_events.lock().unwrap().push("uploaded");
+            Ok(Chunk::new(None, Some(XorName::from([1; 32]).encode_hex())))
         });
-        let elapsed = start.elapsed();
-
-        // Both puts were called, second should wait for first (so total >= one delay)
-        assert_eq!(put_counter.load(Ordering::SeqCst), 2);
-        assert!(elapsed >= Duration::from_millis(180));
+        let service = Arc::new(service(public_data_service, archive_client(""), MockFileService::default()));
+        (service, events)
     }
 
-    #[test]
-    fn test_concurrent_truncate_different_addresses_parallel() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
-        use std::thread::sleep;
-
-        let mut mock_client = MockPublicDataCachingClient::default();
-
-        // Prepare minimal tar data returned by get
-        let mut initial_tar = Vec::new();
-        {
-            let mut builder = Builder::new(&mut initial_tar);
-            let data = b"content1";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_path("keep.txt").unwrap();
-            header.set_cksum();
-            builder.append(&header, &data[..]).unwrap();
-            builder.finish().unwrap();
-        }
-        let initial_tar_bytes = Bytes::from(initial_tar);
-        // Shared counter across clones
-        let call_counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_orig = Arc::clone(&call_counter);
-        let getb_for_orig = initial_tar_bytes.clone();
-        mock_client
-            .expect_data_get_public()
-            .returning(move |_| Ok(getb_for_orig.clone()));
-        mock_client
-            .expect_data_put_public()
-            .returning(move |_, _| {
-                counter_for_orig.fetch_add(1, Ordering::SeqCst);
-                sleep(Duration::from_millis(100));
-                Ok(XorName::from([3; 32]))
-            });
-        // Service clones underlying client during concurrent calls; configure clones similarly
-        let getb_for_clone = initial_tar_bytes.clone();
-        let counter_for_clone = Arc::clone(&call_counter);
-        mock_client
-            .expect_clone()
-            .returning(move || {
-                let mut m = MockPublicDataCachingClient::default();
-                let getb = getb_for_clone.clone();
-                let c = Arc::clone(&counter_for_clone);
-                m.expect_data_get_public().returning(move |_| Ok(getb.clone()));
-                m.expect_data_put_public().returning(move |_, _| {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    sleep(Duration::from_millis(100));
-                    Ok(XorName::from([3; 32]))
-                });
-                m
-            });
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver
-            .expect_resolve_name()
-            .returning(|address| Some(address.clone()));
-        mock_resolver.expect_clone().returning(|| {
-            let mut m = MockResolverService::default();
-            m.expect_resolve_name()
-                .returning(|address| Some(address.clone()));
-            // Allow further clones of the resolver mock
-            m.expect_clone()
-                .returning(|| {
-                    let mut inner = MockResolverService::default();
-                    inner.expect_resolve_name().returning(|address| Some(address.clone()));
-                    inner.expect_clone().returning(MockResolverService::default);
-                    inner
-                });
-            m
-        });
-
-        let public_data_service = PublicDataService::new(mock_client, mock_resolver.clone());
-        let mut file_service = MockFileService::default();
-        file_service.expect_clone().returning(MockFileService::default);
-        let mut mock_archive_client = MockArchiveCachingClient::default();
-        mock_archive_client.expect_clone().returning(MockArchiveCachingClient::default);
-        let config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", "55dcbc4624699d219b8ec293339a3b81e68815397f5a502026784d8122d09fce"]);
-        let service = ArchiveService::new(public_data_service, mock_archive_client, file_service, mock_resolver, config);
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let wallet1 = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-        let wallet2 = Wallet::new_with_random_wallet(EvmNetwork::ArbitrumOne);
-        let addr1 = hex::encode(XorName::from([9; 32]));
-        let addr2 = hex::encode(XorName::from([8; 32]));
-
-        let start = Instant::now();
-        rt.block_on(async {
-            let s1 = service.clone();
-            let s2 = service.clone();
-            let a1 = addr1.clone();
-            let a2 = addr2.clone();
-            let f1 = tokio::spawn(async move {
-                s1.truncate_archive(a1, "keep.txt".to_string(), wallet1, StoreType::Memory)
-                    .await
-                    .unwrap()
-            });
-            let f2 = tokio::spawn(async move {
-                s2.truncate_archive(a2, "keep.txt".to_string(), wallet2, StoreType::Memory)
-                    .await
-                    .unwrap()
-            });
-            let _ = futures_util::future::join(f1, f2).await;
-        });
-        let elapsed = start.elapsed();
-
-        // Both puts were called; elapsed should be close to single sleep (i.e., significantly less than serial 2x)
-        assert_eq!(call_counter.load(Ordering::SeqCst), 2);
-        assert!(elapsed < Duration::from_millis(180));
+    async fn truncate_both(service: &Arc<ArchiveService>, address_a: String, address_b: String) {
+        let (service_a, service_b) = (service.clone(), service.clone());
+        let a = tokio::spawn(async move { service_a.truncate_archive(address_a, "delete.txt".to_string(), StoreType::Memory).await.unwrap() });
+        let b = tokio::spawn(async move { service_b.truncate_archive(address_b, "delete.txt".to_string(), StoreType::Memory).await.unwrap() });
+        a.await.unwrap();
+        b.await.unwrap();
     }
-}*/
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_truncate_same_address_serialized() {
+        let (service, events) = slow_upload_service();
+        let address: String = XorName::from([9; 32]).encode_hex();
+
+        truncate_both(&service, address.clone(), address).await;
+
+        assert_eq!(*events.lock().unwrap(), vec!["read", "uploaded", "read", "uploaded"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_truncate_different_addresses_parallel() {
+        let (service, events) = slow_upload_service();
+
+        truncate_both(&service, XorName::from([9; 32]).encode_hex(), XorName::from([8; 32]).encode_hex()).await;
+
+        assert_eq!(*events.lock().unwrap(), vec!["read", "read", "uploaded", "uploaded"]);
+    }
+
+    // an archive that exists, but whose data can't be read in full
+    fn service_with_failed_read() -> ArchiveService {
+        let mut public_data_service = MockPublicDataService::default();
+        public_data_service.expect_get_public_data_binary()
+            .returning(|_| Err(PublicDataError::GetError(GetError::RecordNotFound("chunk missing".to_string()))));
+        public_data_service.expect_create_public_data().never();
+        public_data_service.expect_push_public_data().never();
+        service(public_data_service, archive_client(""), MockFileService::default())
+    }
+
+    #[tokio::test]
+    async fn test_truncate_archive_uploads_nothing_when_the_read_fails() {
+        let result = service_with_failed_read()
+            .truncate_archive(XorName::default().encode_hex(), "delete.txt".to_string(), StoreType::Network).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_update_archive_uploads_nothing_when_the_read_fails() {
+        let archive_form = MultipartForm(ArchiveForm { files: Vec::new() });
+
+        let result = service_with_failed_read()
+            .update_archive(XorName::default().encode_hex(), None, archive_form, StoreType::Network).await;
+
+        assert!(result.is_err());
+    }
+}

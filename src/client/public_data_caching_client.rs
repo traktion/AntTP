@@ -13,6 +13,7 @@ use crate::client::command::public_data::create_public_data_command::CreatePubli
 #[double]
 use crate::client::StreamingClient;
 use crate::error::{CreateError, GetError};
+use crate::error::chunk_error::ChunkError;
 use crate::controller::StoreType;
 use crate::error::public_data_error::PublicDataError;
 
@@ -101,6 +102,8 @@ impl PublicDataCachingClient {
                 info!("retrieved public data for [{}] with size [{}]", addr_hex, bytes.len());
                 Ok(bytes)
             },
+            // keep not found (404) apart from network errors (502)
+            Err(ChunkError::GetError(e)) => Err(e.into()),
             Err(e) => Err(GetError::RecordNotFound(
                 format!("Failed to download stream at address [{}] with error [{}]", addr_hex, e.to_string())).into()),
         }
@@ -177,6 +180,23 @@ mod tests {
             assert_eq!(cached_content, chunk.content.to_vec());
         }
         root_data_map
+    }
+
+    async fn data_get_public_error(error: ChunkError) -> PublicDataError {
+        let mut streaming_client = MockStreamingClient::default();
+        let error = std::sync::Mutex::new(Some(error));
+        streaming_client.expect_download_stream().returning(move |_, _, _| Err(error.lock().unwrap().take().unwrap()));
+        let client = PublicDataCachingClient::new(MockCachingClient::default(), streaming_client);
+        client.data_get_public(&XorName::default()).await.err().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_data_get_public_keeps_not_found_and_network_errors_apart() {
+        let not_found = data_get_public_error(GetError::RecordNotFound("chunk missing".to_string()).into()).await;
+        assert!(matches!(not_found, PublicDataError::GetError(GetError::RecordNotFound(_))), "got {:?}", not_found);
+
+        let network = data_get_public_error(GetError::NetworkOffline("connection reset".to_string()).into()).await;
+        assert!(matches!(network, PublicDataError::GetError(GetError::NetworkOffline(_))), "got {:?}", network);
     }
 
     #[tokio::test]

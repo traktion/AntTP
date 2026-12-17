@@ -108,7 +108,7 @@ impl McpTool {
         &self,
         Parameters(CreateArchiveRequest { files, path, store_type }): Parameters<CreateArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let archive_form = self.map_to_archive_multipart_form(files)?;
+        let archive_form = Self::map_to_archive_multipart_form(files).await?;
         Ok(self.archive_service.create_archive(
             path,
             archive_form,
@@ -121,7 +121,7 @@ impl McpTool {
         &self,
         Parameters(UpdateArchiveRequest { address, files, path, store_type }): Parameters<UpdateArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let archive_form = self.map_to_archive_multipart_form(files)?;
+        let archive_form = Self::map_to_archive_multipart_form(files).await?;
         Ok(self.archive_service.update_archive(
             address,
             path,
@@ -169,7 +169,14 @@ impl McpTool {
         ).await?.into())
     }
 
-    pub(crate) fn map_to_archive_multipart_form(&self, files: HashMap<String, String>) -> Result<MultipartForm<ArchiveForm>, ErrorData> {
+    /// Decodes the files and writes them to temporary files on a blocking thread, as they may be
+    /// large and this runs on an HTTP worker (see #319).
+    pub(crate) async fn map_to_archive_multipart_form(files: HashMap<String, String>) -> Result<MultipartForm<ArchiveForm>, ErrorData> {
+        tokio::task::spawn_blocking(move || Self::write_temp_files(files)).await
+            .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, format!("Failed to write temp files: {}", e), None))?
+    }
+
+    fn write_temp_files(files: HashMap<String, String>) -> Result<MultipartForm<ArchiveForm>, ErrorData> {
         let mut temp_files = Vec::new();
 
         for (name, content_base64) in files {

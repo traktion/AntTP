@@ -25,7 +25,13 @@ impl ArchiveHandler {
         Self { archive_service }
     }
 
-    fn map_to_multipart_form(&self, files: Vec<ProtoFile>) -> Result<MultipartForm<ArchiveForm>, Status> {
+    /// Writes the files to temporary files on a blocking thread, as they may be large (see #319).
+    async fn map_to_multipart_form(files: Vec<ProtoFile>) -> Result<MultipartForm<ArchiveForm>, Status> {
+        tokio::task::spawn_blocking(move || Self::write_temp_files(files)).await
+            .map_err(|e| Status::internal(format!("Failed to write temp files: {}", e)))?
+    }
+
+    fn write_temp_files(files: Vec<ProtoFile>) -> Result<MultipartForm<ArchiveForm>, Status> {
         let mut temp_files = Vec::new();
         for file in files {
             let mut temp_file = tempfile::NamedTempFile::new().map_err(|e|
@@ -89,7 +95,7 @@ impl ArchiveServiceTrait for ArchiveHandler {
         request: Request<CreateArchiveRequest>,
     ) -> Result<Response<ArchiveResponse>, Status> {
         let req = request.into_inner();
-        let archive_form = self.map_to_multipart_form(req.files)?;
+        let archive_form = Self::map_to_multipart_form(req.files).await?;
 
         let result = self.archive_service.create_archive(
             req.path,
@@ -105,7 +111,7 @@ impl ArchiveServiceTrait for ArchiveHandler {
         request: Request<UpdateArchiveRequest>,
     ) -> Result<Response<ArchiveResponse>, Status> {
         let req = request.into_inner();
-        let archive_form = self.map_to_multipart_form(req.files)?;
+        let archive_form = Self::map_to_multipart_form(req.files).await?;
 
         let result = self.archive_service.update_archive(
             req.address,

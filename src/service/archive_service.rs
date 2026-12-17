@@ -143,24 +143,18 @@ impl ArchiveService {
 
     pub async fn create_archive(&self, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>, store_type: StoreType) -> Result<Upload, ArchiveError> {
         info!("Creating new archive");
-        let tmp_dir = Self::create_tmp_dir()?;
-        let tar_path = tmp_dir.join("archive.tar");
+        let app_private_key = self.app_private_key()?;
+        let tar_data = Self::build_tar_blocking(move |tmp_dir| {
+            let tar_path = tmp_dir.join("archive.tar");
+            {
+                let mut builder = Builder::new(fs::File::create(&tar_path)?);
+                Self::build_tar_from_form(&mut builder, target_path, archive_form)?;
+                builder.finish()?;
+            }
+            Self::build_indexed_tar(&tar_path, tmp_dir, &app_private_key)
+        }).await?;
 
-        // Create new tar file
-        {
-            let tar_file = fs::File::create(&tar_path)?;
-            let mut builder = Builder::new(tar_file);
-            self.build_tar_from_form(&mut builder, target_path, archive_form)?;
-            builder.finish()?;
-        }
-
-        // Generate index and create final tar
-        let final_tar_path = self.rebuild_with_index(&tar_path, &tmp_dir)?;
-
-        // Upload as public data
-        let result = self.upload_tar(&final_tar_path, store_type).await;
-        Self::purge_tmp_dir(&tmp_dir);
-        result
+        self.upload_tar(tar_data, store_type).await
     }
 
     pub async fn push_archive(&self, address: String, store_type: StoreType) -> Result<Upload, ArchiveError> {
@@ -182,43 +176,21 @@ impl ArchiveService {
 
         // Download existing tar, failing before anything is built or uploaded if it can't be read in full
         let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
-        let tmp_dir = Self::create_tmp_dir()?;
-        let tar_path = tmp_dir.join("archive.tar");
-        let mut tar_file = fs::File::create(&tar_path)?;
-        tar_file.write_all(&existing_data)?;
+        let app_private_key = self.app_private_key()?;
 
-        // Create a new tar by adding files from existing tar AND new files from form
-        let updated_tar_path = tmp_dir.join("updated_archive.tar");
-        {
-            let updated_tar_file = fs::File::create(&updated_tar_path)?;
-            let mut builder = Builder::new(updated_tar_file);
-
-            // Add existing entries
-            let mut existing_tar_file = fs::File::open(&tar_path)?;
-            let mut archive = tar::Archive::new(&mut existing_tar_file);
-            for entry_result in archive.entries()? {
-                let mut entry = entry_result?;
-                let header = entry.header().clone();
-                let path = entry.path()?.to_path_buf();
-                // Skip existing index if it exists, it will be recreated
-                if path.to_str() == Some("archive.tar.idx") {
-                    continue;
-                }
-                builder.append_data(&mut header.clone(), path, &mut entry)?;
+        // Create a new tar from the existing entries AND the new files from the form
+        let tar_data = Self::build_tar_blocking(move |tmp_dir| {
+            let updated_tar_path = tmp_dir.join("updated_archive.tar");
+            {
+                let mut builder = Builder::new(fs::File::create(&updated_tar_path)?);
+                Self::copy_entries(&mut builder, &existing_data, |_| true)?;
+                Self::build_tar_from_form(&mut builder, target_path, archive_form)?;
+                builder.finish()?;
             }
+            Self::build_indexed_tar(&updated_tar_path, tmp_dir, &app_private_key)
+        }).await?;
 
-            // Add new files from form
-            self.build_tar_from_form(&mut builder, target_path, archive_form)?;
-            builder.finish()?;
-        }
-
-        // Generate index and create final tar
-        let final_tar_path = self.rebuild_with_index(&updated_tar_path, &tmp_dir)?;
-
-        // Upload as public data
-        let result = self.upload_tar(&final_tar_path, store_type).await;
-        Self::purge_tmp_dir(&tmp_dir);
-        result
+        self.upload_tar(tar_data, store_type).await
     }
 
     pub async fn truncate_archive(&self, address: String, path: String, store_type: StoreType) -> Result<Upload, ArchiveError> {
@@ -234,55 +206,70 @@ impl ArchiveService {
 
         // Download existing tar, failing before anything is built or uploaded if it can't be read in full
         let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
-        let tmp_dir = Self::create_tmp_dir()?;
-        let tar_path = tmp_dir.join("archive.tar");
-        let mut tar_file = fs::File::create(&tar_path)?;
-        tar_file.write_all(&existing_data)?;
+        let app_private_key = self.app_private_key()?;
 
-        // Create a new tar by adding files from existing tar, omitting files at path
-        let updated_tar_path = tmp_dir.join("updated_archive.tar");
-        {
-            let updated_tar_file = fs::File::create(&updated_tar_path)?;
-            let mut builder = Builder::new(updated_tar_file);
-
+        // Create a new tar from the existing entries, omitting files at path
+        let tar_data = Self::build_tar_blocking(move |tmp_dir| {
             let sanitised_delete_path = path.trim_start_matches('/').trim_end_matches('/').to_string();
             let delete_prefix = format!("{}/", sanitised_delete_path);
-
-            // Add existing entries
-            let mut existing_tar_file = fs::File::open(&tar_path)?;
-            let mut archive = tar::Archive::new(&mut existing_tar_file);
-            for entry_result in archive.entries()? {
-                let mut entry = entry_result?;
-                let header = entry.header().clone();
-                let entry_path = entry.path()?.to_path_buf();
-                let entry_path_str = entry_path.to_str().unwrap_or_default();
-
-                // Skip existing index
-                if entry_path_str == "archive.tar.idx" {
-                    continue;
-                }
-
-                // Skip files at delete path
-                if entry_path_str == sanitised_delete_path || entry_path_str.starts_with(&delete_prefix) {
-                    info!("Skipping file [{}] from truncated archive", entry_path_str);
-                    continue;
-                }
-
-                builder.append_data(&mut header.clone(), entry_path, &mut entry)?;
+            let updated_tar_path = tmp_dir.join("updated_archive.tar");
+            {
+                let mut builder = Builder::new(fs::File::create(&updated_tar_path)?);
+                Self::copy_entries(&mut builder, &existing_data, |entry_path| {
+                    let deleted = entry_path == sanitised_delete_path || entry_path.starts_with(&delete_prefix);
+                    if deleted {
+                        info!("Skipping file [{}] from truncated archive", entry_path);
+                    }
+                    !deleted
+                })?;
+                builder.finish()?;
             }
-            builder.finish()?;
-        }
+            Self::build_indexed_tar(&updated_tar_path, tmp_dir, &app_private_key)
+        }).await?;
 
-        // Generate index and create final tar
-        let final_tar_path = self.rebuild_with_index(&updated_tar_path, &tmp_dir)?;
-
-        // Upload as public data
-        let result = self.upload_tar(&final_tar_path, store_type).await;
-        Self::purge_tmp_dir(&tmp_dir);
-        result
+        self.upload_tar(tar_data, store_type).await
     }
 
-    fn build_tar_from_form<W: Write>(&self, builder: &mut Builder<W>, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>) -> Result<(), ArchiveError> {
+    /// Builds a tar in a new temporary directory on a blocking thread, returning the tar that
+    /// `build` makes. The temporary directory is always removed.
+    ///
+    /// Building reads and writes the whole archive more than once, which takes seconds for large
+    /// ones. On an actix worker that would stall every connection on the worker, and its cached
+    /// clock, so kept-alive connections would be closed just as clients reuse them (#319).
+    async fn build_tar_blocking<F>(build: F) -> Result<Bytes, ArchiveError>
+    where
+        F: FnOnce(&Path) -> Result<PathBuf, ArchiveError> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let tmp_dir = Self::create_tmp_dir()?;
+            let result = build(&tmp_dir)
+                .and_then(|tar_path| Ok(Bytes::from(fs::read(tar_path)?)));
+            Self::purge_tmp_dir(&tmp_dir);
+            result
+        }).await
+            .map_err(|e| UpdateError::TemporaryStorage(format!("archive build task failed: {}", e)))?
+    }
+
+    /// Copies the entries of an existing tar, except its index (which is rebuilt) and any entry
+    /// whose path `keep` rejects.
+    fn copy_entries<W: Write>(builder: &mut Builder<W>, tar_data: &[u8], keep: impl Fn(&str) -> bool) -> Result<(), ArchiveError> {
+        let mut archive = tar::Archive::new(tar_data);
+        for entry_result in archive.entries()? {
+            let mut entry = entry_result?;
+            let mut header = entry.header().clone();
+            let path = entry.path()?.to_path_buf();
+            let skip = {
+                let path_str = path.to_str().unwrap_or_default();
+                path_str == "archive.tar.idx" || !keep(path_str)
+            };
+            if !skip {
+                builder.append_data(&mut header, path, &mut entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_tar_from_form<W: Write>(builder: &mut Builder<W>, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>) -> Result<(), ArchiveError> {
         for temp_file in archive_form.files.iter() {
             if let Some(raw_file_name) = &temp_file.file_name {
                 let mut file_path = PathBuf::new();
@@ -305,10 +292,9 @@ impl ArchiveService {
         Ok(())
     }
 
-    fn rebuild_with_index(&self, tar_path: &PathBuf, tmp_dir: &PathBuf) -> Result<PathBuf, ArchiveError> {
-        let app_private_key = self.ant_tp_config.get_app_private_key()
-            .map_err(|_| ArchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))?;
-        Self::build_indexed_tar(tar_path, tmp_dir, &app_private_key)
+    fn app_private_key(&self) -> Result<MlDsaSecretKey, ArchiveError> {
+        self.ant_tp_config.get_app_private_key()
+            .map_err(|_| ArchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))
     }
 
     /// Copies the tar entries to a new tar, then appends a signed archive.tar.idx as the last entry.
@@ -345,9 +331,8 @@ impl ArchiveService {
         Ok(final_tar_path)
     }
 
-    async fn upload_tar(&self, tar_path: &PathBuf, store_type: StoreType) -> Result<Upload, ArchiveError> {
-        let tar_data = fs::read(tar_path)?;
-        let chunk = self.public_data_service.create_public_data(Bytes::from(tar_data), store_type).await?;
+    async fn upload_tar(&self, tar_data: Bytes, store_type: StoreType) -> Result<Upload, ArchiveError> {
+        let chunk = self.public_data_service.create_public_data(tar_data, store_type).await?;
         Ok(Upload::from_chunk(chunk))
     }
 
@@ -576,13 +561,14 @@ mod tests {
     }
 
     #[test]
-    fn test_rebuild_with_index() {
+    fn test_build_indexed_tar_with_app_private_key() {
         let service = service(MockPublicDataService::default(), MockArchiveCachingClient::default(), MockFileService::default());
         let tmp_dir = ArchiveService::create_tmp_dir().unwrap();
         let tar_path = tmp_dir.join("test.tar");
         fs::write(&tar_path, tar_of(&[("test.txt", b"content")])).unwrap();
 
-        let final_tar_path = service.rebuild_with_index(&tar_path, &tmp_dir).unwrap();
+        let app_private_key = service.app_private_key().unwrap();
+        let final_tar_path = ArchiveService::build_indexed_tar(&tar_path, &tmp_dir, &app_private_key).unwrap();
 
         assert_eq!(tar_paths(&fs::read(final_tar_path).unwrap()), vec!["test.txt", "archive.tar.idx"]);
         ArchiveService::purge_tmp_dir(&tmp_dir);

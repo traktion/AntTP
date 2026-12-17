@@ -13,7 +13,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::ChunkCachingClient;
-use crate::error::{GetError, GetStreamError};
+use crate::error::GetStreamError;
 use crate::client::limited_stream::LimitedStream;
 use crate::error::chunk_error::ChunkError;
 use crate::service::resolver_service::ResolvedAddress;
@@ -123,10 +123,7 @@ impl FileService {
 
         let (range_from, range_to, range_length, is_range_request) = self.get_range(Some(&request), offset_modifier, content_length)?;
 
-        let chunk_receiver = match chunk_streamer.open(range_from, range_to).await {
-            Ok(chunk_receiver) => LimitedStream::for_range(chunk_receiver, range_from, range_to),
-            Err(e) => return Err(GetStreamError::BadReceiver(format!("failed to open chunk stream: {}", e)).into()),
-        };
+        let chunk_receiver = LimitedStream::for_range(chunk_streamer.open(range_from, range_to).await?, range_from, range_to);
 
         let extension = Path::new(&path_str).extension().unwrap_or_default().to_str().unwrap_or_default().to_string();
         let (maybe_response_range_from, maybe_response_range_to) =
@@ -137,16 +134,15 @@ impl FileService {
         Ok((chunk_receiver, RangeProps::new(maybe_response_range_from, maybe_response_range_to, content_length, extension)))
     }
 
-    async fn get_content_length(&self, chunk_streamer: &ChunkStreamer<ChunkCachingClient>, size_modifier: u64) -> Result<u64, GetStreamError> {
+    async fn get_content_length(&self, chunk_streamer: &ChunkStreamer<ChunkCachingClient>, size_modifier: u64) -> Result<u64, ChunkError> {
         if size_modifier > 0 {
             // file is in an archive (so, we already have the size)
             Ok(size_modifier)
         } else {
-            // file is standalone (so, need to calculate the size). Self-encrypted data is at least
-            // 3 bytes, so a size of 0 means the data map could not be resolved, not an empty file.
-            match u64::try_from(chunk_streamer.get_stream_size().await) {
-                Ok(total_size) if total_size > 0 => Ok(total_size),
-                _ => Err(GetStreamError::BadReceiver("failed to get stream size".to_string())),
+            // file is standalone (so, need to calculate the size)
+            match chunk_streamer.get_stream_size().await? {
+                0 => Err(GetStreamError::BadReceiver("data is empty".to_string()).into()),
+                total_size => Ok(total_size),
             }
         }
     }
@@ -239,9 +235,7 @@ impl FileService {
                     match chunk_receiver.next().await {
                         Some(item) => match item {
                             Ok(bytes) => buf.put(bytes),
-                            Err(e) => {
-                                return Err(ChunkError::GetError(GetError::RecordNotFound(e.to_string())));
-                            },
+                            Err(e) => return Err(e.into()),
                         },
                         None => has_data = false
                     };
@@ -265,10 +259,7 @@ impl FileService {
         let content_length = self.get_content_length(&chunk_streamer, size_modifier).await?;
         let (range_from, range_to, _, _) = self.get_range(None, range_from, content_length)?;
 
-        match chunk_streamer.open(range_from, range_to).await {
-            Ok(chunk_receiver) => Ok(LimitedStream::for_range(chunk_receiver, range_from, range_to)),
-            Err(e) => Err(GetStreamError::BadReceiver(format!("failed to open chunk stream: {}", e)).into()),
-        }
+        Ok(LimitedStream::for_range(chunk_streamer.open(range_from, range_to).await?, range_from, range_to))
     }
 }
 
@@ -278,6 +269,7 @@ mod tests {
     use actix_web::test::TestRequest;
     use ant_core::data::DataChunk;
     use crate::client::MockChunkCachingClient;
+    use crate::error::GetError;
 
     fn create_test_service(mock_chunk_caching_client: MockChunkCachingClient) -> FileService {
         let mut mock_chunk_caching_client = mock_chunk_caching_client;
@@ -682,17 +674,37 @@ mod tests {
         assert_eq!(response.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
     }
 
-    #[actix_web::test]
+    // multi_thread, as resolving a child data map blocks in place
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_download_data_request_unknown_size_is_not_unsatisfiable() {
-        // the data map chunk can't be resolved, so the stream size can't be found
+        // a child (shrunk) data map whose chunks are missing, so the stream size can't be found
+        let (_, data_map) = chunk_streamer::chunk_encrypter::ChunkEncrypter::new()
+            .encrypt(true, test_blob(BLOB_SIZE)).await.expect("encrypt");
+        assert!(data_map.is_child());
         let xor_name = XorName::from([9u8; 32]);
+        let data_map_chunk = DataChunk::new(xor_name, bytes::Bytes::from(rmp_serde::to_vec(&data_map).unwrap()));
         let mut mock = chunk_client_for(std::sync::Arc::new(std::collections::HashMap::new()));
-        mock.expect_chunk_get_internal()
-            .returning(move |_| Ok(DataChunk::new(xor_name, bytes::Bytes::from_static(b"not a data map"))));
+        mock.expect_chunk_get_internal().returning(move |_| Ok(data_map_chunk.clone()));
         let service = FileService { chunk_caching_client: mock, download_threads: 8 };
 
         let error = download_range(&service, xor_name, "bytes=0-", 0, 0).await.err().expect("size should be unknown");
-        assert!(matches!(error, ChunkError::GetStreamError(GetStreamError::BadReceiver(_))), "{:?}", error);
-        assert_eq!(actix_web::ResponseError::status_code(&error), actix_http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(error, ChunkError::GetError(GetError::RecordNotFound(_))), "{:?}", error);
+        assert_eq!(actix_web::ResponseError::status_code(&error), actix_http::StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn test_download_data_request_raw_chunk_is_served_in_full() {
+        // a chunk that isn't a data map is raw data
+        let raw = bytes::Bytes::from_static(b"not a data map");
+        let xor_name = XorName::from([9u8; 32]);
+        let mut mock = chunk_client_for(std::sync::Arc::new(std::collections::HashMap::new()));
+        let raw_chunk = DataChunk::new(xor_name, raw.clone());
+        mock.expect_chunk_get_internal().returning(move |_| Ok(raw_chunk.clone()));
+        let service = FileService { chunk_caching_client: mock, download_threads: 8 };
+
+        let (bytes, range_props) = download_range(&service, xor_name, "bytes=0-", 0, 0).await.unwrap();
+
+        assert_eq!(bytes, raw.to_vec());
+        assert_eq!(range_props.content_length(), raw.len() as u64);
     }
 }

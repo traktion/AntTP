@@ -11,6 +11,7 @@ use crate::client::Written;
 use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::command::chunk::create_chunk_command::CreateChunkCommand;
 use crate::error::chunk_error::ChunkError;
+use crate::error::GetError;
 use crate::controller::StoreType;
 
 #[derive(Clone)]
@@ -36,6 +37,12 @@ mock! {
         async fn chunk_get(&self, address: &XorName) -> ant_core::data::error::Result<Option<DataChunk>>;
     }
 }
+
+/// The network has no chunk at the address, as opposed to the chunk not being fetched, so
+/// callers can tell a missing chunk (404) from a network failure (502).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ChunkNotFound(String);
 
 impl ChunkCachingClient {
     pub fn new(caching_client: CachingClient) -> Self {
@@ -84,7 +91,7 @@ impl ChunkCachingClient {
                     }
                     Ok(None) => {
                         error!("Failed to retrieve chunk for [{}] from network", hex::encode(local_address));
-                        Err(anyhow::anyhow!(format!("Failed to retrieve chunk for [{}] from network", hex::encode(local_address))))
+                        Err(anyhow::Error::new(ChunkNotFound(format!("Chunk [{}] not found on the network", hex::encode(local_address)))))
                     }
                     Err(err) => {
                         error!("Failed to retrieve chunk for [{}] from network {:?}", hex::encode(local_address), err);
@@ -92,18 +99,28 @@ impl ChunkCachingClient {
                     }
                 }
             }
-        }).await?;
+        }).await.map_err(Self::get_error)?;
         info!("retrieved chunk for [{}] from hybrid cache", hex::encode(address));
         Ok(DataChunk::new(address.clone(), Bytes::from(cache_entry.value().to_vec())))
+    }
+
+    /// A chunk the network doesn't have is not found. Any other failure to fetch it is a network error.
+    fn get_error(error: foyer::Error) -> ChunkError {
+        match error.downcast_ref::<ChunkNotFound>() {
+            Some(not_found) => GetError::RecordNotFound(not_found.to_string()).into(),
+            None => GetError::NetworkOffline(error.to_string()).into(),
+        }
     }
 }
 
 #[async_trait]
 impl ChunkGetter for ChunkCachingClient {
     async fn chunk_get(&self, address: &XorName) -> ant_core::data::error::Result<Option<DataChunk>> {
+        // keep missing chunks apart from fetch failures, so ChunkStreamer can report which it was
         match self.chunk_get_internal(address).await {
             Ok(chunk) => Ok(Some(chunk)),
-            Err(_) => Err(ant_core::data::error::Error::InvalidData("error getting chunk".to_string())),
+            Err(ChunkError::GetError(GetError::RecordNotFound(_))) => Ok(None),
+            Err(e) => Err(ant_core::data::error::Error::Network(e.to_string())),
         }
     }
 }
@@ -120,6 +137,25 @@ mod tests {
     use crate::client::command::Command;
     use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
+    use crate::client::hybrid_cache_ext::HybridCacheExt;
+
+    async fn fetch_error(error: anyhow::Error) -> ChunkError {
+        let hybrid_cache = HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap();
+        let result = hybrid_cache.get_or_fetch_once("key", || async move { Err(error) }).await;
+        ChunkCachingClient::get_error(result.err().unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_chunk_the_network_does_not_have_is_not_found() {
+        let error = fetch_error(anyhow::Error::new(ChunkNotFound("chunk missing".to_string()))).await;
+        assert!(matches!(error, ChunkError::GetError(GetError::RecordNotFound(_))), "got {:?}", error);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_that_cannot_be_fetched_is_a_network_error() {
+        let error = fetch_error(anyhow::anyhow!("connection reset")).await;
+        assert!(matches!(error, ChunkError::GetError(GetError::NetworkOffline(_))), "got {:?}", error);
+    }
 
     #[tokio::test]
     async fn test_queued_chunk_is_read_from_disk_when_it_is_not_cached() {

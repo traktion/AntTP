@@ -327,16 +327,25 @@ impl Executor {
             registry.update(command.id(), |details| details.start_attempt(attempt));
             match command.execute(ctx).await {
                 Ok(_) => return Self::finish(command, Ok(())).await,
-                Err(error @ CommandError::Recoverable(_)) if attempt < MAX_ATTEMPTS => {
-                    warn!("failed to execute command [{}] on attempt [{}] (retrying): [{:?}]", command.id(), attempt, error);
-                    let backoff = Duration::from_secs(u64::from(attempt * attempt));
-                    registry.update(command.id(), |details| details.set_retrying(&error, now() + backoff.as_millis() as u64));
-                    sleep(backoff).await;
-                    attempt += 1;
-                }
                 Err(error) => {
-                    error!("failed to execute command [{}] on attempt [{}] (skipping): [{:?}]", command.id(), attempt, error);
-                    return Self::finish(command, Err(error)).await;
+                    match error {
+                        CommandError::Unrecoverable(_) | CommandError::Unresolved(_) => {
+                            error!("failed to execute command [{}] with single attempt (skipping): [{:?}]", command.id(), error);
+                            return Self::finish(command, Err(error)).await;
+                        },
+                        CommandError::Recoverable(_) => {
+                            if attempt < MAX_ATTEMPTS {
+                                warn!("failed to execute command [{}] on attempt [{}] (retrying): [{:?}]", command.id(), attempt, error);
+                                let backoff = Duration::from_secs(u64::from(attempt * attempt));
+                                registry.update(command.id(), |details| details.set_retrying(&error, now() + backoff.as_millis() as u64));
+                                sleep(backoff).await;
+                                attempt += 1;
+                            } else {
+                                error!("failed to execute command [{}] after attempt [{}] (skipping): [{:?}]", command.id(), attempt, error);
+                                return Self::finish(command, Err(error)).await;
+                            }
+                        }
+                    }
                 }
             }
         }

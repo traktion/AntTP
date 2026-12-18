@@ -21,6 +21,7 @@ use actix_web::{middleware, middleware::Logger, web, App, HttpResponse, HttpServ
 use ant_core::data::Wallet;
 use autonomi::Network;*/
 use config::anttp_config::AntTpConfig;
+use config::target_network::TargetNetwork;
 use log::{error, info};
 use once_cell::sync::Lazy;
 use std::{env, io};
@@ -29,7 +30,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use actix_web::http::Method;
 use async_job::Runner;
-use evmlib::Network::{ArbitrumOne, ArbitrumSepoliaTest};
 use evmlib::wallet::Wallet;
 use foyer::{BlockEngineConfig, Compression, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder, HybridCachePolicy, LfuConfig, PsyncIoEngineConfig, RecoverMode};
 use mockall_double::double;
@@ -55,7 +55,7 @@ use crate::client::PublicDataCachingClient;
 use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
-use crate::client::client_harness::ClientHarness;
+use crate::client::client_harness::{check_devnet, ClientHarness};
 use crate::client::write_queue::queue_store::QueueStore;
 use client::command::executor::Executor;
 use client::command::resume::{saved_commands, wait_until_ready};
@@ -206,22 +206,30 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/pnr/{name}/{record}", web::put().to(pnr_controller::put_pnr_record))
 }
 
+/// How long a devnet has to answer at startup.
+const DEVNET_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn startup_error(message: String) -> io::Error {
+    error!("Cannot start: {}", message);
+    io::Error::other(message)
+}
+
 // Wiring instances conflicts with mockall - ignore testing for this function
 #[cfg(not(test))]
-pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
+pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
+    // before anything else, as a devnet changes the wallet and directories to use
+    let target_network = TargetNetwork::select(&mut ant_tp_config).map_err(startup_error)?;
+    let evm_network = target_network.evm_network.clone();
+    info!("EVM network: [{}]", evm_network);
+    if target_network.devnet.is_some() {
+        info!("Connecting to the devnet in [{}], with its own queue directory [{}] and cache directory [{}]",
+            ant_tp_config.devnet_manifest, ant_tp_config.queue_directory, ant_tp_config.map_cache_directory);
+    }
     let listen_address = ant_tp_config.listen_address.clone();
     let https_listen_address = ant_tp_config.https_listen_address.clone();
     #[cfg(not(grpc_disabled))]
     let grpc_listen_address = ant_tp_config.grpc_listen_address.clone();
     let wallet_private_key = ant_tp_config.wallet_private_key.clone();
-
-    // initialise safe network connection
-    // todo: enable local with autonomi 2.0
-    let evm_network = match ant_tp_config.evm_network.to_lowercase().as_str() {
-        //"local" => Network::new(true).unwrap(),
-        "arbitrumsepoliatest" => ArbitrumSepoliaTest,
-        _ => ArbitrumOne
-    };
 
     let queue_store = Arc::new(if ant_tp_config.uploads_disabled {
         QueueStore::closed("uploads are disabled")
@@ -235,7 +243,7 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
         log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
             ant_tp_config.queue_directory, e);
     }
-    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(evm_network.clone(), ant_tp_config.clone(), queue_store.clone())));
+    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone())));
 
     let evm_wallet_data = if !wallet_private_key.is_empty() {
         Data::new(Wallet::new_from_private_key(evm_network, wallet_private_key.as_str())
@@ -243,6 +251,10 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     } else {
         Data::new(Wallet::new_with_random_wallet(evm_network))
     };
+    if target_network.devnet.is_some() {
+        check_devnet(&client_harness_data, &evm_wallet_data, DEVNET_TIMEOUT).await.map_err(startup_error)?;
+        info!("Connected to the devnet");
+    }
     
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
 

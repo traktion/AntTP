@@ -1,7 +1,6 @@
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use ant_core::data::EvmNetwork::ArbitrumOne;
 use log::{info, warn};
 use clap::Parser;
 use crate::cors::parse_origin;
@@ -62,8 +61,10 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value_t = 5)]
     pub cached_mutable_ttl: u64,
 
-    #[arg(short, long, value_delimiter = ',')]
-    pub peers: Vec<SocketAddr>,
+    /// Connect to a devnet rather than the public network, using its manifest file. The manifest
+    /// gives the peers, EVM network and wallet
+    #[arg(long, default_value = "")]
+    pub devnet_manifest: String,
 
     #[arg(short, long, default_value_t = AntTpConfig::get_default_map_cache_directory())]
     pub map_cache_directory: String,
@@ -78,8 +79,9 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 4096)]
     pub queue_size: u64,
 
-    #[arg(short, long, default_value_t = AntTpConfig::get_default_evm_network())]
-    pub evm_network: String,
+    /// EVM network to pay on: evm-arbitrum-one (the default) or evm-arbitrum-sepolia-test
+    #[arg(short, long)]
+    pub evm_network: Option<String>,
 
     #[arg(long, default_value_t = 1024)]
     pub immutable_disk_cache_size: usize,
@@ -141,11 +143,9 @@ impl AntTpConfig {
         }
         info!("Bookmarks address: {:?}", ant_tp_config.bookmarks_address);
         info!("Cached mutable TTL: {:?}", ant_tp_config.cached_mutable_ttl);
-        //info!("Peers: {:?}", ant_tp_config.peers);
         info!("Map cache directory: {:?}", ant_tp_config.map_cache_directory);
         info!("Queue directory: {:?}", ant_tp_config.queue_directory);
         info!("Queue size (MB): {:?}", ant_tp_config.queue_size);
-        info!("EVM network: {:?}", ant_tp_config.evm_network);
         info!("Immutable disk cache size (MB): {:?}", ant_tp_config.immutable_disk_cache_size);
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);
         info!("ant-core chunk cache size (chunks): {:?}", ant_tp_config.ant_core_chunk_cache_size);
@@ -188,10 +188,6 @@ impl AntTpConfig {
             from_env("XDG_DATA_HOME").or_else(|| from_home(".local/share"))
         };
         data_directory.unwrap_or_else(env::temp_dir).join("anttp").join("queue").to_string_lossy().into_owned()
-    }
-
-    pub fn get_default_evm_network() -> String {
-        ArbitrumOne.to_string()
     }
 
     /// Derives the personal (app) key from the private app seed passphrase.

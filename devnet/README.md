@@ -23,6 +23,11 @@ docker compose -f devnet/compose.yml down
 Each start makes a new, empty network with a new manifest, so restart AntTP too. See
 [Connecting to a Devnet](../docs/configuration.md#connecting-to-a-devnet) for how AntTP uses the manifest.
 
+## Testing
+
+`devnet/test.sh` runs the upload tests on a devnet of their own, then removes it. One started with
+`devnet/start.sh` is left alone. See [the tests' README](../tests/README.md).
+
 ## Options
 
 - `DEVNET_NODES`: number of nodes, 25 by default. A close group is 7 nodes, so use more than that.

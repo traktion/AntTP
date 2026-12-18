@@ -1,18 +1,24 @@
-//! Paid HTTP integration tests: data is published to the network, which spends tokens. They are
-//! ignored by default and need a funded wallet, given only through the environment:
+//! HTTP integration tests that publish data to a network. They run on a local devnet, where it costs
+//! nothing, and are ignored by default as they need one. This starts a devnet, runs them and stops it:
 //!
 //! ```text
-//! ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --test-threads 1
+//! devnet/test.sh
 //! ```
 //!
-//! `ANTTP_TEST_EVM_NETWORK` optionally selects the EVM network (e.g. `arbitrumsepoliatest`).
-//! Never commit a wallet key.
+//! To run them on a public network, which spends tokens, name it and give a funded wallet key through
+//! the environment. Never commit a wallet key.
+//!
+//! ```text
+//! ANTTP_TEST_EVM_NETWORK=evm-arbitrum-one ANTTP_TEST_WALLET_KEY=<private key> \
+//!     cargo test --test http_paid -- --ignored --test-threads 1
+//! ```
 #[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ant_core::data::{Client, ClientConfig};
 use anttp::config::anttp_config::AntTpConfig;
+use anttp::config::target_network::TargetNetwork;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use clap::Parser;
@@ -22,25 +28,41 @@ use common::{send, send_json, str_field, unique_name, Api, ServerOptions, TestSe
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Existing tarchive (a blog) and archive on the network, named in the lanes test.
-const BLOG_ADDRESS: &str = "c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b";
-const IMIM_ADDRESS: &str = "15df7d1f7cd46d0b1b9f801e79958e1f77c006c84fbe403da710d28690120902";
+/// How often to check whether commands have finished. Short enough to see writes overlap on a devnet.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Addresses for pointers and names to point at. Nothing needs to be stored there.
+const TARGET_A: &str = "c9f7d82c093dcf47b3647a4a5b9ae64dfda038e5dabf3ff4f1f60ffaff870b5b";
+const TARGET_B: &str = "15df7d1f7cd46d0b1b9f801e79958e1f77c006c84fbe403da710d28690120902";
+
+/// The options that choose the network: a devnet, unless a public network is named.
+fn network_args() -> Vec<String> {
+    if let Ok(evm_network) = std::env::var("ANTTP_TEST_EVM_NETWORK") {
+        let wallet_key = std::env::var("ANTTP_TEST_WALLET_KEY")
+            .expect("ANTTP_TEST_WALLET_KEY must be set to a funded wallet private key to run these tests on a public network");
+        return vec!["--evm-network".to_string(), evm_network, "--wallet-private-key".to_string(), wallet_key];
+    }
+    let manifest = std::env::var("ANTTP_TEST_DEVNET_MANIFEST")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/target/devnet-manifest.json").to_string());
+    assert!(std::path::Path::new(&manifest).exists(), "no devnet manifest at [{}]: run these tests with devnet/test.sh", manifest);
+    vec!["--devnet-manifest".to_string(), manifest]
+}
 
 fn server() -> &'static TestServer {
     common::server(|| {
-        let wallet_key = std::env::var("ANTTP_TEST_WALLET_KEY")
-            .expect("ANTTP_TEST_WALLET_KEY must be set to a funded wallet private key to run paid tests");
-        let mut extra_args = vec![
-            "--wallet-private-key".to_string(), wallet_key,
-            // random per run, so PNR names are registered in a namespace of their own rather than
-            // claimed for good in the public one, and tests can be run again
-            "--resolver-seed".to_string(), format!("anttp-http-paid-tests-{}", uuid::Uuid::new_v4()),
-        ];
-        if let Ok(evm_network) = std::env::var("ANTTP_TEST_EVM_NETWORK") {
-            extra_args.extend(["--evm-network".to_string(), evm_network]);
-        }
+        let mut extra_args = network_args();
+        // random per run, so PNR names are registered in a namespace of their own rather than
+        // claimed for good in the public one, and tests can be run again
+        extra_args.extend(["--resolver-seed".to_string(), format!("anttp-http-paid-tests-{}", uuid::Uuid::new_v4())]);
         ServerOptions { name: "http-paid", extra_args }
     })
+}
+
+/// Content that is never already stored, and does not compress.
+fn random_bytes(size: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; size];
+    rand::fill(&mut bytes[..]);
+    bytes
 }
 
 /// Client that publishes to the network.
@@ -51,15 +73,20 @@ fn api() -> Api {
 /// Waits until every queued network command has finished, failing if any failed. Aborted
 /// commands were skipped as repeats of the command before them, so they count as finished.
 ///
-/// Progress is read from the command list endpoint (`GET http://v1.rest.api/command`) and printed on
-/// every poll (shown with `--nocapture`). Returns every list polled, oldest first.
+/// Progress is read from the command list endpoint (`GET http://v1.rest.api/command`) and printed
+/// when it changes (shown with `--nocapture`). Returns every list polled, oldest first.
 async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let started = Instant::now();
     let mut snapshots = Vec::new();
+    let mut last_progress = String::new();
     loop {
         let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
         let commands = commands.as_array().expect("expected a list of commands").clone();
-        println!("{}", progress(started.elapsed(), &commands));
+        let progress = progress(&commands);
+        if progress != last_progress {
+            println!("[{:>4}s] {}", started.elapsed().as_secs(), progress);
+            last_progress = progress;
+        }
         let failed: Vec<&Value> = commands.iter().filter(|c| c["state"] == "FAILED").collect();
         assert!(failed.is_empty(), "network commands failed: {:?}", failed);
         let finished = commands.iter().all(|c| c["state"] == "COMPLETED" || c["state"] == "ABORTED");
@@ -68,7 +95,7 @@ async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
             return snapshots;
         }
         assert!(started.elapsed() < COMMAND_TIMEOUT, "network commands did not finish within {:?}: {:?}", COMMAND_TIMEOUT, snapshots.last());
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -86,18 +113,18 @@ async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
 }
 
 /// One line of progress: the number of commands in each state, and which are running, at what stage.
-fn progress(elapsed: Duration, commands: &[Value]) -> String {
+fn progress(commands: &[Value]) -> String {
     let count = |state: &str| commands.iter().filter(|c| c["state"] == state).count();
     let running: Vec<String> = commands.iter()
         .filter(|c| c["state"] == "RUNNING")
         .map(|c| format!("{}: {}", c["name"].as_str().unwrap_or("?"), c["stage"].as_str().unwrap_or("?")))
         .collect();
-    format!("[{:>4}s] commands: {} waiting, {} running {:?}, {} completed, {} aborted, {} failed",
-        elapsed.as_secs(), count("WAITING"), count("RUNNING"), running, count("COMPLETED"), count("ABORTED"), count("FAILED"))
+    format!("commands: {} waiting, {} running {:?}, {} completed, {} aborted, {} failed",
+        count("WAITING"), count("RUNNING"), running, count("COMPLETED"), count("ABORTED"), count("FAILED"))
 }
 
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_chunk() {
     let api = api();
     let content = format!("paid chunk {}", unique_name("chunk"));
@@ -111,7 +138,7 @@ async fn publish_chunk() {
 }
 
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_public_data() {
     let api = api();
     let content = format!("paid public data {}", unique_name("data"));
@@ -128,7 +155,7 @@ async fn publish_public_data() {
 }
 
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_pointer_then_update() {
     let api = api();
     let name = unique_name("paid-pointer");
@@ -148,7 +175,7 @@ async fn publish_pointer_then_update() {
 }
 
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_archive_from_memory() {
     // build the archive locally for free, then publish it in one go
     let memory_api = Api::new(server(), "memory");
@@ -167,7 +194,7 @@ async fn publish_archive_from_memory() {
 }
 
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_mutable_pnr() {
     let api = api();
     let name = unique_name("paid-pnr");
@@ -186,8 +213,15 @@ async fn publish_mutable_pnr() {
 /// Downloads public data with a client of its own, bypassing the server and its cache. Finds the
 /// data from its address alone, so the root data map must be on the network too.
 async fn download_from_network(address: &str) -> Vec<u8> {
-    let peers = ant_core::config::load_bootstrap_peers().unwrap().expect("no bootstrap peers configured");
-    let client = Client::connect(&peers, ClientConfig::default()).await.unwrap();
+    let mut config = AntTpConfig::try_parse_from([vec!["anttp".to_string()], network_args()].concat()).unwrap();
+    let client = match TargetNetwork::select(&mut config).unwrap().devnet {
+        Some(devnet) => Client::connect_multiaddrs(&devnet.bootstrap_peers,
+            ClientConfig { allow_loopback: devnet.allow_loopback, ..ClientConfig::default() }).await.unwrap(),
+        None => {
+            let peers = ant_core::config::load_bootstrap_peers().unwrap().expect("no bootstrap peers configured");
+            Client::connect(&peers, ClientConfig::default()).await.unwrap()
+        }
+    };
     let address: [u8; 32] = hex::decode(address).unwrap().try_into().unwrap();
     let data_map = client.data_map_fetch(&address).await.expect("root data map is not on the network");
     client.data_download(&data_map).await.unwrap().to_vec()
@@ -209,25 +243,25 @@ async fn create_pnr(api: &Api, name: &str, address: &str) {
 
 /// Publishes a large upload, PNR names, chunks and a pointer at once, so each type of command
 /// runs on its own lane, then re-uploads a downloaded tarchive behind the large upload.
-///
-/// The large upload is the release binary (about 20 chunks): build it first with
-/// `cargo build --release`.
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_types_on_their_own_lanes() {
     let api = api();
+
+    // a tarchive that is already on the network, to download by name and upload again
+    let form = Form::new().part("files", Part::bytes(random_bytes(1024 * 1024)).file_name("post.bin"));
+    let site = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
+    wait_for_commands(&api).await;
     let started_at = now_millis();
 
-    // large upload: whole uploads run on the bulk lane
-    let binary_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/anttp");
-    let binary = std::fs::read(&binary_path)
-        .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
-    let form = Form::new().part("files", Part::bytes(binary.clone()).file_name("anttp"));
-    let binary_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
+    // large upload (about 20 chunks): whole uploads run on the bulk lane
+    let large_file = random_bytes(80 * 1024 * 1024);
+    let form = Form::new().part("files", Part::bytes(large_file.clone()).file_name("large.bin"));
+    let large_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
 
     // smaller writes, queued behind the large upload: each key runs on a keyed lane
-    create_pnr(&api, "traktion-blog", BLOG_ADDRESS).await;
-    create_pnr(&api, "imim", IMIM_ADDRESS).await;
+    create_pnr(&api, "lanes-site", &site).await;
+    create_pnr(&api, "lanes-other", TARGET_B).await;
     let name = unique_name("paid-lanes");
     let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
     let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
@@ -235,15 +269,15 @@ async fn publish_types_on_their_own_lanes() {
     // same pointer again: must run after its creation, on the same lane
     send_json(api.put(&format!("http://v1.rest.api/pointer/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
 
-    // download the blog through its new name, as a tarchive (from the network: reads are free)
-    let blog_tar = send(api.get("http://v1.rest.api/binary/public_data/traktion-blog"), 200).await.bytes().await.unwrap();
-    let blog_by_address = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", BLOG_ADDRESS)), 200).await.bytes().await.unwrap();
-    assert!(blog_tar == blog_by_address, "blog downloaded by name differs from the blog at its address");
-    assert!(blog_tar.len() > 262 && &blog_tar[257..262] == b"ustar", "blog is not a tarchive");
+    // download the site through its new name, as a tarchive
+    let site_tar = send(api.get("http://v1.rest.api/binary/public_data/lanes-site"), 200).await.bytes().await.unwrap();
+    let site_by_address = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", site)), 200).await.bytes().await.unwrap();
+    assert!(site_tar == site_by_address, "site downloaded by name differs from the site at its address");
+    assert!(site_tar.len() > 262 && &site_tar[257..262] == b"ustar", "site is not a tarchive");
 
     // re-upload it: queued on the bulk lane, behind the large upload
-    let reuploaded = str_field(&send_json(api.post("http://v1.rest.api/public_data/traktion-blog"), 200).await, "address").to_string();
-    println!("blog re-uploaded at [{}] (originally [{}])", reuploaded, BLOG_ADDRESS);
+    let reuploaded = str_field(&send_json(api.post("http://v1.rest.api/public_data/lanes-site"), 200).await, "address").to_string();
+    println!("site re-uploaded at [{}] (originally [{}])", reuploaded, site);
 
     let snapshots = wait_for_commands(&api).await;
 
@@ -269,7 +303,7 @@ async fn publish_types_on_their_own_lanes() {
         .collect();
     let named = |name: &str| commands.iter().copied().filter(|c| c["name"] == name).collect::<Vec<&Value>>();
     let uploads = named("CreatePublicDataCommand");
-    assert_eq!(uploads.len(), 2, "expected the large upload and the blog re-upload: {:?}", commands);
+    assert_eq!(uploads.len(), 2, "expected the large upload and the site re-upload: {:?}", commands);
     assert!(named("CreateChunkCommand").len() >= 4, "expected 2 chunks and 2 PNR zones: {:?}", commands);
     assert!(named("CreatePointerCommand").len() >= 3, "expected 1 pointer and 2 PNR personal pointers: {:?}", commands);
     assert_eq!(named("UpdatePointerCommand").len(), 1, "{:?}", commands);
@@ -299,17 +333,17 @@ async fn publish_types_on_their_own_lanes() {
     assert!(millis(pointer_commands[1], "running_at") >= millis(pointer_commands[0], "terminated_at"), "{:?}", pointer_commands);
 
     // everything reads back
-    let response = send(api.get(&format!("/{}/anttp", binary_archive)), 200).await;
+    let response = send(api.get(&format!("/{}/large.bin", large_archive)), 200).await;
     let body = response.bytes().await.unwrap();
-    assert!(body.as_ref() == binary.as_slice(), "large upload content differs");
-    for (name, address) in [("traktion-blog", BLOG_ADDRESS), ("imim", IMIM_ADDRESS)] {
+    assert!(body.as_ref() == large_file.as_slice(), "large upload content differs");
+    for (name, address) in [("lanes-site", site.as_str()), ("lanes-other", TARGET_B)] {
         let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
         assert_eq!(str_field(&resolved, "content"), address);
     }
     let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", pointer)), 200).await;
     assert_eq!(str_field(&fetched, "content"), chunk_b);
     let reuploaded_tar = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
-    assert!(reuploaded_tar == blog_tar, "re-uploaded blog differs");
+    assert!(reuploaded_tar == site_tar, "re-uploaded site differs");
 }
 
 /// Creates several pointers at once on separate lanes, then updates one, finalizes another and
@@ -317,10 +351,9 @@ async fn publish_types_on_their_own_lanes() {
 /// it). Each pointer write holds the wallet lock only while paying, so the lanes quote and store
 /// in parallel and only their payments take turns.
 ///
-/// Spends 10 pointer writes and 1 chunk. Pointers target existing network data, so no target
-/// chunks are paid for.
+/// Spends 10 pointer writes and 1 chunk. Nothing is stored at the pointers' targets.
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_pointers_paying_one_at_a_time() {
     let api = api();
     let base = unique_name("paid-split");
@@ -330,7 +363,7 @@ async fn publish_pointers_paying_one_at_a_time() {
     let started = Instant::now();
     let mut addresses = Vec::new();
     for name in &names {
-        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": BLOG_ADDRESS })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": TARGET_A })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
@@ -338,19 +371,19 @@ async fn publish_pointers_paying_one_at_a_time() {
 
     // an update and a finalize, on different lanes, plus a mutable PNR name
     let started = Instant::now();
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": IMIM_ADDRESS })), 200).await;
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": IMIM_ADDRESS, "is_final": true })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": TARGET_B })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": TARGET_B, "is_final": true })), 200).await;
     let pnr_name = unique_name("paid-split-pnr");
-    create_pnr(&api, &pnr_name, BLOG_ADDRESS).await;
+    create_pnr(&api, &pnr_name, TARGET_A).await;
     wait_for_commands(&api).await;
     println!("update, finalize and PNR name done in {:?}", started.elapsed());
 
-    for (address, content) in [(&addresses[0], IMIM_ADDRESS), (&addresses[1], IMIM_ADDRESS), (&addresses[2], BLOG_ADDRESS)] {
+    for (address, content) in [(&addresses[0], TARGET_B), (&addresses[1], TARGET_B), (&addresses[2], TARGET_A)] {
         let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
         assert_eq!(str_field(&fetched, "content"), content, "pointer [{}]", address);
     }
     let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", pnr_name)), 200).await;
-    assert_eq!(str_field(&resolved, "content"), BLOG_ADDRESS);
+    assert_eq!(str_field(&resolved, "content"), TARGET_A);
 }
 
 /// Creates three pointers at once, one lane each. With `RUST_LOG=anttp=debug`, the logs show each
@@ -358,52 +391,51 @@ async fn publish_pointers_paying_one_at_a_time() {
 ///
 /// Spends 3 pointer writes.
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_pointers_at_once() {
     let api = api();
     let base = unique_name("paid-at-once");
     let started = Instant::now();
     let mut addresses = Vec::new();
     for i in 0..3 {
-        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": BLOG_ADDRESS })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": TARGET_A })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
     println!("3 pointers created in {:?}", started.elapsed());
     for address in &addresses {
         let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
-        assert_eq!(str_field(&fetched, "content"), BLOG_ADDRESS, "pointer [{}]", address);
+        assert_eq!(str_field(&fetched, "content"), TARGET_A, "pointer [{}]", address);
     }
 }
 
-/// Publishes 8 chunks at once, cut from the release binary, so they are gathered into one batch
-/// and paid for in one transaction (check the wallet's transaction count: one payment, not 8).
-/// Each chunk starts with a unique prefix, so a run never finds them already stored.
+/// Publishes 8 chunks at once, so they are gathered into batches, each paid for in one transaction.
 ///
-/// Spends 8 chunk writes (about 1 MiB each). Build the release binary first with
-/// `cargo build --release`.
+/// Spends 8 chunk writes (1 MiB each).
 #[tokio::test]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
-async fn publish_chunks_in_one_payment() {
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn publish_chunks_in_batches() {
     const CHUNK_COUNT: usize = 8;
     const CHUNK_SIZE: usize = 1024 * 1024;
-    let binary_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/anttp");
-    let binary = std::fs::read(&binary_path)
-        .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
-    assert!(binary.len() >= CHUNK_COUNT * CHUNK_SIZE, "release binary is too small");
 
     let api = api();
-    let prefix = unique_name("paid-batch");
     let started = Instant::now();
     let mut chunks = Vec::new();
-    for piece in binary.chunks(CHUNK_SIZE).take(CHUNK_COUNT) {
-        let mut content = format!("{} {}\n", prefix, chunks.len()).into_bytes();
-        content.extend_from_slice(&piece[..CHUNK_SIZE - content.len()]);
+    let mut command_ids = Vec::new();
+    for _ in 0..CHUNK_COUNT {
+        let content = random_bytes(CHUNK_SIZE);
         let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.clone()), 201).await;
+        command_ids.extend(created["command_ids"].as_array().unwrap().clone());
         chunks.push((str_field(&created, "address").to_string(), content));
     }
-    wait_for_commands(&api).await;
-    println!("{} chunks published in {:?}", CHUNK_COUNT, started.elapsed());
+    let commands = wait_for_commands(&api).await.pop().unwrap();
+    let batches: std::collections::HashSet<&str> = commands.iter()
+        .filter(|c| command_ids.contains(&c["id"]))
+        .flat_map(|c| c["batch_ids"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap()).collect();
+    println!("{} chunks published in {} batches in {:?}", CHUNK_COUNT, batches.len(), started.elapsed());
+    // the first may be sent before the others arrive
+    assert!((1..CHUNK_COUNT).contains(&batches.len()), "chunks were not paid for together: {:?}", batches);
 
     for (address, content) in &chunks {
         let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", address)), 200).await;
@@ -414,8 +446,8 @@ async fn publish_chunks_in_one_payment() {
 const KILLED_SERVER_DIRECTORY: &str = "ANTTP_TEST_KILLED_SERVER_DIRECTORY";
 const KILLED_SERVER_ADDRESS: &str = "ANTTP_TEST_KILLED_SERVER_ADDRESS";
 
-/// Not a test: the AntTP process that [`resume_public_data_after_kill`] kills. The wallet key is
-/// read from the environment, so it never shows up in a list of processes.
+/// Not a test: the AntTP process that [`resume_public_data_after_kill`] kills. The network and
+/// wallet key are read from the environment, so the key never shows up in a list of processes.
 #[test]
 #[ignore = "only run by resume_public_data_after_kill"]
 fn killed_server_process() {
@@ -429,11 +461,8 @@ fn killed_server_process() {
         "--map-cache-directory".to_string(), format!("{}/cache", directory),
         "--immutable-disk-cache-size".to_string(), "0".to_string(),
         "--queue-directory".to_string(), format!("{}/queue", directory),
-        "--wallet-private-key".to_string(), std::env::var("ANTTP_TEST_WALLET_KEY").expect("ANTTP_TEST_WALLET_KEY must be set"),
     ];
-    if let Ok(evm_network) = std::env::var("ANTTP_TEST_EVM_NETWORK") {
-        args.extend(["--evm-network".to_string(), evm_network]);
-    }
+    args.extend(network_args());
     let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
     actix_web::rt::System::new().block_on(anttp::run_server(config)).unwrap();
 }
@@ -481,10 +510,14 @@ impl Drop for ServerProcess {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "spends tokens: needs ANTTP_TEST_WALLET_KEY"]
+#[ignore = "needs a devnet: run devnet/test.sh"]
 async fn resume_public_data_after_kill() {
     let directory = tempfile::tempdir().unwrap();
-    let queued = |kind: &str| std::fs::read_dir(directory.path().join("queue").join(kind)).unwrap().count();
+    // a devnet has a queue directory of its own
+    let args = ["anttp".to_string(), "--queue-directory".to_string(), format!("{}/queue", directory.path().display())];
+    let mut config = AntTpConfig::try_parse_from([args.to_vec(), network_args()].concat()).unwrap();
+    TargetNetwork::select(&mut config).unwrap();
+    let queued = |kind: &str| std::fs::read_dir(std::path::Path::new(&config.queue_directory).join(kind)).unwrap().count();
     let content = format!("paid public data, resumed {}", unique_name("data"));
 
     let (process, server) = ServerProcess::start(directory.path()).await;

@@ -27,7 +27,7 @@ jobs:
         suite:
           - name: unit + HTTP
             id: unit-http
-            # paid tests (http_paid) are only compiled here: they are ignored without a wallet key
+            # upload tests (http_paid) are only compiled here: they are ignored, as they need a devnet
             args: --lib --bins --test http --test http_paid
           - name: no gRPC
             id: no-grpc

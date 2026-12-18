@@ -21,4 +21,4 @@ Then no data key support was found in key_value_controller.rs or key_value_servi
 
 Given key/value as a whole was commented out in the Autonomi 2.0 migration (#224), and has not been re-enabled since
 When it is re-enabled
-Then decide whether data key support is still needed
+Then add data key support too, using a memorable namespace seed instead of a raw custom key (see #326)

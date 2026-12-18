@@ -1,16 +1,18 @@
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use actix_web::web::Data;
 use ant_core::data::{ChunkCache, Client, ClientConfig, Error};
-use evmlib::Network;
 use evmlib::wallet::Wallet;
 use log::{debug, info, warn};
+use tokio::sync::Mutex;
+use tokio::time::sleep;
 use crate::client::write_queue::chunk_batcher::ChunkBatcher;
 use crate::client::write_queue::queue_store::QueueStore;
 use crate::config::anttp_config::AntTpConfig;
+use crate::config::target_network::TargetNetwork;
 
 pub struct ClientHarness {
-    network: Network,
+    network: TargetNetwork,
     ant_tp_config: AntTpConfig,
     maybe_client: Option<Data<Client>>,
     last_accessed_time: u64,
@@ -19,9 +21,9 @@ pub struct ClientHarness {
 }
 
 impl ClientHarness {
-    pub fn new(network: Network, ant_tp_config: AntTpConfig, queue_store: Arc<QueueStore>) -> Self {
+    pub fn new(network: impl Into<TargetNetwork>, ant_tp_config: AntTpConfig, queue_store: Arc<QueueStore>) -> Self {
         let last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        ClientHarness { network, ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None, queue_store }
+        ClientHarness { network: network.into(), ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None, queue_store }
     }
 
     /// The batcher gathering chunk writes into batches paid for in one transaction. Started on
@@ -64,18 +66,15 @@ impl ClientHarness {
     }
 
     async fn init_client(&self) -> Result<Client, Error> {
-        let bootstrap_peers = match ant_core::config::load_bootstrap_peers() {
-            Ok(Some(bootstrap_peers)) => bootstrap_peers,
-            Ok(None) => return Err(Error::Network("failed to find bootstrap peers".to_string())),
-            Err(e) => return Err(Error::Network(format!("failed to load bootstrap peers: {}", e))),
-        };
-
-        let client = Client::connect(
-            bootstrap_peers.as_slice(),
-            ClientConfig::default(),
-        ).await?
+        let client = match &self.network.devnet {
+            Some(devnet) => Client::connect_multiaddrs(
+                &devnet.bootstrap_peers,
+                ClientConfig { allow_loopback: devnet.allow_loopback, ..ClientConfig::default() },
+            ).await?,
+            None => Self::connect_to_public_network().await?,
+        }
             .with_chunk_cache(self.chunk_cache())
-            .with_evm_network(self.network.clone());
+            .with_evm_network(self.network.evm_network.clone());
 
         // wallet is only needed for paid (write) operations; allow read-only use without a key
         let wallet_private_key = self.ant_tp_config.wallet_private_key.as_str();
@@ -83,10 +82,20 @@ impl ClientHarness {
             info!("No wallet private key provided. Client is read-only.");
             return Ok(client);
         }
-        match Wallet::new_from_private_key(self.network.clone(), wallet_private_key) {
+        match Wallet::new_from_private_key(self.network.evm_network.clone(), wallet_private_key) {
             Ok(wallet) => Ok(client.with_wallet(wallet)),
             Err(e) => Err(Error::Network(format!("failed to load wallet: {}", e))),
         }
+    }
+
+    async fn connect_to_public_network() -> Result<Client, Error> {
+        let bootstrap_peers = match ant_core::config::load_bootstrap_peers() {
+            Ok(Some(bootstrap_peers)) => bootstrap_peers,
+            Ok(None) => return Err(Error::Network("failed to find bootstrap peers".to_string())),
+            Err(e) => return Err(Error::Network(format!("failed to load bootstrap peers: {}", e))),
+        };
+
+        Client::connect(bootstrap_peers.as_slice(), ClientConfig::default()).await
     }
 
     /// ant-core's own chunk cache, sized by `--ant-core-chunk-cache-size`. The hybrid cache
@@ -94,6 +103,28 @@ impl ClientHarness {
     fn chunk_cache(&self) -> ChunkCache {
         ChunkCache::new(self.ant_tp_config.ant_core_chunk_cache_size)
     }
+}
+
+/// Waits until the devnet's peers and payment chain both answer, for up to `timeout`. Connecting
+/// succeeds even if no peer answers, so an unreachable devnet would otherwise go unnoticed.
+pub async fn check_devnet(client_harness: &Mutex<ClientHarness>, wallet: &Wallet, timeout: Duration) -> Result<(), String> {
+    let find_peers = async {
+        let client = client_harness.lock().await.get_client().await.map_err(|e| format!("cannot connect to the devnet: {}", e))?;
+        while !client.network().health().await.write_ready {
+            sleep(Duration::from_millis(500)).await;
+        }
+        Ok::<(), String>(())
+    };
+    let find_chain = async {
+        wallet.balance_of_tokens().await.map_err(|e| format!("cannot use the devnet's payment chain: {}", e))
+    };
+    tokio::try_join!(
+        async { tokio::time::timeout(timeout, find_peers).await
+            .map_err(|_| format!("too few of the devnet's peers answered within {:?}", timeout))? },
+        async { tokio::time::timeout(timeout, find_chain).await
+            .map_err(|_| format!("the devnet's payment chain did not answer within {:?}", timeout))? },
+    )?;
+    Ok(())
 }
 
 /// Stops the client's P2P node. Dropping the client alone leaves the node running: its background
@@ -116,6 +147,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use clap::Parser;
+    use evmlib::Network;
 
     fn harness(args: &[&str]) -> ClientHarness {
         let config = AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap();

@@ -344,6 +344,16 @@ async fn publish_types_on_their_own_lanes() {
     assert_eq!(str_field(&fetched, "content"), chunk_b);
     let reuploaded_tar = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
     assert!(reuploaded_tar == site_tar, "re-uploaded site differs");
+
+    // the server's cache holds everything it uploads, so download it with another AntTP too, which
+    // has to get it from the network
+    let directory = tempfile::tempdir().unwrap();
+    let (_process, other_server) = ServerProcess::start(directory.path()).await;
+    let other_api = Api::new(&other_server, "network");
+    let body = send(other_api.get(&format!("/{}/large.bin", large_archive)), 200).await.bytes().await.unwrap();
+    assert!(body.as_ref() == large_file.as_slice(), "large upload downloaded from the network differs");
+    let body = send(other_api.get(&format!("http://v1.rest.api/binary/public_data/{}", site)), 200).await.bytes().await.unwrap();
+    assert!(body == site_tar, "site downloaded from the network differs");
 }
 
 /// Creates several pointers at once on separate lanes, then updates one, finalizes another and
@@ -446,10 +456,11 @@ async fn publish_chunks_in_batches() {
 const KILLED_SERVER_DIRECTORY: &str = "ANTTP_TEST_KILLED_SERVER_DIRECTORY";
 const KILLED_SERVER_ADDRESS: &str = "ANTTP_TEST_KILLED_SERVER_ADDRESS";
 
-/// Not a test: the AntTP process that [`resume_public_data_after_kill`] kills. The network and
-/// wallet key are read from the environment, so the key never shows up in a list of processes.
+/// Not a test: an AntTP process with its own cache and queue, which [`resume_public_data_after_kill`]
+/// kills, and [`publish_types_on_their_own_lanes`] downloads with. The network and wallet key are
+/// read from the environment, so the key never shows up in a list of processes.
 #[test]
-#[ignore = "only run by resume_public_data_after_kill"]
+#[ignore = "only run by the tests that need another AntTP"]
 fn killed_server_process() {
     let (Ok(directory), Ok(address)) = (std::env::var(KILLED_SERVER_DIRECTORY), std::env::var(KILLED_SERVER_ADDRESS)) else { return };
     env_logger::Builder::new().parse_filters("warn,anttp=info").init();

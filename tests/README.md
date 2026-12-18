@@ -61,6 +61,7 @@ AntTP as the proxy).
 `resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
 upload, and checks that the next start finishes the upload with the same payment.
 `killed_server_process` is that process: it does nothing when run by itself.
+`publish_types_on_their_own_lanes` also starts one, with an empty cache, to download its uploads from the network.
 
 Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing tests.
 

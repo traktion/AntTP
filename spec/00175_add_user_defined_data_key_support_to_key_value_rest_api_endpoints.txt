@@ -18,3 +18,7 @@ Amendments
 Given this issue was closed without a linked pull request
 When this spec was backfilled (see #241)
 Then no data key support was found in key_value_controller.rs or key_value_service.rs, so treat this as not implemented
+
+Given key/value as a whole was commented out in the Autonomi 2.0 migration (#224), and has not been re-enabled since
+When it is re-enabled
+Then decide whether data key support is still needed

@@ -3,13 +3,13 @@ use std::sync::Arc;
 use actix_web::web::Data;
 use ant_core::data::{pointer_address, Error, MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, PointerTargetKind, FINAL_COUNTER};
 use async_trait::async_trait;
-use indexmap::IndexMap;
 use log::{debug, info};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
-use crate::client::command::{Command, CommandLane};
+use crate::client::command::{Command, CommandContext, CommandLane};
+use crate::client::command::command_details::CommandPayload;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
@@ -57,14 +57,14 @@ const STRUCT_NAME: &'static str = "FinalizePointerCommand";
 
 #[async_trait]
 impl Command for FinalizePointerCommand {
-    async fn execute(&self) -> Result<(), CommandError> {
+    async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         let client = self.client_harness.get_ref().lock().await.get_client().await
             .map_err(CommandError::before_payment)?;
         let pointer_address_hex = self.address_hex();
         debug!("finalizing pointer at [{}] async", pointer_address_hex);
 
         // A retry after a paid store fell short reuses the paid record instead of signing again.
-        self.write.put(&client, || async {
+        self.write.put(ctx, &client, || async {
             if self.target.kind() == Some(PointerTargetKind::Pointer) {
                 client.pointer_sign_transfer(&self.secret_key, &self.owner, self.target.address).await
                     .map_err(pre_payment_error)
@@ -113,6 +113,10 @@ impl Command for FinalizePointerCommand {
         self.write.save()
     }
 
+    fn may_be_paid(&self) -> bool {
+        self.write.may_be_paid()
+    }
+
     fn finished(&self, error: Option<&CommandError>) {
         self.write.finished(error);
     }
@@ -121,10 +125,11 @@ impl Command for FinalizePointerCommand {
         STRUCT_NAME.to_string()
     }
 
-    fn properties(&self) -> IndexMap<String, String> {
-        let mut properties = IndexMap::new();
-        properties.insert("address".to_string(), self.address_hex());
-        properties.insert("target".to_string(), hex::encode(self.target.address));
-        properties
+    fn payload(&self) -> CommandPayload {
+        CommandPayload {
+            address: Some(self.address_hex()),
+            target: Some(hex::encode(self.target.address)),
+            ..Default::default()
+        }
     }
 }

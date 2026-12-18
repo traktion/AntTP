@@ -196,7 +196,7 @@ mod tests {
     use crate::client::command::registry::CommandRegistry;
 
     fn command_queue(sender: mpsc::Sender<Box<dyn Command>>) -> Data<CommandQueue> {
-        Data::new(CommandQueue::new(sender, Arc::new(CommandRegistry::new(100))))
+        Data::new(CommandQueue::new(sender, Arc::new(CommandRegistry::new(100)), 4))
     }
 
     async fn create_mock_caching_client() -> (MockCachingClient, mpsc::Receiver<Box<dyn Command>>) {
@@ -249,7 +249,7 @@ mod tests {
 
     #[async_trait]
     impl Command for SlowCommand {
-        async fn execute(&self) -> Result<(), crate::client::command::error::CommandError> { Ok(()) }
+        async fn execute(&self, _: &crate::client::command::CommandContext) -> Result<(), crate::client::command::error::CommandError> { Ok(()) }
         fn action_hash(&self) -> Vec<u8> { vec![] }
         fn id(&self) -> u128 { 0 }
         fn save(&self) -> std::io::Result<()> {
@@ -348,7 +348,7 @@ mod tests {
         struct MockCommand;
         #[async_trait]
         impl Command for MockCommand {
-            async fn execute(&self) -> Result<(), crate::client::command::error::CommandError> {
+            async fn execute(&self, _: &crate::client::command::CommandContext) -> Result<(), crate::client::command::error::CommandError> {
                 Ok(())
             }
             fn action_hash(&self) -> Vec<u8> { vec![] }

@@ -1,8 +1,10 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use std::io;
 use async_trait::async_trait;
-use indexmap::IndexMap;
+use crate::client::command::command_details::CommandPayload;
 use crate::client::command::error::CommandError;
+
+pub use crate::client::command::context::{ChunkTracker, CommandContext};
 
 /// Where the executor runs a command.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -18,7 +20,8 @@ pub enum CommandLane {
 
 #[async_trait]
 pub trait Command: Send {
-    async fn execute(&self) -> Result<(), CommandError>;
+    /// Runs the command, reporting what it is doing through `ctx`.
+    async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError>;
 
     fn action_hash(&self) -> Vec<u8>;
 
@@ -28,8 +31,9 @@ pub trait Command: Send {
         "Command".to_string()
     }
 
-    fn properties(&self) -> IndexMap<String, String> {
-        IndexMap::new()
+    /// What the command writes, for listing it. Must not hold secrets.
+    fn payload(&self) -> CommandPayload {
+        CommandPayload::default()
     }
 
     /// The lane this command runs on. Commands that must keep their order (e.g. writes to
@@ -50,6 +54,12 @@ pub trait Command: Send {
         Ok(())
     }
 
+    /// Whether the command paid for something, or may have, that is not stored yet. If so, it is
+    /// listed as unresolved when it fails, whatever its last error was.
+    fn may_be_paid(&self) -> bool {
+        false
+    }
+
     /// Called on the blocking pool once the command will not run again, with the error if it
     /// failed, to delete what [`Command::save`] saved.
     fn finished(&self, _error: Option<&CommandError>) {}
@@ -64,5 +74,6 @@ pub mod resume;
 pub mod command_details;
 pub mod registry;
 pub mod queue;
+pub mod context;
 //pub mod access_checker;
 //pub mod bookmark_resolver;

@@ -8,6 +8,8 @@ use ant_core::data::{Client, Error, Pointer};
 use async_trait::async_trait;
 use evmlib::wallet::journal::SignedPayment;
 use log::{debug, info, warn};
+use crate::client::command::CommandContext;
+use crate::client::command::command_details::Stage;
 use crate::client::command::error::CommandError;
 use crate::client::write_queue::payment_journal::{FollowUps, quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
 use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
@@ -70,15 +72,16 @@ impl PaidPointerWrite {
         }
     }
 
-    /// Stores the pointer `sign` produces, paying for it first. If an earlier attempt signed a
-    /// payment, the record it was for is stored instead and `sign` is not called.
-    pub async fn put<F, Fut>(&self, client: &Client, sign: F) -> Result<(), CommandError>
+    /// Stores the pointer `sign` produces, paying for it first, showing `ctx` each step. If an earlier
+    /// attempt signed a payment, the record it was for is stored instead and `sign` is not called.
+    pub async fn put<F, Fut>(&self, ctx: &CommandContext, client: &Client, sign: F) -> Result<(), CommandError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Pointer, CommandError>>,
     {
         if self.payment().is_none() {
             // nothing is paid yet, so transient failures are retried
+            ctx.stage(Stage::Quoting);
             let record = sign().await?;
             let plan = client.prepare_pointer_payment(&record).await.map_err(CommandError::before_payment)?;
             let mut pointer = self.pointer.lock().unwrap();
@@ -91,7 +94,7 @@ impl PaidPointerWrite {
             None => {
                 let wallet = client.wallet()
                     .ok_or_else(|| CommandError::Unrecoverable("wallet not configured: cannot pay for pointer".to_string()))?;
-                self.pay_and_follow_up(wallet.as_ref(), || wallet.lock()).await?
+                self.pay_and_follow_up(ctx, wallet.as_ref(), || wallet.lock()).await?
             }
         };
         if paid_proof_has_expired(&proof, SystemTime::now()) == Some(true) {
@@ -102,6 +105,7 @@ impl PaidPointerWrite {
         let record = self.pointer.lock().unwrap().record.clone();
         let record = Pointer::from_bytes(&record)
             .map_err(|e| CommandError::Unrecoverable(format!("cannot read signed pointer: {}", e)))?;
+        ctx.stage(Stage::Storing);
         client.pointer_put_paid(&record, proof).await.map_err(|error| {
             let error = Self::store_error(error);
             if matches!(error, CommandError::Unrecoverable(_)) {
@@ -115,9 +119,11 @@ impl PaidPointerWrite {
 
     /// Pays for the quoted record, and keeps following the payment up until its outcome is known.
     /// `lock` takes the wallet lock, which is not held between follow-ups.
-    async fn pay_and_follow_up<G, F: Future<Output = G>>(&self, chain: &impl PaymentChain, lock: impl Fn() -> F) -> Result<Vec<u8>, CommandError> {
+    async fn pay_and_follow_up<G, F: Future<Output = G>>(&self, ctx: &CommandContext, chain: &impl PaymentChain, lock: impl Fn() -> F) -> Result<Vec<u8>, CommandError> {
         let mut follow_ups = FollowUps::new();
         loop {
+            // a payment signed earlier is followed up rather than made
+            ctx.stage(if self.may_be_paid() { Stage::CheckingPayment } else { Stage::Paying });
             let result = {
                 let _wallet_lock = lock().await;
                 self.pay(chain).await
@@ -322,6 +328,25 @@ mod tests {
         assert!(store.commands().is_empty());
     }
 
+    /// A context for a running command, with ID 1.
+    fn running_context() -> (Arc<crate::client::command::registry::CommandRegistry>, CommandContext) {
+        use async_trait::async_trait;
+        use crate::client::command::Command;
+        use crate::client::command::command_details::{CommandQueuePosition, CommandState, QueueType};
+        use crate::client::command::registry::CommandRegistry;
+        struct Running;
+        #[async_trait]
+        impl Command for Running {
+            async fn execute(&self, _: &CommandContext) -> Result<(), CommandError> { Ok(()) }
+            fn action_hash(&self) -> Vec<u8> { vec![] }
+            fn id(&self) -> u128 { 1 }
+        }
+        let registry = Arc::new(CommandRegistry::new(10));
+        registry.register(&Running, CommandQueuePosition { queue_type: QueueType::Keyed, lane: 1 }, false);
+        registry.set_state(1, CommandState::RUNNING);
+        (registry.clone(), CommandContext::new(registry, 1))
+    }
+
     #[tokio::test]
     async fn test_used_nonce_is_followed_up_until_the_outcome_is_final() {
         let directory = tempfile::tempdir().unwrap();
@@ -332,9 +357,11 @@ mod tests {
             vec![Err("nonce too low"), Err("nonce too low"), Err("nonce too low")],
             vec![Ok(PaymentStatus::Pending), Ok(PaymentStatus::Pending), Ok(PaymentStatus::Replaced { transaction_hash: [1; 32].into() })],
         );
+        let (registry, ctx) = running_context();
         tokio::time::pause();
-        let error = write.pay_and_follow_up(&chain, || async {}).await.unwrap_err();
+        let error = write.pay_and_follow_up(&ctx, &chain, || async {}).await.unwrap_err();
         assert!(matches!(error, CommandError::Recoverable(_)), "safe to start over: {:?}", error);
+        assert_eq!(registry.get(1).unwrap().stage(), Some(Stage::CheckingPayment));
         assert_eq!(chain.broadcast_numbers(), vec![1, 1, 1], "must only send the first payment");
         assert!(write.payment().is_none());
     }
@@ -349,7 +376,7 @@ mod tests {
         write.pointer.lock().unwrap().payment = Some(PointerPayment { plan, transaction: Some(transaction(7)), proof: None });
         let chain = FakeChain::new(vec![], vec![]);
         let started = tokio::time::Instant::now();
-        assert!(matches!(write.pay_and_follow_up(&chain, || async {}).await, Err(CommandError::Unresolved(_))));
+        assert!(matches!(write.pay_and_follow_up(&CommandContext::detached(), &chain, || async {}).await, Err(CommandError::Unresolved(_))));
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "must not hold up other writes");
         assert!(chain.broadcast_numbers().is_empty() && write.may_be_paid());
     }
@@ -360,7 +387,9 @@ mod tests {
         let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&FakeChain::new(vec![], vec![confirmed(30)])).await.unwrap();
+        assert!(write.may_be_paid());
         write.abandon();
+        assert!(!write.may_be_paid());
         write.finished(Some(&CommandError::Unrecoverable("moved".to_string())));
         assert!(store.commands().is_empty());
     }

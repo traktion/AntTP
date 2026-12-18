@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use evmlib::wallet::journal::SignedPayment;
 use log::{info, warn};
+use crate::client::command::command_details::Stage;
+use crate::client::write_queue::batch_stages::BatchStages;
 use crate::client::write_queue::payment_journal::{quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
 use crate::client::write_queue::queue_store::{QueueStore, SavedBatch};
 
@@ -58,14 +60,15 @@ impl ChunkUpload {
         self.journal.saved(&self.state)
     }
 
-    /// Uploads the chunks at `addresses`, or carries on doing so.
-    pub async fn run(&mut self, client: &Client, addresses: &HashSet<XorName>) -> Result<(), Error> {
+    /// Uploads the chunks at `addresses`, or carries on doing so, showing `stages` how far it has got.
+    pub async fn run(&mut self, client: &Client, addresses: &HashSet<XorName>, stages: &BatchStages) -> Result<(), Error> {
         let records = self.chunks.iter().enumerate()
             .filter(|(_, chunk)| addresses.contains(&chunk.address))
             .map(|(index, chunk)| UploadRecord { address: chunk.address, size: chunk.content.len() as u64, index })
             .collect();
         *self.journal.refusal.lock().unwrap() = None;
-        let adapter = JournaledAdapter { client, chunks: &self.chunks, journal: &self.journal };
+        stages.set(Stage::Quoting);
+        let adapter = JournaledAdapter { client, chunks: &self.chunks, journal: &self.journal, stages };
         let result = client.upload_records(records, &mut self.state, &adapter, PaymentMode::Single).await.map(|_| ());
         self.forget_unsigned_payment();
         result
@@ -213,6 +216,16 @@ struct JournaledAdapter<'a> {
     client: &'a Client,
     chunks: &'a [DataChunk],
     journal: &'a BatchJournal,
+    stages: &'a BatchStages,
+}
+
+impl JournaledAdapter<'_> {
+    async fn pay_with_wallet(&self, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
+        let wallet = self.client.wallet()
+            .ok_or_else(|| self.journal.refuse("wallet not configured: cannot pay for chunks".to_string()))?;
+        let _wallet_lock = wallet.lock().await;
+        self.journal.pay(wallet.as_ref(), plans, state).await
+    }
 }
 
 #[async_trait]
@@ -229,17 +242,22 @@ impl UploadAdapter for JournaledAdapter<'_> {
     }
 
     async fn submit_payment(&self, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
-        let wallet = self.client.wallet()
-            .ok_or_else(|| self.journal.refuse("wallet not configured: cannot pay for chunks".to_string()))?;
-        let _wallet_lock = wallet.lock().await;
-        self.journal.pay(wallet.as_ref(), plans, state).await
+        // a payment signed earlier is followed up rather than made
+        self.stages.set(if signed_transaction(state).is_some() { Stage::CheckingPayment } else { Stage::Paying });
+        self.pay_with_wallet(plans, state).await
     }
 
     async fn reconcile_payment(&self, plans: &[ChunkPaymentPlan], state: &mut UploadState) -> Result<UploadPayment, Error> {
-        self.submit_payment(plans, state).await
+        self.stages.set(Stage::CheckingPayment);
+        self.pay_with_wallet(plans, state).await
     }
 
-    async fn checkpoint(&self, state: &UploadState, _: Option<&UploadPayment>) -> Result<(), Error> {
+    async fn checkpoint(&self, state: &UploadState, payment: Option<&UploadPayment>) -> Result<(), Error> {
+        // made with the payment once the chunks are paid for, before they are stored
+        if payment.is_some() {
+            self.stages.set(Stage::Storing);
+            self.stages.paid(&self.journal.id, &self.journal.paid.lock().unwrap());
+        }
         match self.journal.save(state).await {
             // about to pay, which is only safe if it can be recorded
             Err(e) if state.pending_payment.is_some() => Err(self.journal.refuse(format!("not paid: cannot save the payment: {}", e))),
@@ -304,7 +322,7 @@ mod tests {
         let chunks = [1, 2].map(|byte| DataChunk::from_content(Bytes::from(vec![byte; 8])));
         let addresses = chunks.iter().map(|chunk| chunk.address).collect::<Vec<_>>();
         if store.commands().is_empty() {
-            let write = SavedWrite::PublicData { address: addresses[0], chunks: addresses.clone() };
+            let write = SavedWrite::PublicData { address: addresses[0], chunks: addresses.clone(), size: 0 };
             store.add_command(&SavedCommand::new(1, write), &chunks).unwrap();
         }
         let journal = BatchJournal::new(store, addresses.clone());

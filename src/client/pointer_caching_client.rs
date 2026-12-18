@@ -210,7 +210,8 @@ impl PointerCachingClient {
                 self.caching_client.get_queue_store().clone()
             );
             tokio::spawn(async move {
-                let _ = command.execute().await;
+                // a cache refresh, run outside the command queue, so it is not listed
+                let _ = command.execute(&crate::client::command::CommandContext::detached()).await;
             });
         }
         match cache_item.item {
@@ -338,7 +339,7 @@ mod tests {
             if targets.lock().unwrap().is_empty() {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            targets.lock().unwrap().push(command.properties()["target"].clone());
+            targets.lock().unwrap().push(command.payload().target.unwrap());
             Ok(command.id())
         });
         client.expect_clone().returning(move || caching_client_with(cache.clone(), queued.clone(), refuse, store.clone()));

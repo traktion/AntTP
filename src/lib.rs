@@ -73,7 +73,8 @@ use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent};
 /*use crate::service::key_value_service::KeyValueService;*/
 use crate::service::chunk_service::{Chunk, ChunkService};
-use crate::service::command_service::CommandService;
+use crate::service::command_service::{self, CommandService};
+use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
 #[double]
 use crate::service::file_service::FileService;
 use crate::service::pointer_service::{Pointer, PointerService};
@@ -152,7 +153,9 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         crypto_controller::post_decrypt*/
     ),
     components(
-        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent)
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent,
+            command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress),
+        responses(command_service::CommandList)
     )
 )]
 pub struct ApiDoc;
@@ -643,6 +646,18 @@ fn rustls_config() -> rustls::ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::{build_foyer_cache, memory_cache_shards};
+
+    #[test]
+    fn test_openapi_describes_each_command_field() {
+        use utoipa::OpenApi;
+        let openapi = serde_json::to_value(super::ApiDoc::openapi()).unwrap();
+        let schemas = &openapi["components"]["schemas"];
+        for schema in ["Command", "CommandState", "Stage", "CommandQueuePosition", "QueueType", "CommandErrorDetails", "ErrorKind", "CommandPayload", "CommandProgress"] {
+            assert!(schemas.get(schema).is_some(), "[{}] is not in the OpenAPI schemas", schema);
+        }
+        let stages = &schemas["Stage"];
+        assert!(stages.to_string().contains("CHECKING_PAYMENT"), "{}", stages);
+    }
     use crate::client::hybrid_cache_ext::HybridCacheExt;
     use crate::config::anttp_config::AntTpConfig;
     use clap::Parser;

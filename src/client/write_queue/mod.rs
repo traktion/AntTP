@@ -7,9 +7,11 @@
 //! - [`chunk_upload`] pays for and stores one batch, saving each step.
 //! - [`unfinished_batches`] finds the batch that a chunk may already be paid for in, so that it is
 //!   finished there rather than paid for again.
+//! - [`batch_stages`] shows the commands whose chunks are in a batch what stage it is at.
 //!
 //! The commands that use these are in [`crate::client::command`].
 
+pub mod batch_stages;
 pub mod chunk_batcher;
 pub mod chunk_upload;
 pub mod payment_journal;

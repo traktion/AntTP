@@ -244,7 +244,7 @@ mod tests {
         caching_client.expect_get_queue_store().return_const(queue_store);
         let sent_commands = sent.clone();
         caching_client.expect_send_create_command().times(1).returning(move |command| {
-            sent_commands.lock().unwrap().push(command.properties());
+            sent_commands.lock().unwrap().push(command.payload());
             Ok(9)
         });
         let client = PublicDataCachingClient::new(caching_client, MockStreamingClient::default());
@@ -255,7 +255,8 @@ mod tests {
 
         // 3 content chunks and the root data map, which the address refers to
         let sent = sent.lock().unwrap();
-        assert_eq!(sent[0].get("address").unwrap(), &hex::encode(address));
-        assert_eq!(sent[0].get("chunks").unwrap(), "4");
+        assert_eq!(sent[0].address, Some(hex::encode(address)));
+        assert_eq!(sent[0].chunks, Some(4));
+        assert!(sent[0].size.is_some_and(|size| size > 0));
     }
 }

@@ -31,10 +31,10 @@ pub fn saved_commands(client_harness: &Data<Mutex<ClientHarness>>, queue_store: 
 fn resume(saved: SavedCommand, client_harness: Data<Mutex<ClientHarness>>, queue_store: Arc<QueueStore>) -> Result<Box<dyn Command>, String> {
     let id = u128::from_str_radix(&saved.id, 16).map_err(|e| e.to_string())?;
     Ok(match saved.write.clone() {
-        SavedWrite::Chunk { address } =>
-            Box::new(CreateChunkCommand::resume(id, client_harness, address, saved, queue_store)),
-        SavedWrite::PublicData { address, chunks } =>
-            Box::new(CreatePublicDataCommand::resume(id, client_harness, address, chunks, saved, queue_store)),
+        SavedWrite::Chunk { address, size } =>
+            Box::new(CreateChunkCommand::resume(id, client_harness, address, size, saved, queue_store)),
+        SavedWrite::PublicData { address, chunks, size } =>
+            Box::new(CreatePublicDataCommand::resume(id, client_harness, address, chunks, size, saved, queue_store)),
         SavedWrite::Pointer(pointer) =>
             Box::new(ResumePointerCommand::new(id, client_harness, saved, pointer, queue_store)?),
     })
@@ -97,7 +97,7 @@ mod tests {
         let chunk = |byte| DataChunk::from_content(Bytes::from(vec![byte; 8]));
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
         let pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, [2; 32])).unwrap();
-        let describe = |command: &Box<dyn Command>| (command.id(), command.name(), command.properties(), command.lane());
+        let describe = |command: &Box<dyn Command>| (command.id(), command.name(), command.payload(), command.lane());
 
         let saved: Vec<_> = {
             let (store, harness) = open(&directory);

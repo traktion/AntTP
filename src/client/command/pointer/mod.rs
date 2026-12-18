@@ -28,7 +28,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pointer_commands_properties_do_not_leak_secret() {
+    fn test_pointer_commands_payload_does_not_leak_secret() {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
         let target = PointerTarget::new(PointerTargetKind::Chunk, XorName::from([2u8; 32]));
         let address_hex = hex::encode(pointer_address(&owner));
@@ -39,10 +39,10 @@ mod tests {
         let create = CreatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
         let update = UpdatePointerCommand::new(harness(&store), secret_key.clone(), &pointer, store.clone());
         let finalize = FinalizePointerCommand::new(harness(&store), secret_key, &pointer, store.clone());
-        for (name, props) in [(create.name(), create.properties()), (update.name(), update.properties()), (finalize.name(), finalize.properties())] {
-            assert_eq!(props.get("address").unwrap(), &address_hex, "{}", name);
-            assert_eq!(props.get("target").unwrap(), &hex::encode([2u8; 32]), "{}", name);
-            assert!(props.values().all(|v| v != &secret_hex), "{}", name);
+        for (name, payload) in [(create.name(), create.payload()), (update.name(), update.payload()), (finalize.name(), finalize.payload())] {
+            assert_eq!(payload.address.as_ref(), Some(&address_hex), "{}", name);
+            assert_eq!(payload.target, Some(hex::encode([2u8; 32])), "{}", name);
+            assert!(!serde_json::to_string(&payload).unwrap().contains(&secret_hex), "{}", name);
         }
         assert_eq!(create.name(), "CreatePointerCommand");
         assert_eq!(update.name(), "UpdatePointerCommand");

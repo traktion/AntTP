@@ -24,7 +24,7 @@ use base64::prelude::BASE64_STANDARD;
 use clap::Parser;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
-use common::{send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
+use common::{call_tool, mcp_client, send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -136,6 +136,40 @@ async fn publish_chunk() {
 
     let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
+}
+
+/// REST, MCP and gRPC all find a write by its command ID, with the same details.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn follow_upload_through_each_api() {
+    let api = api();
+    let content = format!("followed public data {}", unique_name("data"));
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(content), 201).await;
+    let (id, address) = (created["command_ids"][0].as_str().unwrap(), str_field(&created, "address"));
+    wait_for_commands(&api).await;
+
+    let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+    assert_eq!((&command["state"], &command["payload"]["address"]), (&json!("COMPLETED"), &json!(address)), "{}", command);
+
+    let mcp = mcp_client(server()).await;
+    assert_eq!(call_tool(&mcp, "get_command", json!({ "id": id })).await.unwrap(), command);
+    let list = call_tool(&mcp, "get_commands", json!({ "address": address, "state": ["COMPLETED"] })).await.unwrap();
+    assert_eq!((&list["items"], &list["total"]), (&json!([command]), &json!(1)));
+
+    #[cfg(not(grpc_disabled))]
+    {
+        use anttp::grpc::command_handler::command_proto::{CommandState, GetCommandRequest, GetCommandsRequest, QueueType};
+        let mut grpc = common::grpc_command_client(server()).await;
+        let found = grpc.get_command(GetCommandRequest { id: id.to_string() }).await.unwrap().into_inner();
+        assert_eq!((found.id.as_str(), found.state()), (id, CommandState::Completed));
+        assert_eq!(found.queue.as_ref().unwrap().r#type(), QueueType::Bulk);
+        assert_eq!(found.payload.as_ref().unwrap().address.as_deref(), Some(address));
+        assert_eq!(json!(found.batch_ids), command["batch_ids"]);
+        assert_eq!(json!(found.updated_at), command["updated_at"]);
+        let filters = GetCommandsRequest { address: Some(address.to_string()), state: vec![CommandState::Completed.into()], ..Default::default() };
+        let list = grpc.get_commands(filters).await.unwrap().into_inner();
+        assert_eq!((list.items, list.total), (vec![found], 1));
+    }
 }
 
 #[tokio::test]
@@ -474,7 +508,7 @@ fn killed_server_process() {
     ];
     args.extend(network_args());
     let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
-    actix_web::rt::System::new().block_on(anttp::run_server(config)).unwrap();
+    actix_web::rt::System::new().block_on(common::run_server(config)).unwrap();
 }
 
 /// An AntTP process that is killed when dropped, and the lines it logs.
@@ -497,7 +531,7 @@ impl ServerProcess {
         let server = Self { process, log };
         for _ in 0..300 {
             if std::net::TcpStream::connect(&address).is_ok() {
-                return (server, TestServer { base_url: format!("http://{}", address) });
+                return (server, TestServer { base_url: format!("http://{}", address), grpc_url: String::new() });
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

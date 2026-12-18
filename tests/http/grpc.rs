@@ -1,0 +1,70 @@
+//! The gRPC services, called with the clients generated from `proto/`.
+
+/// Shown as ignored, so it can be seen that these tests were left out.
+#[cfg(grpc_disabled)]
+#[test]
+#[ignore = "gRPC is not in this build: install protoc"]
+fn grpc_is_tested() {}
+
+#[cfg(not(grpc_disabled))]
+mod command {
+    use anttp::grpc::command_handler::command_proto::{
+        CommandState, GetCommandRequest, GetCommandsRequest, GetQueuesRequest, QueueType, SortOrder, Stage,
+    };
+    use tonic::Code;
+    use crate::common::grpc_command_client;
+    use crate::server;
+
+    #[tokio::test]
+    async fn get_commands_takes_filters() {
+        let mut client = grpc_command_client(server()).await;
+        let list = client.get_commands(GetCommandsRequest::default()).await.unwrap().into_inner();
+        assert_eq!((list.items.len(), list.total, list.limit, list.offset), (0, 0, 100, 0));
+
+        let filters = GetCommandsRequest {
+            limit: Some(5000),
+            offset: 10,
+            order: SortOrder::Asc.into(),
+            state: vec![CommandState::Failed.into(), CommandState::Aborted.into()],
+            stage: vec![Stage::CheckingPayment.into()],
+            queue: vec![QueueType::Keyed.into()],
+            updated_since: Some(3),
+            ..Default::default()
+        };
+        let list = client.get_commands(filters).await.unwrap().into_inner();
+        // a limit over the maximum is lowered to it
+        assert_eq!((list.items.len(), list.total, list.limit, list.offset), (0, 0, 1000, 10));
+    }
+
+    #[tokio::test]
+    async fn get_commands_refuses_unknown_values() {
+        let mut client = grpc_command_client(server()).await;
+        for value in [0, 99] {
+            for filters in [
+                GetCommandsRequest { state: vec![value], ..Default::default() },
+                GetCommandsRequest { stage: vec![value], ..Default::default() },
+                GetCommandsRequest { queue: vec![value], ..Default::default() },
+            ] {
+                assert_eq!(client.get_commands(filters.clone()).await.unwrap_err().code(), Code::InvalidArgument, "{:?}", filters);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_command_that_is_not_listed() {
+        let mut client = grpc_command_client(server()).await;
+        for (id, code) in [("1", Code::NotFound), ("abc", Code::InvalidArgument)] {
+            let request = GetCommandRequest { id: id.to_string() };
+            assert_eq!(client.get_command(request).await.unwrap_err().code(), code, "{}", id);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_queues_lists_empty_queues() {
+        let mut client = grpc_command_client(server()).await;
+        let queues = client.get_queues(GetQueuesRequest {}).await.unwrap().into_inner().items;
+        let types: Vec<_> = queues.iter().map(|queue| queue.r#type()).collect();
+        assert_eq!(types, [QueueType::Bulk, QueueType::Keyed, QueueType::Keyed, QueueType::Keyed, QueueType::Unordered]);
+        assert!(queues.iter().all(|queue| queue.capacity == 128 && queue.waiting == 0 && queue.current.is_empty()), "{:?}", queues);
+    }
+}

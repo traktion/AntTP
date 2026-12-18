@@ -298,10 +298,8 @@ async fn publish_types_on_their_own_lanes() {
     assert!(seen_in_parallel, "the command list never showed a smaller write completed while the large upload was running");
 
     // every type ran, and smaller writes finished while the large upload was still running
-    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
-    let commands: Vec<&Value> = commands.as_array().unwrap().iter()
-        .filter(|c| millis(c, "waiting_at") >= started_at)
-        .collect();
+    let commands = send_json(api.get(&format!("http://v1.rest.api/command?from={}&order=asc&limit=1000", started_at)), 200).await;
+    let commands: Vec<&Value> = commands["items"].as_array().unwrap().iter().collect();
     let named = |name: &str| commands.iter().copied().filter(|c| c["name"] == name).collect::<Vec<&Value>>();
     let uploads = named("CreatePublicDataCommand");
     assert_eq!(uploads.len(), 2, "expected the large upload and the site re-upload: {:?}", commands);

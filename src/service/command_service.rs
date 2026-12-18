@@ -28,7 +28,7 @@ pub struct Command {
     pub restored: bool,
     pub payload: CommandPayload,
     pub progress: Option<CommandProgress>,
-    /// The payment batches its chunks were paid in, in the order they joined.
+    /// The payment batches its chunks were paid in, oldest first. Empty until a payment is confirmed.
     pub batch_ids: Vec<String>,
     pub waiting_at: u64,
     pub running_at: Option<u64>,

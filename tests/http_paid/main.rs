@@ -220,8 +220,10 @@ async fn publish_types_on_their_own_lanes() {
 
     // large upload: whole uploads run on the bulk lane
     let binary_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/anttp");
-    let binary = std::fs::read(&binary_path)
+    let mut binary = std::fs::read(&binary_path)
         .unwrap_or_else(|e| panic!("cannot read [{:?}] ({}): run `cargo build --release` first", binary_path, e));
+    // makes some chunks new on every run, so there is always something to pay for
+    binary.extend_from_slice(unique_name("paid-large").as_bytes());
     let form = Form::new().part("files", Part::bytes(binary.clone()).file_name("anttp"));
     let binary_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
 

@@ -170,16 +170,18 @@ impl Command for CreatePublicDataCommand {
         self.queue_store.add_command(&self.saved, &chunks)
     }
 
+    /// The last error may be about other chunks, so this checks for any that were paid for but not
+    /// stored.
+    fn may_be_paid(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        progress.failures.iter().any(|failure| matches!(failure, CommandError::Unresolved(_)))
+            // e.g. the network could not be reached after a restart
+            || progress.pending.iter().any(|address| self.queue_store.unfinished.get(address).is_some())
+    }
+
     fn finished(&self, error: Option<&CommandError>) {
-        // an unresolved write stays on disk, along with the batch that paid for it. The last error
-        // may be about other chunks, so also check for any that were paid for but not stored.
-        let unresolved = matches!(error, Some(CommandError::Unresolved(_)))
-            || {
-                let progress = self.progress.lock().unwrap();
-                progress.failures.iter().any(|failure| matches!(failure, CommandError::Unresolved(_)))
-                    // e.g. the network could not be reached after a restart
-                    || progress.pending.iter().any(|address| self.queue_store.unfinished.get(address).is_some())
-            };
+        // an unresolved write stays on disk, along with the batch that paid for it
+        let unresolved = matches!(error, Some(CommandError::Unresolved(_))) || self.may_be_paid();
         match error {
             None => self.queue_store.complete_command(&self.saved),
             Some(_) if unresolved => self.queue_store.keep_command(&self.saved),
@@ -256,6 +258,7 @@ mod tests {
         let outcomes = vec![Err(CommandError::Unresolved("paid for".to_string())), recoverable()];
         let error = command.progress.lock().unwrap().settle(outcomes).unwrap_err();
         assert!(matches!(error, CommandError::Recoverable(_)));
+        assert!(command.may_be_paid());
 
         command.finished(Some(&error));
         assert_eq!(std::fs::read_dir(directory.path().join("commands")).unwrap().count(), 1);

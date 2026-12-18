@@ -253,7 +253,7 @@ impl CommandDetails {
         self.progress = Some(CommandProgress { stored, total });
     }
 
-    /// Adds a payment batch that the command's chunks joined, unless they joined it before.
+    /// Adds a batch that chunks of the command were paid for in, unless it is listed already.
     pub fn add_batch(&mut self, batch_id: &str) {
         if !self.batch_ids.iter().any(|id| id == batch_id) {
             self.batch_ids.push(batch_id.to_string());

@@ -69,7 +69,7 @@ Each command in the list shows:
 | `restored` | Whether it was resumed from disk after a restart |
 | `payload` | `address`, `target`, `size` (bytes to store) and `chunks`, where they apply |
 | `progress` | `stored` chunks out of `total` |
-| `batch_ids` | The payment batches its chunks were paid in, in the order they joined, so chunks paid for together can be grouped. A large upload is spread over many batches (up to 64 chunks each) |
+| `batch_ids` | The payment batches its chunks were paid in, oldest first, so chunks paid for together can be grouped. A large upload is spread over many batches (up to 64 chunks each). A batch is listed once its payment is confirmed, so chunks that were already on the network add none |
 | `waiting_at`, `running_at`, `terminated_at`, `updated_at` | When it was accepted, started, finished and last changed, in milliseconds since the Unix epoch |
 
 | `state` | `stage` | Meaning |

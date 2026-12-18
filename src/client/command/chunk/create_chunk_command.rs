@@ -82,10 +82,14 @@ impl Command for CreateChunkCommand {
         self.queue_store.add_command(&self.saved, chunk.as_slice())
     }
 
+    /// The last error may not tell, e.g. if the network could not be reached after a restart.
+    fn may_be_paid(&self) -> bool {
+        self.queue_store.unfinished.get(&self.address).is_some()
+    }
+
     fn finished(&self, error: Option<&CommandError>) {
-        // an unresolved write stays on disk, along with the batch that paid for it. The last error may
-        // not tell, e.g. if the network could not be reached after a restart.
-        let unresolved = matches!(error, Some(CommandError::Unresolved(_))) || self.queue_store.unfinished.get(&self.address).is_some();
+        // an unresolved write stays on disk, along with the batch that paid for it
+        let unresolved = matches!(error, Some(CommandError::Unresolved(_))) || self.may_be_paid();
         match error {
             None => self.queue_store.complete_command(&self.saved),
             Some(_) if unresolved => self.queue_store.keep_command(&self.saved),

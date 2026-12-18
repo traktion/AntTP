@@ -387,7 +387,9 @@ mod tests {
         let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&FakeChain::new(vec![], vec![confirmed(30)])).await.unwrap();
+        assert!(write.may_be_paid());
         write.abandon();
+        assert!(!write.may_be_paid());
         write.finished(Some(&CommandError::Unrecoverable("moved".to_string())));
         assert!(store.commands().is_empty());
     }

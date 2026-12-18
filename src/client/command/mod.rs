@@ -54,6 +54,12 @@ pub trait Command: Send {
         Ok(())
     }
 
+    /// Whether the command paid for something, or may have, that is not stored yet. If so, it is
+    /// listed as unresolved when it fails, whatever its last error was.
+    fn may_be_paid(&self) -> bool {
+        false
+    }
+
     /// Called on the blocking pool once the command will not run again, with the error if it
     /// failed, to delete what [`Command::save`] saved.
     fn finished(&self, _error: Option<&CommandError>) {}

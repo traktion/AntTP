@@ -40,7 +40,7 @@ impl CommandContext {
         self.registry.update(self.id, |details| details.set_progress(stored as u64, total as u64));
     }
 
-    /// Records that the command's chunks joined the payment batch `batch_id`.
+    /// Records that chunks of the command were paid for in the batch `batch_id`.
     pub fn batch(&self, batch_id: &str) {
         self.registry.update(self.id, |details| details.add_batch(batch_id));
     }
@@ -83,7 +83,7 @@ impl Drop for ChunkTracker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use crate::client::command::Command;
@@ -99,7 +99,8 @@ mod tests {
         fn id(&self) -> u128 { 1 }
     }
 
-    fn running() -> (Arc<CommandRegistry>, CommandContext) {
+    /// A running command with ID 1, and its context.
+    pub(crate) fn running() -> (Arc<CommandRegistry>, CommandContext) {
         let registry = Arc::new(CommandRegistry::new(10));
         registry.register(&TestCommand, CommandQueuePosition { queue_type: QueueType::Bulk, lane: 0 }, false);
         registry.set_state(1, CommandState::RUNNING);

@@ -75,6 +75,10 @@ impl Command for UpdatePointerCommand {
         self.write.save()
     }
 
+    fn may_be_paid(&self) -> bool {
+        self.write.may_be_paid()
+    }
+
     fn finished(&self, error: Option<&CommandError>) {
         self.write.finished(error);
     }

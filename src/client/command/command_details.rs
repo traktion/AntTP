@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
+use rmcp::schemars;
+use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use crate::client::command::Command;
@@ -9,7 +11,7 @@ use crate::client::command::error::CommandError;
 /// The most times a command is tried: once, then up to 5 retries after recoverable errors.
 pub const MAX_ATTEMPTS: u32 = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub enum CommandState {
     WAITING, RUNNING, COMPLETED, ABORTED, FAILED,
 }
@@ -24,7 +26,7 @@ impl Display for CommandState {
 ///
 /// The chunk stages are declared in the order a chunk goes through them, as a command with chunks
 /// in several stages at once shows the furthest one along.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Stage {
     /// Waiting: restored from disk, and waiting for a network connection.
@@ -58,7 +60,7 @@ impl Display for Stage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QueueType {
     /// Long-running commands (e.g. whole uploads), kept apart so they don't hold up others.
@@ -67,6 +69,8 @@ pub enum QueueType {
     Keyed,
     /// Commands with no ordering needs (e.g. chunks), run concurrently.
     Unordered,
+    /// Every command, one at a time, when there is only one lane.
+    Shared,
 }
 
 /// The queue a command runs on.
@@ -74,7 +78,7 @@ pub enum QueueType {
 pub struct CommandQueuePosition {
     #[serde(rename = "type")]
     pub queue_type: QueueType,
-    /// The lane the command runs on. With one lane, every command runs on lane 0.
+    /// The lane the command runs on. With one lane, every command runs on lane 0, of type `SHARED`.
     pub lane: u32,
 }
 

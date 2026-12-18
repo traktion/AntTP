@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::error::SendError;
 
 pub mod chunk_error;
+pub mod command_query_error;
 pub mod pointer_error;
 pub mod public_data_error;
 pub mod archive_error;

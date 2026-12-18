@@ -44,7 +44,7 @@ Developers can use the `x-store-type` header to control where data is stored. It
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
-Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write in `GET http://v1.rest.api/command`. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: memory` or `disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
+Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write with `GET http://v1.rest.api/command/{id}`, which returns `404` if the command is not listed. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: memory` or `disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
 
 ```json
 {
@@ -53,16 +53,67 @@ Each write returns `command_ids`, the IDs of the commands queued to send it to t
 }
 ```
 
+#### Listing commands
+
+`GET http://v1.rest.api/command` returns a page of commands, newest first:
+
+```json
+{
+  "items": [],
+  "total": 1234,
+  "limit": 100,
+  "offset": 0
+}
+```
+
+`total` is how many commands match the filters, across all pages. These parameters are all optional:
+
+| Parameter | Use |
+|---|---|
+| `limit`, `offset` | Page through the results. `limit` is 100 by default and at most 1,000: a higher one is lowered, and the response shows the limit used |
+| `order` | `desc` (newest first, the default) or `asc` |
+| `state`, `stage`, `queue`, `name` | Only matching commands (see below for the values; `queue` is its `type`). Repeat the parameter for several values, e.g. `?state=FAILED&state=ABORTED` |
+| `address` | Commands that write to an address, in hex. Uploads are found by the address of the data, not of each chunk |
+| `batch_id` | Commands with chunks paid for in a batch |
+| `from`, `to` | Commands queued between two times (inclusive), in milliseconds since the Unix epoch |
+| `updated_since` | Commands changed at or after a time, the one that changed longest ago first |
+
+A command must match every filter given. An unknown or invalid parameter returns `400`.
+
+Pages can shift as commands are added and dropped, so clients that poll should use `updated_since` rather than `offset`, and match commands by `id`. After each response, use the `updated_at` of the last command as the next `updated_since`. That command is returned again, as others may have changed in the same millisecond. If every command on a full page has the same `updated_at`, get the rest of them with `offset`.
+
+#### Listing queues
+
+`GET http://v1.rest.api/queue` lists every queue that commands run on, including empty ones:
+
+```json
+{
+  "items": [
+    {
+      "type": "KEYED",
+      "lane": 1,
+      "capacity": 128,
+      "waiting": 2,
+      "current": [
+        { "id": "2161...", "name": "UpdatePointerCommand", "stage": "BLOCKED", "blocked_by": ["2160..."] }
+      ]
+    }
+  ]
+}
+```
+
+`current` holds the commands that are running, or blocked at the front of the queue, and `waiting` counts those behind them. `capacity` is how many can wait on the queue itself (`--command-buffer-size`). `waiting` can be higher, as commands also wait in a buffer that all the queues share.
+
 #### What a command is doing
 
-Each command in the list shows:
+Each command shows:
 
 | Field | Contents |
 |---|---|
 | `id`, `name` | The command's ID (a string) and type, e.g. `CreatePublicDataCommand` |
 | `state` | `WAITING`, `RUNNING`, `COMPLETED`, `ABORTED` or `FAILED` |
 | `stage` | What it is doing, in more detail than `state` (see below). `null` once it is `COMPLETED` or `FAILED` |
-| `queue` | `type` (`BULK` for whole uploads, `KEYED` for writes that keep their order, e.g. to the same pointer, or `UNORDERED` for chunks) and `lane` number. With one lane (`--command-threads 1`), every command runs on lane 0 |
+| `queue` | `type` (`BULK` for whole uploads, `KEYED` for writes that keep their order, e.g. to the same pointer, or `UNORDERED` for chunks) and `lane` number. With one lane (`--command-threads 1`), every command runs on lane 0, of type `SHARED` |
 | `blocked_by` | IDs of the commands it is waiting for, e.g. a pointer transfer waiting for its recipient to be created |
 | `attempt`, `max_attempts`, `next_attempt_at` | Retry progress. A command is tried up to 6 times, waiting 1, 4, 9, 16 then 25 seconds between attempts. `attempt` is 0 until it runs |
 | `error` | `kind` (`RECOVERABLE`, `UNRECOVERABLE` or `UNRESOLVED`, which means paid for, or possibly paid for, but not stored), `message` and `at`. Also set while it is retrying |

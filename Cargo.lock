@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.22"
+version = "0.27.24"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -1245,6 +1245,7 @@ dependencies = [
  "saorsa-pqc",
  "schemars 0.9.0",
  "serde",
+ "serde_html_form",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -6577,6 +6578,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_html_form"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cb47bbdfe5aaf62921705c1be39c4bde7da0ac74cb3d64f3038869c7097ae2f"
+dependencies = [
+ "form_urlencoded",
+ "indexmap 2.14.2",
+ "itoa",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]

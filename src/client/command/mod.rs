@@ -73,6 +73,7 @@ pub mod error;
 pub mod resume;
 pub mod command_details;
 pub mod registry;
+pub mod query;
 pub mod queue;
 pub mod context;
 //pub mod access_checker;

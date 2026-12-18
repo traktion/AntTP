@@ -136,6 +136,8 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         public_data_controller::post_public_data,
         public_data_controller::push_public_data,
         command_controller::get_commands,
+        command_controller::get_command,
+        command_controller::get_queues,
         pnr_controller::get_pnr,
         pnr_controller::post_mutable_pnr,
         pnr_controller::post_immutable_pnr,
@@ -154,8 +156,8 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
     ),
     components(
         schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent,
-            command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress),
-        responses(command_service::CommandList)
+            command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
+            command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
 )]
 pub struct ApiDoc;
@@ -174,6 +176,8 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/pnr/{name}", web::get().to(pnr_controller::get_pnr))
         .route("/binary/public_data/{address}", web::get().to(public_data_controller::get_public_data))
         .route("/command", web::get().to(command_controller::get_commands))
+        .route("/command/{id}", web::get().to(command_controller::get_command))
+        .route("/queue", web::get().to(command_controller::get_queues))
         //.route("/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value))
         //.route("/binary/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value_binary))
         .route("/archive/{address}", web::get().to(archive_controller::get_archive_root))
@@ -301,7 +305,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
 
     // define services
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
-    let command_service_data = Data::new(CommandService::new(command_registry));
+    let command_service_data = Data::new(CommandService::new(command_registry, Executor::queues(ant_tp_config.command_buffer_size, ant_tp_config.command_threads)));
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
@@ -652,11 +656,26 @@ mod tests {
         use utoipa::OpenApi;
         let openapi = serde_json::to_value(super::ApiDoc::openapi()).unwrap();
         let schemas = &openapi["components"]["schemas"];
-        for schema in ["Command", "CommandState", "Stage", "CommandQueuePosition", "QueueType", "CommandErrorDetails", "ErrorKind", "CommandPayload", "CommandProgress"] {
+        for schema in ["Command", "CommandState", "Stage", "CommandQueuePosition", "QueueType", "CommandErrorDetails", "ErrorKind", "CommandPayload", "CommandProgress",
+            "CommandList", "QueueList", "Queue", "CurrentCommand"] {
             assert!(schemas.get(schema).is_some(), "[{}] is not in the OpenAPI schemas", schema);
         }
         let stages = &schemas["Stage"];
         assert!(stages.to_string().contains("CHECKING_PAYMENT"), "{}", stages);
+    }
+
+    #[test]
+    fn test_openapi_describes_the_command_filters() {
+        use utoipa::OpenApi;
+        let openapi = serde_json::to_value(super::ApiDoc::openapi()).unwrap();
+        let parameters = openapi["paths"]["/command"]["get"]["parameters"].as_array().unwrap();
+        assert_eq!(parameters.len(), 12);
+        for parameter in parameters {
+            assert_eq!((&parameter["in"], &parameter["required"]), (&"query".into(), &false.into()), "{}", parameter);
+        }
+        let state = parameters.iter().find(|parameter| parameter["name"] == "state").unwrap();
+        assert_eq!((&state["style"], &state["explode"]), (&"form".into(), &true.into()), "{}", state);
+        assert!(openapi["paths"]["/command/{id}"]["get"].is_object() && openapi["paths"]["/queue"]["get"].is_object());
     }
     use crate::client::hybrid_cache_ext::HybridCacheExt;
     use crate::config::anttp_config::AntTpConfig;

@@ -80,8 +80,9 @@ async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let mut snapshots = Vec::new();
     let mut last_progress = String::new();
     loop {
-        let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
-        let commands = commands.as_array().expect("expected a list of commands").clone();
+        let list = send_json(api.get("http://v1.rest.api/command?order=asc&limit=1000"), 200).await;
+        let commands = list["items"].as_array().expect("expected a list of commands").clone();
+        assert_eq!(list["total"], commands.len(), "there are more commands than fit on a page");
         let progress = progress(&commands);
         if progress != last_progress {
             println!("[{:>4}s] {}", started.elapsed().as_secs(), progress);
@@ -106,9 +107,9 @@ async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
         .unwrap_or_else(|| panic!("expected command IDs in {}", response))
         .iter().map(|id| id.as_str().expect("command IDs are strings")).collect();
     assert_eq!(ids.len(), count, "unexpected command IDs in {}", response);
-    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
     for id in ids {
-        assert!(commands.as_array().unwrap().iter().any(|c| c["id"] == id), "command [{}] is not listed", id);
+        let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+        assert_eq!(command["id"], id);
     }
 }
 

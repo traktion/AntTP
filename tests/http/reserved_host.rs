@@ -31,7 +31,7 @@ async fn api_is_not_served_on_old_paths_or_on_anttp_own_address() {
     for path in ["/anttp-0/command", "/command"] {
         let response = api.get(path).send().await.unwrap();
         let body = response.text().await.unwrap();
-        assert!(serde_json::from_str::<Vec<serde_json::Value>>(&body).is_err(), "{} returned the command list", path);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).map_or(true, |body| body.get("items").is_none()), "{} returned the command list", path);
     }
 }
 

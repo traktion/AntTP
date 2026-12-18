@@ -1,0 +1,80 @@
+As an AntTP user or app developer
+I want to page through, filter and look up commands, and see each queue
+So that I can follow network writes without fetching the whole history, and AI models aren't flooded with it over MCP
+
+Part 3 of the work planned in #298. Follows part 2 (#313). All paths are on the REST API host, `v1.rest.api` (#251). gRPC and MCP get the same operations.
+
+Given a command ID
+When `GET /command/{id}` is called
+Then that command is returned, or `404` if it is not listed
+
+Given a long command history
+When `GET /command` is called with a limit, offset or filters
+Then only the matching commands are returned, with the total number that match
+
+Given no parameters
+When `GET /command` is called
+Then at most the 100 newest commands are returned
+
+## `GET /command`
+
+| Parameter | Use |
+|---|---|
+| `limit`, `offset` | Page through the results. `limit` is 100 by default and at most 1,000 |
+| `order` | `desc` (newest first, the default) or `asc` |
+| `state`, `stage`, `queue`, `name` | Only matching commands. Repeat the parameter for several values, e.g. `?state=FAILED&state=ABORTED` |
+| `address` | Commands that write to an address |
+| `batch_id` | Commands paid for in a batch |
+| `from`, `to` | Commands queued between two times |
+| `updated_since` | Commands changed at or after a time |
+
+Return an object rather than a plain array:
+
+```json
+{
+  "items": [],
+  "total": 1234,
+  "limit": 100,
+  "offset": 0
+}
+```
+
+- `items` matches the archive listing (`ArchiveResponse`), and the same shape works for gRPC and MCP, which have no response headers to put a total in.
+- `total` is the number of commands that match the filters, across all pages.
+- An invalid parameter returns `400`. A `limit` over the maximum is lowered to it, and the response shows the limit used.
+- `offset` suits browsing, but pages can shift as commands are added and dropped. Clients that poll should use `updated_since` and match by `id`. Those results are in `updated_at` order, oldest first, so a client that gets a full page can carry on from where it stopped.
+- **Several values:** use repeated keys, which is how HTML forms and `URLSearchParams` encode them, and the OpenAPI default for array query parameters (`style: form`, `explode: true`). Actix's `web::Query` doesn't accept repeated keys, so parse the query with `serde_html_form`.
+
+## `GET /command/{id}`
+
+Returns one command, or `404`.
+
+## `GET /queue`
+
+Lists the queues in the same `items` object, with each one's type, lane, capacity, number waiting and current commands. This shows empty queues and blockages without fetching every command. The executor publishes a small `QueueInfo` for each lane, read from the channel's `max_capacity()` and `capacity()`.
+
+## Done when
+
+- A single command can be fetched, and the list can be limited, paged and filtered.
+- The list returns at most 100 commands by default, with the total that match.
+- The queues can be listed.
+- REST, gRPC and MCP match, with tests, the OpenAPI docs and `docs/` updated, and the patch version bumped.
+
+
+## Amendments
+
+Given commands that are accepted but not passed on to their queue yet
+When `GET /queue` is called
+Then they are counted as waiting, so `waiting` can be more than `capacity` (it is counted from the listed commands, rather than read from the channel)
+
+Given a command that is blocked at the front of its queue
+When `GET /queue` is called
+Then it is one of the queue's current commands, and not counted as waiting
+
+Given AntTP runs with one lane (`--command-threads 1`)
+When commands or queues are listed
+Then there is one queue, of the new type `SHARED`, and every command is on it
+
+Given a full page of commands that all changed in the same millisecond
+When a client polls with `updated_since`
+Then it uses `offset` to get the rest of them

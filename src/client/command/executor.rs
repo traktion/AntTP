@@ -21,6 +21,13 @@ use crate::client::command::registry::CommandRegistry;
 /// on it, one at a time.
 pub struct Executor {}
 
+/// One of the queues the executor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueInfo {
+    pub position: CommandQueuePosition,
+    pub capacity: usize,
+}
+
 struct QueuedCommand {
     sequence: u64,
     command: Box<dyn Command>,
@@ -240,11 +247,25 @@ impl Executor {
     /// The queue a command on `lane` runs on. The same command always runs on the same queue.
     pub(crate) fn queue_position(lane: &CommandLane, lane_count: usize) -> CommandQueuePosition {
         let queue_type = match lane {
+            _ if lane_count <= 1 => QueueType::Shared,
             CommandLane::Bulk => QueueType::Bulk,
             CommandLane::Keyed(_) => QueueType::Keyed,
             CommandLane::Unordered => QueueType::Unordered,
         };
         CommandQueuePosition { queue_type, lane: Self::lane_index(lane, lane_count.max(1)) as u32 }
+    }
+
+    /// Every queue an executor started with these settings runs, and how many commands can wait on
+    /// each before later ones wait to be passed on.
+    pub fn queues(buffer_size: usize, threads: usize) -> Vec<QueueInfo> {
+        let queue = |queue_type, lane| QueueInfo { position: CommandQueuePosition { queue_type, lane }, capacity: buffer_size };
+        if threads <= 1 {
+            return vec![queue(QueueType::Shared, 0)];
+        }
+        let mut queues = vec![queue(QueueType::Bulk, 0)];
+        queues.extend((1..threads as u32).map(|lane| queue(QueueType::Keyed, lane)));
+        queues.push(queue(QueueType::Unordered, 0));
+        queues
     }
 
     fn lane_index(lane: &CommandLane, lane_count: usize) -> usize {
@@ -928,7 +949,23 @@ mod tests {
         assert_eq!(Executor::queue_position(&CommandLane::Keyed(vec![1, 2, 3]), 4), keyed);
         assert_eq!(Executor::queue_position(&CommandLane::Bulk, 4), CommandQueuePosition { queue_type: QueueType::Bulk, lane: 0 });
         assert_eq!(Executor::queue_position(&CommandLane::Unordered, 4), CommandQueuePosition { queue_type: QueueType::Unordered, lane: 0 });
-        assert_eq!(Executor::queue_position(&CommandLane::Keyed(vec![1]), 1).lane, 0);
+        for lane in [CommandLane::Bulk, CommandLane::Keyed(vec![1]), CommandLane::Unordered] {
+            assert_eq!(Executor::queue_position(&lane, 1), CommandQueuePosition { queue_type: QueueType::Shared, lane: 0 });
+        }
+    }
+
+    #[test]
+    fn test_every_command_runs_on_a_listed_queue() {
+        for threads in [0, 1, 2, 4] {
+            let queues: Vec<_> = Executor::queues(10, threads).iter().map(|queue| queue.position).collect();
+            let keyed = (0..=u8::MAX).map(|key| CommandLane::Keyed(vec![key]));
+            let used: Vec<_> = keyed.chain([CommandLane::Bulk, CommandLane::Unordered])
+                .map(|lane| Executor::queue_position(&lane, threads)).collect();
+            assert!(used.iter().all(|queue| queues.contains(queue)), "{} threads", threads);
+            assert!(queues.iter().all(|queue| used.contains(queue)), "{} threads", threads);
+        }
+        assert_eq!(Executor::queues(10, 4).len(), 5);
+        assert_eq!(Executor::queues(10, 1)[0].capacity, 10);
     }
 
     #[tokio::test]

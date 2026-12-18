@@ -1,6 +1,6 @@
 [package]
 name = "anttp"
-version = "0.27.22"
+version = "0.27.24"
 edition = "2024"
 authors = ["Paul Green"]
 description = "AntTP is an HTTP server for the Autonomi Network"
@@ -67,6 +67,7 @@ ant-core = "0.15.0"
 blake3 = "1"
 evmlib = "0.10.0"
 saorsa-pqc = "0.5.2"
+serde_html_form = "0.4.2"
 
 # musl's built-in allocator is slow under multi-threaded load and with large allocations,
 # so static musl builds use jemalloc as the global allocator (#285)

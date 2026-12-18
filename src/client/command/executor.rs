@@ -351,9 +351,14 @@ impl Executor {
         }
     }
 
-    /// Tells the command its final outcome, then passes the outcome on.
+    /// Tells the command its final outcome, then passes the outcome on. If the command failed but may
+    /// have been paid for, the error is made unresolved, so that it is not taken as safe to send again.
     async fn finish(command: Box<dyn Command>, result: Result<(), CommandError>) -> Result<(), CommandError> {
         tokio::task::spawn_blocking(move || {
+            let result = result.map_err(|error| match error {
+                CommandError::Recoverable(reason) | CommandError::Unrecoverable(reason) if command.may_be_paid() => CommandError::Unresolved(reason),
+                error => error,
+            });
             command.finished(result.as_ref().err());
             result
         }).await.unwrap_or_else(|e| Err(CommandError::Unrecoverable(format!("command failed to finish: {}", e))))
@@ -386,6 +391,7 @@ mod tests {
         finished: Arc<std::sync::Mutex<Vec<(u128, bool)>>>,
         // when set, execute panics, as a bug in a command might
         panics: bool,
+        may_be_paid: bool,
     }
 
     impl MockCommand {
@@ -400,6 +406,7 @@ mod tests {
                 started: Arc::new(std::sync::Mutex::new(vec![])),
                 finished: Arc::new(std::sync::Mutex::new(vec![])),
                 panics: false,
+                may_be_paid: false,
             }
         }
 
@@ -472,6 +479,10 @@ mod tests {
 
         fn depends_on(&self) -> Vec<Vec<u8>> {
             self.depends_on.clone()
+        }
+
+        fn may_be_paid(&self) -> bool {
+            self.may_be_paid
         }
 
         fn finished(&self, error: Option<&CommandError>) {
@@ -970,6 +981,25 @@ mod tests {
         let failed = registry.get(1).unwrap();
         assert_eq!((failed.attempt(), failed.stage(), failed.next_attempt_at()), (MAX_ATTEMPTS, None, None));
         assert_eq!(error_of(&registry, 1), (ErrorKind::Recoverable, "down".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_paid_command_is_unresolved_when_it_fails() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 1, registry.clone());
+        let out_of_attempts = (0..MAX_ATTEMPTS).map(|_| Err(CommandError::Recoverable("down".to_string()))).collect();
+        let refused = vec![Err(CommandError::Unrecoverable("down".to_string()))];
+        for (id, results) in [(1, out_of_attempts), (2, refused)] {
+            let mut command = MockCommand::new(id, vec![id as u8], results);
+            command.may_be_paid = true;
+            sender.send(Box::new(command)).await.unwrap();
+        }
+        // waits 1 + 4 + 9 + 16 + 25 seconds between attempts
+        sleep(Duration::from_secs(55)).await;
+        for id in [1, 2] {
+            wait_for_state(&registry, id, FAILED).await;
+            assert_eq!(error_of(&registry, id), (ErrorKind::Unresolved, "down".to_string()));
+        }
     }
 
     #[tokio::test]

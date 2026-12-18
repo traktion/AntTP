@@ -256,6 +256,7 @@ impl UploadAdapter for JournaledAdapter<'_> {
         // made with the payment once the chunks are paid for, before they are stored
         if payment.is_some() {
             self.stages.set(Stage::Storing);
+            self.stages.paid(&self.journal.id, &self.journal.paid.lock().unwrap());
         }
         match self.journal.save(state).await {
             // about to pay, which is only safe if it can be recorded

@@ -75,7 +75,7 @@ message Command {
   bool restored = 11;
   Payload payload = 12;
   Progress progress = 13;
-  // The payment batches its chunks were paid in, in the order they joined.
+  // The payment batches its chunks were paid in, oldest first. Empty until a payment is confirmed.
   repeated string batch_ids = 14;
   // Times are in milliseconds since the Unix epoch.
   uint64 waiting_at = 15;

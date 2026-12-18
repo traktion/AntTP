@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use ant_core::data::XorName;
 use crate::client::command::ChunkTracker;
@@ -21,9 +21,13 @@ impl BatchStages {
         self.chunks.lock().unwrap().values_mut().flatten().for_each(|tracker| tracker.set(stage));
     }
 
-    /// Records that the chunks' commands joined the payment batch `batch_id`.
-    pub fn joined(&self, batch_id: &str) {
-        self.chunks.lock().unwrap().values().flatten().for_each(|tracker| tracker.ctx().batch(batch_id));
+    /// Records that the chunks at `addresses` were paid for in the batch `batch_id`, for those still
+    /// waiting for their outcome.
+    pub fn paid(&self, batch_id: &str, addresses: &HashSet<XorName>) {
+        self.chunks.lock().unwrap().iter()
+            .filter(|(address, _)| addresses.contains(*address))
+            .flat_map(|(_, trackers)| trackers)
+            .for_each(|tracker| tracker.ctx().batch(batch_id));
     }
 
     /// Takes chunks out of the batch, once their outcome is known.
@@ -69,11 +73,19 @@ mod tests {
         stages.add([1; 32], first.track_chunk(Stage::Batching));
         stages.add([1; 32], second.track_chunk(Stage::Batching));
         stages.add([2; 32], first.track_chunk(Stage::Batching));
-        stages.joined("batch");
         stages.set(Stage::Paying);
         for id in [1, 2] {
             let details = registry.get(id).unwrap();
-            assert_eq!((details.stage(), details.batch_ids()), (Some(Stage::Paying), &["batch".to_string()][..]));
+            assert_eq!((details.stage(), details.batch_ids().len()), (Some(Stage::Paying), 0));
+        }
+
+        // only the first command has a chunk that was paid for, until chunk A is too
+        stages.paid("batch", &HashSet::from([[2; 32]]));
+        assert_eq!(registry.get(1).unwrap().batch_ids(), ["batch"]);
+        assert!(registry.get(2).unwrap().batch_ids().is_empty());
+        stages.paid("batch", &HashSet::from([[1; 32], [2; 32]]));
+        for id in [1, 2] {
+            assert_eq!(registry.get(id).unwrap().batch_ids(), ["batch"]);
         }
 
         stages.remove(&[[1; 32]]);

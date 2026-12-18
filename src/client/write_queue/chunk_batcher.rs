@@ -64,12 +64,13 @@ impl ChunkBatcher {
     }
 
     /// Uploads `chunk` in the next batch and waits for the batch's outcome for this chunk, showing
-    /// `ctx` what stage it is at and which batches it joins.
+    /// `ctx` what stage it is at and which batches it is paid for in.
     pub async fn put(&self, ctx: &CommandContext, client: Data<Client>, chunk: DataChunk) -> Result<(), CommandError> {
         if let Some(batch) = self.store.unfinished.get(&chunk.address) {
+            // only the chunk that finishes the batch is shown each stage: others that wait for it
+            // stay at STORING, so a command can show that while the payment is still being checked
             let stages = BatchStages::default();
             stages.add(chunk.address, ctx.track_chunk(Stage::Storing));
-            stages.joined(&batch.id);
             match self.finish(&client, &batch, &chunk.address, &stages).await {
                 // nothing was paid for the chunk after all, so send it in a new batch
                 Err(CommandError::Recoverable(reason)) =>
@@ -94,7 +95,7 @@ impl ChunkBatcher {
     /// at `address`. The batch is tried once for all of its chunks: those that wait meanwhile get
     /// their outcome from the same attempt.
     async fn finish(&self, client: &Client, batch: &Arc<UnfinishedBatch>, address: &XorName, stages: &BatchStages) -> Result<(), CommandError> {
-        Self::finish_with(&self.store, batch, address, async |upload: &mut ChunkUpload, addresses| {
+        Self::finish_with(&self.store, batch, address, stages, async |upload: &mut ChunkUpload, addresses| {
             let permit = self.in_flight.clone().acquire_owned().await.expect("batch permits closed");
             let mut settled = HashMap::new();
             let unresolved = Self::attempt(client, upload, addresses, permit, stages, |outcomes| settled.extend(outcomes)).await;
@@ -104,10 +105,12 @@ impl ChunkBatcher {
 
     /// Finishes a batch with `attempt`, which returns the outcomes of chunks that are done with, and
     /// of those that are still to be stored.
-    async fn finish_with(store: &Arc<QueueStore>, batch: &Arc<UnfinishedBatch>, address: &XorName,
+    async fn finish_with(store: &Arc<QueueStore>, batch: &Arc<UnfinishedBatch>, address: &XorName, stages: &BatchStages,
                          attempt: impl AsyncFnOnce(&mut ChunkUpload, HashSet<XorName>) -> (Outcomes, Outcomes)) -> Result<(), CommandError> {
         let asked_at = std::time::Instant::now();
         let mut progress = batch.progress.lock().await;
+        // paid for before now, by an earlier run or by the attempt this chunk waited for
+        stages.paid(&batch.id, &progress.saved.paid);
         if let Some(outcome) = progress.outcomes.remove(address) && asked_at <= progress.tried_at {
             return outcome;
         }
@@ -194,7 +197,6 @@ impl ChunkBatcher {
 
         let addresses = waiting.keys().copied().collect();
         let mut upload = ChunkUpload::new(chunks, store.clone());
-        stages.joined(upload.id());
         let unresolved = Self::attempt(&client, &mut upload, addresses, permit, &stages, |outcomes| Self::reply(&stages, &mut waiting, outcomes)).await;
         if unresolved.is_empty() {
             upload.finish().await;
@@ -352,7 +354,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (store, batch, addresses) = unfinished_batch(&directory);
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let finish = |address| ChunkBatcher::finish_with(&store, &batch, address, async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+        let stages = BatchStages::default();
+        let finish = |address| ChunkBatcher::finish_with(&store, &batch, address, &stages, async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
             attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(wanted.len(), 3);
             (wanted.into_iter().map(|address| (address, Ok(()))).collect(), HashMap::new())
@@ -370,7 +373,8 @@ mod tests {
         let (store, batch, addresses) = unfinished_batch(&directory);
         let unresolved = || Err(CommandError::Unresolved("paid for".to_string()));
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let finish = |address| ChunkBatcher::finish_with(&store, &batch, address, async |_: &mut ChunkUpload, _| {
+        let stages = BatchStages::default();
+        let finish = |address| ChunkBatcher::finish_with(&store, &batch, address, &stages, async |_: &mut ChunkUpload, _| {
             assert_eq!(attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0, "one attempt covers them all");
             let unpaid = Err(CommandError::Recoverable("not paid".to_string()));
             (HashMap::from([(addresses[0], Ok(())), (addresses[1], unpaid)]), HashMap::from([(addresses[2], unresolved())]))
@@ -385,7 +389,7 @@ mod tests {
         assert!(directory.path().join("batches").join("batch.record").exists());
 
         // sent again, it is tried again in the same batch
-        let again = ChunkBatcher::finish_with(&store, &batch, &addresses[2], async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+        let again = ChunkBatcher::finish_with(&store, &batch, &addresses[2], &BatchStages::default(), async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
             assert_eq!(wanted, HashSet::from([addresses[2]]));
             (HashMap::from([(addresses[2], Ok(()))]), HashMap::new())
         }).await;
@@ -394,16 +398,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resumed_chunk_lists_its_batch_only_if_it_was_paid_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, batch, addresses) = unfinished_batch(&directory);
+        batch.progress.lock().await.saved.paid.remove(&addresses[1]);
+        for (address, batch_ids) in [(addresses[0], vec!["batch"]), (addresses[1], vec![])] {
+            let (registry, ctx) = crate::client::command::context::tests::running();
+            let stages = BatchStages::default();
+            stages.add(address, ctx.track_chunk(Stage::Storing));
+            let _ = ChunkBatcher::finish_with(&store, &batch, &address, &stages, async |_: &mut ChunkUpload, _| {
+                (HashMap::from([(address, Ok(()))]), HashMap::new())
+            }).await;
+            assert_eq!(registry.get(1).unwrap().batch_ids(), batch_ids);
+        }
+    }
+
+    #[tokio::test]
     async fn test_chunk_sent_later_does_not_get_an_old_outcome() {
         let directory = tempfile::tempdir().unwrap();
         let (store, batch, addresses) = unfinished_batch(&directory);
-        let failed = ChunkBatcher::finish_with(&store, &batch, &addresses[0], async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+        let failed = ChunkBatcher::finish_with(&store, &batch, &addresses[0], &BatchStages::default(), async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
             (HashMap::new(), wanted.into_iter().map(|address| (address, Err(CommandError::Unresolved("offline".to_string())))).collect())
         }).await;
         assert!(failed.is_err());
 
         // nobody was waiting for this chunk's outcome, so sending it later tries the network again
-        let later = ChunkBatcher::finish_with(&store, &batch, &addresses[1], async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
+        let later = ChunkBatcher::finish_with(&store, &batch, &addresses[1], &BatchStages::default(), async |_: &mut ChunkUpload, wanted: HashSet<XorName>| {
             (wanted.into_iter().map(|address| (address, Ok(()))).collect(), HashMap::new())
         }).await;
         assert!(later.is_ok());

@@ -49,7 +49,8 @@ fn start_server(options: ServerOptions) -> TestServer {
         "anttp".into(),
         "--listen-address".into(), listen_address.to_string(),
         "--https-listen-address".into(), https_listen_address.to_string(),
-        "--map-cache-directory".into(), cache_dir.to_string_lossy().into_owned(),
+        // a directory inside the one that is wiped, as a devnet's cache is kept next to the one given
+        "--map-cache-directory".into(), cache_dir.join("cache").to_string_lossy().into_owned(),
         "--queue-directory".into(), cache_dir.join("queue").to_string_lossy().into_owned(),
         "--grpc-disabled".into(),
         "--immutable-disk-cache-size".into(), "64".into(),

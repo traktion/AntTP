@@ -15,8 +15,8 @@ endpoints at the HTTP protocol level. They replace the former Postman/Newman col
   It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request.
 - `http/`: free tests, one module per controller. Data is only stored in the local cache
   (`x-store-type: memory`, or `disk` where that is what's being tested), so no tokens are spent.
-- `http_paid/`: paid tests, which publish to the network (`x-store-type: network`). They are
-  ignored by default.
+- `http_paid/`: upload tests, which publish to a network (`x-store-type: network`) and pay for it, on a
+  local devnet unless told otherwise. They are ignored by default.
 
 ## Running
 
@@ -30,19 +30,38 @@ They do not need the network: cached data is served without connecting. If a boo
 config is present, some name lookups that miss the cache are also tried on the network (these
 reads are free).
 
-Paid tests spend tokens, so they only run when asked for, with a funded wallet key given through
-the environment. **Never commit a wallet key.**
+Upload tests run on a local [devnet](../devnet/README.md), which needs Docker on Linux but no tokens or
+wallet key. This starts a devnet, runs them and removes it again, even if they fail:
 
 ```bash
-ANTTP_TEST_WALLET_KEY=<private key> cargo test --test http_paid -- --ignored --test-threads 1
+devnet/test.sh
 ```
 
-Set `ANTTP_TEST_EVM_NETWORK` (e.g. `arbitrumsepoliatest`) to choose the EVM network. Each paid
-test waits until its network commands have completed (`GET http://v1.rest.api/command`, through AntTP as the proxy).
+Add arguments for the test binary to run some of them or see their progress, e.g.
+`devnet/test.sh publish_pointer --nocapture`. To run them on a devnet that is already up, started with
+`devnet/start.sh`:
+
+```bash
+cargo test --test http_paid -- --ignored --test-threads 1
+```
+
+Set `ANTTP_TEST_DEVNET_MANIFEST` if its manifest is not in `target/devnet-manifest.json`.
+
+To check against a public network, name it and give a funded wallet key. **This spends tokens**, so it
+needs both variables. **Never commit a wallet key.**
+
+```bash
+ANTTP_TEST_EVM_NETWORK=evm-arbitrum-one ANTTP_TEST_WALLET_KEY=<private key> \
+  cargo test --test http_paid -- --ignored --test-threads 1
+```
+
+Each test waits until its network commands have completed (`GET http://v1.rest.api/command`, through
+AntTP as the proxy).
 
 `resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
 upload, and checks that the next start finishes the upload with the same payment.
 `killed_server_process` is that process: it does nothing when run by itself.
+`publish_types_on_their_own_lanes` also starts one, with an empty cache, to download its uploads from the network.
 
 Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing tests.
 

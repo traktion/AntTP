@@ -19,11 +19,11 @@ AntTP can be configured using command-line arguments.
 | `--mcp-tools-disabled` | Disable the MCP Tools API. | `false` |
 | `--grpc-disabled` | Disable the gRPC API server. | `false` |
 | `-c, --cached-mutable-ttl` | TTL in seconds for cached mutable data (pointers). | `5` |
-| `-p, --peers` | Multiaddresses for initial network peers (comma-separated). | (empty) |
+| `--devnet-manifest` | Connect to a devnet instead of the public network, using its manifest file. The manifest gives the peers, EVM network and wallet. See [Connecting to a Devnet](#connecting-to-a-devnet). | (empty) |
 | `-m, --map-cache-directory` | Directory for storing cache files. Some upgrades [wipe the disk cache](performance.md#disk-cache-wipes-on-upgrade); other files in the directory are kept. | `/tmp/anttp/cache/` (or OS temp dir) |
 | `--queue-directory` | Directory where network writes are kept until they finish, along with what they have paid for. Unfinished writes are resumed at the next start. Don't delete it while writes are queued. Use a different one for each AntTP instance: one that finds it in use still starts, but refuses network writes. | `~/.local/share/anttp/queue` (Linux), `~/Library/Application Support/anttp/queue` (macOS), `%LOCALAPPDATA%\anttp\queue` (Windows) |
 | `--queue-size` | Most space queued chunks may take in the queue directory, in MB. A network write that does not fit is refused: with `503` if there may be room later, or `413` if it is larger than the whole queue. | `4096` |
-| `-e, --evm-network` | EVM network to use (e.g., `evm-arbitrum-one`). | `evm-arbitrum-one` |
+| `-e, --evm-network` | EVM network to pay on: `evm-arbitrum-one` or `evm-arbitrum-sepolia-test`. AntTP does not start with any other name. | `evm-arbitrum-one` |
 | `--immutable-disk-cache-size` | Size of the immutable disk cache in MB. `0` disables the disk cache. | `1024` |
 | `--immutable-memory-cache-size` | Size of the immutable memory cache in slots (one chunk, up to 4 MB, per slot). `0` disables the memory cache; with both cache sizes at `0`, nothing is cached and data stored with `x-store-type: memory` is not kept. | `32` |
 | `--ant-core-chunk-cache-size` | Size of ant-core's internal in-memory chunk cache, in chunks (up to 4 MB each). The hybrid cache above already caches chunks, so this is kept to the minimum by default. `0` means ant-core's default of 1024, not disabled. | `1` |
@@ -33,6 +33,26 @@ AntTP can be configured using command-line arguments.
 | `--chunk-batch-size` | Most chunk writes gathered into one batch, paid for in one transaction (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. `1` pays for each chunk on its own. | `64` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
 | `--cors-allowed-origins` | Other origins whose pages may use the REST and MCP APIs from a browser, separated by commas (e.g. `http://localhost:4200`). Only list origins you trust, as they can spend from your wallet. See [Cross-Origin Requests](rest.md#cross-origin-requests-cors). | (empty) |
+
+---
+
+## Connecting to a Devnet
+
+A devnet is a small Autonomi network on your own machine, with a local chain for payments, so uploads
+cost nothing. `ant-devnet` starts one and writes a manifest, a JSON file with everything needed to
+connect. [`devnet/`](../devnet/README.md) runs one in Docker.
+
+```bash
+./anttp --devnet-manifest target/devnet-manifest.json
+```
+
+- Only the devnet is used. AntTP exits with an error if the manifest can't be used, or if the devnet's
+  peers or payment chain don't answer within 30 seconds.
+- The devnet's funded wallet is used, so AntTP does not start if `--wallet-private-key` is set too. If
+  the manifest has no wallet, as with a devnet that pays on Arbitrum Sepolia, set one yourself.
+- Each devnet has its own queue and cache, so that writes queued for the public network are never sent
+  to a devnet. They are kept next to the usual directories, with `-devnet-<id>` added to their names, and
+  can be deleted once the devnet is gone.
 
 ---
 

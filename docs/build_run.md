@@ -71,7 +71,7 @@ Run with default settings:
 - `-w, --wallet-private-key`: Hex-encoded secret key for the wallet used for network uploads.
 - `-d, --download-threads`: Number of parallel threads for chunk downloads (default: 8).
 - `-u, --uploads-disabled`: Disable all upload functionality.
-- `-p, --peers`: List of multiaddresses for initial network peers.
+- `--devnet-manifest`: Connect to a [devnet](configuration.md#connecting-to-a-devnet) instead of the public network.
 
 For more details on configuration options, see [Configuration](configuration.md).
 

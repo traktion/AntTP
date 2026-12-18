@@ -1,0 +1,40 @@
+As an AntTP user
+I want tarchives with any number of files to be detected and fully indexed
+So that larger archives are served as archives, not as raw tar files
+
+Background:
+`TArchiveCachingClient::get_archive_from_tar` downloads only the last 20 KB of the data (`download_stream(addr, -20480, 0)`) and searches it for the `\0archive.tar.idx\0` tar header. The index it finds is also cut off at 20 KB (`min(20480, trailer_bytes.len())`).
+
+Since the Autonomi 2.0 migration, each index line (`path offset size xorname signature`) contains a hex-encoded ML-DSA-65 signature: 3309 bytes, so 6,618 characters. That makes each entry about 6.7 KB, compared with about 0.3 KB when signatures were BLS. So once an archive has about 3 files, the index header falls outside the 20 KB window and the archive is not detected. (This is calculated from the code; reproduce it first.)
+
+Given a tarchive is created with enough files that its index is larger than 20 KB
+When it is retrieved through `archive_get` or browsed by URL
+Then it should be detected as an archive, and the whole index should be loaded
+
+Given the index is the last tar entry, followed by the tar end-of-archive blocks and padding to the tar record size
+When locating the index
+Then do not depend on a fixed 20 KB window. Options, in increasing order of change:
+1. Read the tail in growing windows until the `archive.tar.idx` header is found, up to a sensible maximum
+2. Once the header is found, parse its tar size field and read exactly the index bytes (with a range request if it starts before the window)
+3. Add a small fixed-size footer after the tar data that records the index offset and length, so detection is one small read. This changes the format: older tarchives must still be readable, and standard `tar` tools must still extract the file
+And choose an approach after checking the cost of the reads (tail reads go through the datamap, so each window may need more chunks)
+And avoid false matches from searching for the header bytes in file content (e.g. check that the match is a valid tar header: checksum, name field position)
+
+Given index parsing in `Archive::build_from_tar`
+When the index is loaded
+Then keep parsing it as now, but add tests with indexes much larger than 20 KB (e.g. 10, 100 and 1000 files)
+
+Notes:
+- Do this before or as part of the tarchive → archive rename (#246), as both touch the same code.
+- Consider whether every index entry needs a full ML-DSA signature, or whether one signature over the whole index (or a hash of it) is enough. That would make the index about 30x smaller. This would change the format, so discuss it before implementing.
+
+Amendments
+
+Given the options for locating the index
+When choosing an approach
+Then scan backwards from the end of the tar in whole chunks, checking 512-byte aligned blocks for a valid tar header, until the whole index has been read
+And keep the archive format and the signature for each entry unchanged
+
+Given a file that ends on a 512-byte boundary directly before the index also prevented detection
+When checking for the index header
+Then do not depend on the byte before it

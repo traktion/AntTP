@@ -1,0 +1,17 @@
+As a software engineer
+I want to uncomment and update code relating to pointers
+So that pointer support in the latest libraries is enabled in AntTP again.
+
+Notes
+- Verify support is present in the current libraries. If not, discover what needs to be upgraded
+- Verify pointers can be retrieved. Use this one as an example: 797c42a3c98e910a027825f7f3785175d9c80750baa1e564e1401166354be5f1
+
+Amendments
+
+Given pointer create and update need more work on the new API
+When enabling pointers
+Then only enable retrieval over REST, and leave create, update, gRPC and MCP to #234
+
+Given a pointer can target a chunk or another pointer
+When a pointer is returned
+Then include target_kind (chunk or pointer) in the response

@@ -1,0 +1,50 @@
+As an AntTP user (e.g. a video player or HTTP client probing a file)
+I want single-byte range requests such as `Range: bytes=0-0` to be served
+So that clients that probe a file with a 1-byte range get a `206 Partial Content` response instead of an error
+
+Background:
+`FileService::get_range` calculates the length of a range request as `range_to - range_from`, but HTTP ranges are inclusive, so the length is `range_to - range_from + 1`:
+
+```rust
+let range_length =  range_to_override - range_from_override;
+(range_from_override, range_to_override, range_length, true)
+```
+
+`download_data_request` then rejects a zero length:
+
+```rust
+if is_range_request && range_length == 0 {
+    return Err(GetStreamError::BadRange(format!("bad range length: [{}]", range_length)).into());
+}
+```
+
+So any single-byte range (`bytes=0-0`, `bytes=500-500`) returns a 500 with `{"GetStreamError":{"BadRange":"bad range length: [0]"}}`. Seen while testing #253: `curl -r 0-0` against a file in an archive returns 500, and `curl -r 0-1` returns 206. `bytes=0-0` is commonly used to probe a file's size and range support (from `Content-Range`).
+
+Given a file of at least 1 byte
+When it is requested with `Range: bytes=0-0`
+Then a 206 response is returned with 1 byte and `Content-Range: bytes 0-0/<size>`
+
+Given a file of at least 501 bytes
+When it is requested with `Range: bytes=500-500`
+Then a 206 response is returned with byte 500 only
+
+Given any range request
+When the range length is calculated
+Then it is `range_to - range_from + 1`, and the existing `get_range` unit tests are updated to match
+
+Notes:
+- Also check whether a 500 is the right status for an unsatisfiable range: RFC 9110 uses `416 Range Not Satisfiable`.
+
+Amendments
+
+Given a range that starts past the end of the file
+When it is requested
+Then return 416 Range Not Satisfiable with Content-Range: bytes */<size>
+
+Given a suffix range (e.g. bytes=-500)
+When it is requested
+Then return the last bytes of the file
+
+Given an invalid or multi-range header
+When it is requested
+Then ignore it and return the full file, as RFC 9110 allows (see #263 for multi-range support)

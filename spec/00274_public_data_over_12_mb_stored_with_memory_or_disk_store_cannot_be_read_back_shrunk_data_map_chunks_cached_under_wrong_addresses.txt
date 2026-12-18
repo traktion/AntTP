@@ -1,0 +1,87 @@
+As an AntTP user
+I want public data larger than about 12 MB stored with `x-store-type: memory` or `disk` to be readable afterwards
+So that local-first uploads and archive updates (e.g. from AntFTP) work for large files and archives
+
+Background:
+`PublicDataCachingClient::cache_public_data` (`src/client/public_data_caching_client.rs`) caches the encrypted chunks of new public data like this:
+
+```rust
+for chunk_info in data_map_chunk.chunk_identifiers {
+    match chunks.get(chunk_info.index) {
+        Some(chunk) => {
+            let chunk_address = hex::encode(chunk_info.dst_hash.0);
+            // insert chunk.content under chunk_address
+```
+
+This assumes the data map's indexes line up with the `chunks` vector, which is only true when the data map is not shrunk:
+- **Small data (3 chunks or fewer, up to about 12 MB):** the data map lists every content chunk, so the indexes match and reads work.
+- **Large data (more than 3 chunks):** `self_encryption::encrypt` shrinks the data map. The data map is encrypted into its own chunks and a small child data map (`child: 1`) pointing at those is returned. `chunks` holds the content chunks first, with the child data map chunks added at the end.
+
+So for large data, the loop walks the 3 entries of the shrunk data map and:
+- stores **content** chunks 0, 1 and 2 under the addresses of the **child data map** chunks (wrong bytes under those keys);
+- never caches the real child data map chunks;
+- never caches content chunks 3 onwards.
+
+Reading the data back resolves the child data map first. `self_encryption::decrypt_full_set` matches chunks by the blake3 hash of their content, finds none matching the first child chunk, and fails:
+
+```
+failed to open chunk stream: invalid data: failed to resolve data map: Generic error(Chunk with hash cf2aa9(11001111).. not found in data map)
+```
+
+Encryption is deterministic, so storing the same large content again poisons the same addresses again, even if the data is on the network. With `memory`, the bad entries are in the memory cache only, so they are evicted after a while and the data starts working again (correct chunks are then fetched from the network). This makes the failure look intermittent. With `disk`, the bad entries survive restarts.
+
+This also breaks archive updates: `UpdateArchive` (gRPC) and the multipart archive endpoints store the new archive through `data_put_public`, so once a public archive or tarchive grows past about 12 MB, every update with `memory` or `disk` produces an archive that cannot be read back.
+
+Steps to replicate in isolation (no wallet needed, nothing is published):
+
+```bash
+# 13 MB of random data: more than 3 chunks, so the data map is shrunk
+head -c 13000000 /dev/urandom > big.bin
+curl -s -X POST -H 'x-store-type: memory' -H 'Content-Type: application/octet-stream' \
+  --data-binary @big.bin http://localhost:18888/anttp-0/binary/public_data
+# => {"content":null,"address":"<address>"}
+curl -s http://localhost:18888/anttp-0/binary/public_data/<address>
+# => 404 {"GetError":{"RecordNotFound":"... failed to resolve data map: Generic error(Chunk with hash ... not found in data map)"}}
+
+# Control: 3 MB (3 chunks, data map not shrunk) reads back byte-identical
+head -c 3000000 /dev/urandom > small.bin
+curl -s -X POST -H 'x-store-type: memory' -H 'Content-Type: application/octet-stream' \
+  --data-binary @small.bin http://localhost:18888/anttp-0/binary/public_data
+curl -s http://localhost:18888/anttp-0/binary/public_data/<address> -o small.out && cmp small.bin small.out
+```
+
+The bad entries can also be seen directly: fetch a child data map chunk with `GET /anttp-0/binary/chunk/<child chunk address>` and its blake3 hash does not match its address.
+
+Suggested fix:
+Don't use the data map's indexes to pick chunks. Cache every chunk in `chunks` under its own content address, which is what self_encryption uses as the chunk address (`dst_hash` = blake3 of the encrypted content):
+
+```rust
+for chunk in &chunks {
+    let chunk_address = hex::encode(compute_address(&chunk.content));
+    let chunk_content = chunk.content.to_vec();
+    if store_type == StoreType::Disk {
+        self.caching_client.get_hybrid_cache().insert(chunk_address, chunk_content);
+    } else {
+        self.caching_client.get_hybrid_cache().memory().insert(chunk_address, chunk_content);
+    }
+}
+```
+
+This caches the content chunks and the child data map chunks, at every shrink level, without relying on the order of `chunks`.
+
+Given public data larger than 12 MB is stored with `x-store-type: memory` or `disk`
+When it is read back by its address
+Then the original bytes are returned
+
+Given public data of 12 MB or less is stored with `x-store-type: memory` or `disk`
+When it is read back by its address
+Then the original bytes are returned (no regression)
+
+Given a public archive or tarchive larger than 12 MB is updated with `x-store-type: memory` or `disk`
+When a file in the new archive is read
+Then it is served correctly
+
+Notes:
+- Add a unit test that stores more than 3 chunks of data (e.g. 13 MB) and checks every chunk referenced by the returned data map, and by the data maps it resolves to, is cached under the blake3 hash of its content.
+- Disk caches from earlier versions may hold poisoned entries, so the cache needs resetting on upgrade (clear `--map-cache-directory`). Mention this in the release notes.
+- Defence in depth (separate issue if wanted): `ChunkCachingClient::chunk_get_internal` could check that cached bytes hash to the requested address, and evict and refetch them if not.

@@ -1,0 +1,30 @@
+As an AntTP user
+I want a HEAD request with a `Range` header to report the length of the requested range
+So that clients see the same headers as they would for the matching GET
+
+Background:
+In `file_controller::get_data_archive` and `get_data_xor`, when there is no body (`has_body == false`), the 206 response is built with:
+
+```rust
+builder.no_chunking(range_props.content_length()).streaming(chunk_receiver)
+```
+
+`content_length()` is the full file length, not the range length. A HEAD for `bytes=0-99` on a 1 MB file therefore returns `Content-Length: 1000000` next to `Content-Range: bytes 0-99/1000000`. The 200 (non-range) path is correct.
+
+Given a HEAD request with `Range: bytes=from-to`
+When the response is 206
+Then `Content-Length` is `to - from + 1` and matches `Content-Range`
+
+Given a HEAD request without a `Range` header
+When the response is 200
+Then `Content-Length` is still the full file length
+
+Notes:
+- Found while working on #248.
+- Add controller tests for HEAD with and without a range.
+
+Amendments
+
+Given a GET request with a Range header was sent chunked, without a Content-Length
+When fixing HEAD requests
+Then set Content-Length to the range length for GET too, so the headers match

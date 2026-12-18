@@ -1,0 +1,7 @@
+Update foyer to latest version
+
+Amendments
+
+Given foyer is upgraded from 0.19.2 to 0.22.3
+When updating the caching clients
+Then replace the expect calls on (de)serialization with proper error handling, so a failure returns an error or logs a warning instead of panicking

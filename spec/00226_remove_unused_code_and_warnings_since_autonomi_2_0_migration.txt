@@ -1,0 +1,9 @@
+As a software engineer
+I want to tidy up the code base
+So that build and test warnings don't dominate
+
+Amendments
+
+Given rustls with the 'ring' provider conflicts with the Autonomi 2.0 libraries
+When tidying up the code
+Then use the 'aws_lc_rs' provider instead, and re-enable the HTTPS server disabled in #224

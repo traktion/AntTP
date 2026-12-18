@@ -1,0 +1,29 @@
+As a software engineer
+I want AntTP to build without the `grpc` feature
+So that it can be built without the tonic/prost dependencies and without protoc installed
+
+Given `grpc` is an optional default feature (`grpc = ["dep:tonic", "dep:prost", "dep:tonic-build"]`)
+When building with `cargo build --no-default-features`
+Then the build currently fails with:
+
+```
+error[E0432]: unresolved import `tonic`
+ --> src/client/command/error.rs:3:5
+error[E0432]: unresolved import `tonic`
+ --> src/error/chunk_error.rs:6:5
+error[E0432]: unresolved import `tonic`
+ --> src/error/pointer_error.rs:7:5
+```
+
+Given `use tonic::ConnectError` and the `impl From<ConnectError>` blocks in `CommandError`, `ChunkError` and `PointerError` are not feature gated
+When fixing the build
+Then gate them with `#[cfg(feature = "grpc")]` (or `#[cfg(not(grpc_disabled))]`, matching the convention in `src/grpc/mod.rs`), or remove them if nothing uses them
+And check that any other `tonic` usage outside `src/grpc/` (e.g. `use tonic::transport::Server` in `lib.rs`) is gated too
+
+Given the build succeeds without the feature
+When running the tests
+Then `cargo build --no-default-features` and `cargo test --no-default-features` should both pass with no warnings
+And `cargo build` (default features) should still pass with no warnings
+
+Notes:
+- Consider adding a `--no-default-features` build step to CI so this doesn't regress.

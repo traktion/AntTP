@@ -1,0 +1,44 @@
+## Problem
+
+Every PR run of `.github/workflows/ci.yml` builds the full 3-target matrix (`x86_64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `aarch64-unknown-linux-musl`). Only the x86_64 musl job runs tests; the Windows and aarch64 jobs just produce artifacts that are only needed for the rolling draft release on `master`.
+
+PR runs currently take about **17 minutes** of wall-clock time (e.g. run 49018634092: aarch64 ~14m, windows ~10m, x86_64 musl ~17m). The x86_64 job is the slowest, which slows down merging PRs.
+
+Other things that slow it down:
+- No dependency/build caching (every run compiles the whole dependency tree from scratch).
+- Tests run with `--release` across several separate `cargo test` invocations (lib/bins, `http` + `http_paid`, `--no-default-features`), and each feature-set change triggers a recompile.
+- On the aarch64 job, `cargo install cargo-zigbuild` builds from source every run, and zig gets installed twice (snap and `setup-zig`).
+
+## Proposal
+
+### PR / branch runs (fast path)
+- Build, unit test and integration test **one binary only**: `x86_64-unknown-linux-gnu` (or musl, if we want to test the shipped target).
+- Add caching (e.g. `Swatinem/rust-cache`) keyed on `Cargo.lock`.
+- Consider using the debug/test profile instead of `--release` for tests, or a lighter custom profile (e.g. `opt-level=1`, no LTO), so tests don't pay for release optimisation.
+- Merge the test invocations where possible so artifacts are reused (e.g. one `cargo test --lib --bins --test http --test http_paid`).
+- Keep the `--no-default-features` check, but as a `cargo check`/`clippy`-style step or a parallel job so it doesn't sit on the critical path.
+- Add `concurrency` with `cancel-in-progress: true` so superseded pushes to the same PR are cancelled.
+- No artifact uploads for the cross targets on PRs.
+
+### Merge to `master` (release path)
+- Build all 3 release targets (`x86_64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `aarch64-unknown-linux-musl`) as a matrix, with caching.
+- Use a prebuilt `cargo-zigbuild` (e.g. `taiki-e/install-action`) instead of `cargo install`, and install zig once.
+- Feed the artifacts into the existing `Create Draft Release` job (rolling `rolling-<sha>` draft), unchanged.
+- Optionally run a quick smoke test on the release musl binary (e.g. `--help`) to catch target-specific build issues.
+
+## Acceptance criteria
+- [ ] PR runs build and test a single binary only (unit + HTTP integration tests, plus the no-gRPC feature check).
+- [ ] Pushes to `master` build all 3 target binaries and publish them to the rolling draft release as today.
+- [ ] Cargo caching is in place for both paths.
+- [ ] PR wall-clock time is noticeably lower than the current ~17 min (target: under ~8 min on a warm cache).
+- [ ] `workflow_dispatch` still works (optionally with an input to force the full 3-target build).
+
+Amendments
+
+Given the options of a glibc or musl target for pull requests
+When choosing one
+Then use x86_64-unknown-linux-musl, so the shipped Linux target is tested
+
+Given pull requests could evict the shared build cache
+When caching
+Then only save the cache from master

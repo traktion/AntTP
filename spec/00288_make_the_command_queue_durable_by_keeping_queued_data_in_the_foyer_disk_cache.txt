@@ -1,0 +1,85 @@
+## Problem
+
+Network write commands are queued in memory only (`src/client/command/executor.rs`). If AntTP stops while writes are queued or running, they are lost, while the cache keeps serving the data as if it had been stored. Large API uploads are also staged twice: written to a temporary file or tar (e.g. `archive_service.rs`, `actix_multipart` `TempFile`), then read back and chunked by the upload command.
+
+## Idea
+
+Make the command queue durable by keeping queued data in the foyer hybrid cache, which is already a durable on-disk store that survives restarts (`HybridCacheBuilder` in `src/lib.rs`, block engine on an `FsDevice`, `RecoverMode::Quiet`):
+
+- Queued writes keep their data (chunks, pointer records) in the cache, plus a small persisted record of each queued command (type, keys, order, state). On start-up, unfinished commands are re-queued from it.
+- Cache entries for queued items are **locked**, so new data coming in cannot evict them while they wait in the queue. They are unlocked when the command completes, fails for good, or is flushed or cleared.
+- Two routines for a blocked, stale or waiting queue, exposed through the command API (`/anttp-0/command`):
+  - **Flush** pushes every queued chunk to the network now. It makes a payment group from whatever is queued, even if smaller than the default batch size, pays for those chunks in one transaction and uploads them. This is also useful when the user wants something uploaded immediately, rather than waiting for other chunks to fill a batch.
+  - **Clear** wipes the queue without uploading. Use it when queued writes can never succeed or are no longer wanted (e.g. an empty wallet, or commands older than a limit).
+
+  Both unlock the entries of the commands they finish.
+- The disk cache must be large enough to hold the chunks being uploaded. When the lockable share is full, new writes need back-pressure (reject or wait) rather than evicting queued data.
+
+### Longer batching window
+
+Today the chunk batcher from #287 does not wait for a batch to fill: it sends whatever has gathered 250 ms after the first chunk arrives (`BATCH_LINGER` in `src/client/chunk_batcher.rs`). With a durable queue, chunks can safely wait much longer:
+
+- Raise the window to something much longer, e.g. **5 minutes**, with a CLI option to change it (e.g. `--chunk-batch-window`). A batch is sent when it fills (64 chunks, one payment wave) or when the window ends, whichever comes first.
+- Files uploaded and chunked over an extended period would then be paid for in as few transactions as possible, which is often fine for writes that are not urgent.
+- **Flush** (below) covers anything wanted on the network now, without waiting for the window.
+
+The data stays readable from the cache while it waits, as it does now.
+
+### Side benefit: chunk uploads on arrival
+
+API uploads could be chunked as they arrive and their chunks put straight into the cache and on the queue, instead of first writing the whole file to a temporary store and chunking it later. This saves a full copy on disk and a re-read, and fits the chunk batching from #287 (chunks are gathered into batches paid for in one transaction).
+
+## Investigate first
+
+**How can foyer lock (pin) entries without deadlocking the cache?**
+
+- Does foyer 0.22 support pinning on the **disk** engine? The block engine reclaims whole regions, so an entry may need re-inserting on reclaim (e.g. a reinsertion picker), or excluding from reclaim. Holding an entry handle may only protect the **memory** tier.
+- Cap how much of the cache can be locked, e.g. at most **80%** of total capacity, so normal caching (and downloads) always have room and locking can never fill the cache. Decide what happens at the cap: back-pressure on new writes, or refusing them.
+- Account for locked entries by size, not count (chunks are up to 4 MiB).
+- Alternatives if foyer cannot pin reliably:
+  - a separate foyer instance or device just for queued items
+  - a plain append-only journal next to the cache
+  - re-inserting queued entries on a timer
+- Startup recovery: does foyer's recovery restore every locked entry after a crash (not only after a clean shutdown with `with_flush_on_close`)? What happens to commands whose data did not survive?
+- Never paying twice across restarts: a command that may have paid before the restart must not pay again when it is re-queued. This ties in with the paid-proof reuse in `PaidPointerWrite` from #287. Persisting the proof with the command would let a re-queued write store without paying.
+
+## Done when
+
+- Queued writes survive a restart and complete afterwards.
+- Locked entries are never evicted, and locking never takes more than the configured share of the cache.
+- The batching window is configurable (default much longer than today, e.g. 5 minutes); a batch is sent when it fills or the window ends.
+- Flush uploads everything queued at once, paid for as one group even when smaller than a full batch.
+- Clear empties the queue without uploading.
+- Both release the locked entries of the commands they finish.
+- (Optional) API uploads are chunked straight into the cache and queue, with no temporary file.
+
+Amendments
+
+Given foyer cannot reliably pin entries on disk
+When choosing where to keep queued data
+Then use a separate queue store in its own directory (--queue-directory), not the hybrid cache
+And limit its size with --queue-size (default 4096 MB) instead of a share of the cache
+And return 503 when there is no room for now, or 413 when a write is larger than the whole queue
+
+Given public data uploads never stored the root data map chunk that their address refers to
+When sending uploads through the chunk batcher
+Then store the root data map too, and encrypt the data only once
+
+Given a payment may have been sent before AntTP stopped
+When paying
+Then save the signed transaction before sending it
+And check or resend that same transaction after a restart, rather than paying again
+
+Given a pointer write is queued
+When saving it to disk
+Then save the signed record and never the secret key
+And fail the write if the pointer has changed since
+
+Given two AntTP instances are set to use the same queue directory
+When the second one starts
+Then it logs an error and refuses network writes
+
+Given the longer batching window, flush and clear were built in #304, which was closed without merging
+When this spec was backfilled (see #241)
+Then those parts, and pointers waiting for the content they target, are not implemented
+And flush and clear should go on the private admin API (#303), as any app could call them on the public one

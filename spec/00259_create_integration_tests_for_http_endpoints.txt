@@ -1,0 +1,28 @@
+As a test engineer
+I want to create a test harness that starts AntTP (as a library) on a test port and then runs tests against the HTTP endpoints
+So that a running AntTP can be tested at the HTTP protocol level in addition to any existing unit tests.
+
+Notes:
+- Start the test harness with an instance of AntTP running in the background (likely as a library)
+- Create tests for each controller endpoint
+- Only save to the cache using the x-store-type='disk' (or 'memory' where possible for simplicity/performance) header to improve test performance and prevent token spending
+- Test harness must not start AntTP with a wallet address
+- The cache should be cleared between runs to ensure accurate results
+- Split the tests into free/cached and paid (tokens) so that one-off runs can be executed with a real wallet address (don't commit the address!)
+- Use the Newman tests as inspiration, especially the multi-step tests
+- Retire/remove Newman tests once replaced by the Rust test harness equivalents
+- Add the integration to the build process, so that they are run locally and as part of the github build process
+
+Amendments
+
+Given reading a file from a new archive used the content address in the index as its data address, which holds nothing
+When fixing what the tests found
+Then always read files from within the tar, and keep the content address separately
+
+Given a PNR zone is created with the memory or disk store type
+When checking whether its name is taken
+Then only look in the cache
+
+Given the paid tests spend tokens
+When running tests in CI
+Then compile the paid tests, but do not run them

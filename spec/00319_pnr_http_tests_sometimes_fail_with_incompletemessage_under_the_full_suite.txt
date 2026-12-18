@@ -1,0 +1,56 @@
+As an AntTP developer
+I want the PNR HTTP tests to pass every time
+So that a failing test run means something is broken
+
+## What happens
+
+`cargo test --test http` sometimes fails a PNR test because the request gets no response at all:
+
+```
+request failed: reqwest::Error { kind: Request, url: "http://v1.rest.api/pnr/ipnr-e88bdf36dcf9", source: hyper_util::client::legacy::Error(SendRequest, hyper::Error(IncompleteMessage)) }
+```
+
+`IncompleteMessage` means the connection closed before a response arrived.
+
+Seen on 2026-12-17, in `tests/http/pnr.rs`:
+
+| Test | Failing request |
+|---|---|
+| `create_mutable_pnr_then_update_append_and_get` | `GET /pnr/{name}` |
+| `create_immutable_pnr_then_get` | `GET /pnr/{name}` |
+| `immutable_pnr_cannot_be_updated` | `PUT /pnr/{name}` |
+
+- On master (with #316): 1 failure in 4 runs of `cargo test --test http`.
+- On the #317 branch (#318): 2 failures in 4 runs. That branch doesn't change PNR, so this is not from it.
+- Running only the PNR tests (`cargo test --test http pnr::`) passed every time (7 runs), with no panics in the server output. It seems to need the load of the whole suite.
+
+## What we know
+
+- In each case, the failing request is the first to `/pnr/{name}` after the test creates the PNR (`POST /pnr/mutable` or `POST /pnr/immutable`).
+- The test client sends API requests through AntTP as its proxy (`tests/common/mod.rs`), so a pooled connection is reused across requests.
+- Possible causes, none confirmed:
+  - The server closes a kept-alive connection just as the client reuses it (a keep-alive race). The PNR tests would then just be the ones most often affected.
+  - The handler panics or the connection is dropped while PNR resolution is waiting (e.g. on the pointer or chunk the create just wrote, while other tests load the server).
+
+## Proposal
+
+- Reproduce under the full suite with server logs (`RUST_LOG=debug`, piped through `tee`), and look for a panic or a dropped connection on the failing request.
+- If it is a keep-alive race, fix the server or proxy side if AntTP is closing connections it shouldn't. Otherwise make the test client retry requests that fail before a response arrives, rather than hiding it per test.
+- If it is a panic or a dropped connection in the PNR path, fix it there.
+
+Given the full HTTP test suite
+When it is run 20 times in a row
+Then no test fails with `IncompleteMessage`
+
+## Done when
+
+- The cause is found and fixed, or the test client handles it, with the reason written down.
+- `cargo test --test http` passes 20 runs in a row.
+
+Amendments
+
+Given building a large archive blocked an actix worker, so kept-alive connections on it were given deadlines that had already passed
+When fixing the dropped connections
+Then build archives on a blocking thread for create, update and truncate
+And write the temporary files of the MCP and gRPC archive tools on a blocking thread too
+And do not add retries to the test client, as the fault was in the server

@@ -1,0 +1,60 @@
+As an AntTP user or app developer
+I want every accepted network write to be listed straight away, kept until it finishes, and returned with the IDs of the commands it created
+So that I can follow my own writes, and a returned ID always leads to its command
+
+Part 1 of the work planned in #298.
+
+Given a write is accepted
+When `GET /command` is called on `v1.rest.api`
+Then its command is listed, even if its lane is full and the dispatcher has not picked it up yet
+
+Given the command history is full
+When a new command is added
+Then the oldest finished command is removed, and unfinished commands are never removed
+
+Given a write is sent to the network
+When the response is returned
+Then it includes a `command_ids` list with the IDs of the commands that were created
+
+## Where we are now
+
+- A command is only added to the history when the dispatcher picks it up (`executor.rs`), so accepted commands can be missing while a lane is full.
+- When the history goes over 128 times `--command-buffer-size`, `shift_remove_index(0)` removes the oldest entry, even if it hasn't finished, and it is O(n).
+- `update_executor_map` takes the lock three times for each update.
+- Write responses don't say which command was created.
+
+## Proposal
+
+### `CommandRegistry`
+
+Replace the bare `Data<Mutex<IndexMap<u128, CommandDetails>>>` shared by `Executor`, `CommandService` and gRPC with a `CommandRegistry` that owns:
+
+- inserting a command when it is accepted
+- updating a command under one lock, setting `updated_at` (used by #298 part 2)
+- removing only finished commands when the history is full
+- `get(id)` and `list(...)`, so part 3 can add filters and paging
+
+Shape it so a change feed (e.g. a `tokio::sync::broadcast` of changed IDs) can be added later, as #303 needs clients to watch the queue without polling.
+
+### `CommandQueue`
+
+Wrap the `Sender<Box<dyn Command>>` in a `CommandQueue`, the single place where commands are accepted. It registers each command when it is accepted, both through `save_and_queue` and the plain `send` used for get and check commands.
+
+Working out each command's queue type and lane when it is accepted is left to #313, which adds the `queue` field that shows them. Storing them here, with nothing to read them, would be dead code.
+
+This is also where #302 will hold writes from unapproved origins. A held write is accepted and listed, but kept out of the lanes until it is approved. Don't build the hold here, but don't make it harder to add.
+
+### `command_ids` in write responses
+
+- `send_create_command` and `send_update_command` return the ID of the command they sent.
+- Pass the IDs up through the chunk, public data, pointer, archive and PNR services into their responses as `command_ids`.
+- IDs are strings, as a `u128` doesn't fit in a JavaScript number.
+- It is a list, as some writes create several commands (e.g. registering a PNR name), and it is empty when nothing is sent to the network (e.g. `x-store-type: disk`).
+- Add the same field to the gRPC and MCP responses.
+
+## Done when
+
+- Accepted commands are listed straight away, and unfinished commands are never removed.
+- Write responses include `command_ids` across REST, gRPC and MCP, with the OpenAPI docs and `docs/` updated.
+- Tests cover listing on acceptance, removing only finished commands, and the IDs returned by each kind of write.
+- The patch version is bumped.

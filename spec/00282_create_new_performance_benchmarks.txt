@@ -1,0 +1,13 @@
+## Problem
+
+The k6 performance tests in `test/performance` are out of date:
+
+- The 2025-04-11 scripts fetch files from old non-archive addresses and old public archives. All of those URLs now return 404, and public archives are no longer supported.
+- The README still describes running the old scripts, and there are no recent k6 results for the current release or for the hybrid cache settings.
+
+## Plan
+
+- Keep only the archive scripts (`localhost-archive-autonomi-http.js` and `localhost-archive-large-autonomi-http.js`), which read from archive `c9f7d82c…870b5b`, and delete the old non-archive scripts.
+- Run both archive scripts against the latest release, with no cache and at several memory and disk cache sizes, and store the results in a new dated directory.
+- Add a runner script and a chart, so future runs can be repeated the same way.
+- Update the README to describe only the archive tests and how to run them.

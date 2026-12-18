@@ -1,0 +1,27 @@
+The `x-store-type` header (and the MCP tools' `store_type` parameter) accepts three values. This is how it already behaves, in `StoreType::from` in `src/controller/mod.rs`:
+
+- `memory`: cache in memory only, do not publish
+- `disk`: cache in the hybrid (memory/disk) cache only, do not publish
+- `network`: cache and publish to the network (the default; any unrecognised value or a missing header also falls back to this)
+
+The OpenAPI annotations disagree with this. Most endpoints describe the header as `Only persist to cache and do not publish (memory|disk|none)`, so they:
+- advertise `none`, which isn't a recognised value. It falls through to `network`, so a request sent with `none` is published, which is the opposite of what the description says.
+- don't mention `network` at all.
+
+Affected annotations:
+- `src/controller/chunk_controller.rs` (2)
+- `src/controller/key_value_controller.rs` (2)
+- `src/controller/pnr_controller.rs` (5)
+- `src/controller/pointer_controller.rs` (2)
+- `src/controller/public_data_controller.rs` (1, line 47)
+
+The archive endpoints (`Store type: memory, disk or network`) and `public_data_controller.rs:20` (`Target store type (memory|disk|network)`) already say the right thing, but in different words.
+
+### Tasks
+- [ ] Give every `x-store-type` OpenAPI description the same wording: `memory`, `disk` or `network`, with `network` as the default
+- [ ] Check `docs/rest.md`, `docs/data_types/chunks.md`, `docs/data_types/pnr.md` and the other data type docs list the same three options
+- [ ] Check the MCP tool `store_type` descriptions match (`src/tool/*.rs`)
+- [ ] Check the Postman collection and `test/postman/README.md` use only these values
+- [ ] No change to runtime behaviour
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.28"
+version = "0.27.29"
 dependencies = [
  "actix-cors",
  "actix-files",

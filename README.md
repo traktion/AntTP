@@ -33,7 +33,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 
 ## Testing
 
-*   [Integration Testing](tests/README.md) - Rust tests for the HTTP endpoints, run against AntTP started as a library (`cargo test --test http`).
+*   [Integration Testing](tests/README.md) - Rust tests for the REST, MCP and gRPC endpoints, run against AntTP started as a library (`cargo test --test integration`).
 *   [Performance Testing](test/performance/README.md) - k6 scripts for load testing.
 *   [Performance & Caching](docs/performance.md) - Cache benchmark results and how they were measured.
 

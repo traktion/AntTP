@@ -41,7 +41,7 @@ static SERVER: OnceLock<TestServer> = OnceLock::new();
 pub struct ServerOptions {
     /// Name for the cache directory, unique per test binary.
     pub name: &'static str,
-    /// Extra command line arguments, e.g. a wallet key for paid tests.
+    /// Extra command line arguments, e.g. a wallet key for network tests.
     pub extra_args: Vec<String>,
 }
 
@@ -70,7 +70,7 @@ fn start_server(options: ServerOptions) -> TestServer {
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)
         "--immutable-memory-cache-size".into(), "4096".into(),
         // random per run, so pointer/PNR names never clash with earlier runs
-        "--app-private-seed".into(), format!("anttp-http-tests-{}", uuid::Uuid::new_v4()),
+        "--app-private-seed".into(), format!("anttp-integration-tests-{}", uuid::Uuid::new_v4()),
     ];
     args.extend(options.extra_args);
     let config = AntTpConfig::try_parse_from(args).expect("invalid test server config");

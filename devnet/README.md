@@ -25,7 +25,7 @@ Each start makes a new, empty network with a new manifest, so restart AntTP too.
 
 ## Testing
 
-`devnet/test.sh` runs the upload tests on a devnet of their own, then removes it. One started with
+`devnet/test.sh` runs the network tests on a devnet of their own, then removes it. One started with
 `devnet/start.sh` is left alone. See [the tests' README](../tests/README.md).
 
 ## Options

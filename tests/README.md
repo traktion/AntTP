@@ -1,4 +1,4 @@
-# AntTP HTTP Integration Tests
+# AntTP Integration and Network Tests
 
 These tests start AntTP as a library in the background, on free local ports, and test the REST,
 MCP and gRPC endpoints at the protocol level. They replace the former Postman/Newman collection.
@@ -14,25 +14,25 @@ MCP and gRPC endpoints at the protocol level. They replace the former Postman/Ne
 
   It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request,
   an MCP client (from `rmcp`) and a gRPC client (generated from `proto/`).
-- `http/`: free tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,
+- `integration/`: integration tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,
   and one is shown as ignored, if `protoc` is not installed. Data is only stored in the local cache
   (`x-store-type: memory`, or `disk` where that is what's being tested), so no tokens are spent.
-- `http_paid/`: upload tests, which publish to a network (`x-store-type: network`) and pay for it, on a
+- `network/`: network tests, which publish to a network (`x-store-type: network`) and pay for it, on a
   local devnet unless told otherwise. They are ignored by default.
 
 ## Running
 
-Free tests (run locally and in the GitHub build):
+Integration tests (run locally and in the GitHub build):
 
 ```bash
-cargo test --test http
+cargo test --test integration
 ```
 
 They do not need the network: cached data is served without connecting. If a bootstrap peers
 config is present, some name lookups that miss the cache are also tried on the network (these
 reads are free).
 
-Upload tests run on a local [devnet](../devnet/README.md), which needs Docker on Linux but no tokens or
+Network tests run on a local [devnet](../devnet/README.md), which needs Docker on Linux but no tokens or
 wallet key. This starts a devnet, runs them and removes it again, even if they fail:
 
 ```bash
@@ -44,7 +44,7 @@ Add arguments for the test binary to run some of them or see their progress, e.g
 `devnet/start.sh`:
 
 ```bash
-cargo test --test http_paid -- --ignored --test-threads 1
+cargo test --test network -- --ignored --test-threads 1
 ```
 
 Set `ANTTP_TEST_DEVNET_MANIFEST` if its manifest is not in `target/devnet-manifest.json`.
@@ -54,7 +54,7 @@ needs both variables. **Never commit a wallet key.**
 
 ```bash
 ANTTP_TEST_EVM_NETWORK=evm-arbitrum-one ANTTP_TEST_WALLET_KEY=<private key> \
-  cargo test --test http_paid -- --ignored --test-threads 1
+  cargo test --test network -- --ignored --test-threads 1
 ```
 
 Each test waits until its network commands have completed (`GET http://v1.rest.api/command`, through

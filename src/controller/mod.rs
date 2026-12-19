@@ -57,14 +57,21 @@ pub enum DataSeed {
     Custom(String),
 }
 
-impl From<String> for DataSeed {
-    fn from(s: String) -> Self {
-        match s.to_lowercase().as_str() {
+impl TryFrom<String> for DataSeed {
+    type Error = CreateError;
+
+    /// Spaces around a seed are refused. They are lost from HTTP headers, so the seed would give another
+    /// key there, and `personal` with a stray space would be a custom seed that is easy to guess.
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        if s.trim() != s {
+            return Err(CreateError::InvalidData("data seed must not start or end with spaces".to_string()));
+        }
+        Ok(match s.to_lowercase().as_str() {
             "resolver" => DataSeed::Resolver,
             "personal" | "" => DataSeed::Personal,
             // not the lowercased value, as the case of a seed matters
             _ => DataSeed::Custom(s)
-        }
+        })
     }
 }
 
@@ -72,8 +79,8 @@ impl From<String> for DataSeed {
 fn data_seed(request: &HttpRequest) -> Result<DataSeed, CreateError> {
     match request.headers().get("x-data-seed") {
         Some(header_value) => std::str::from_utf8(header_value.as_bytes())
-            .map(|seed| DataSeed::from(seed.to_string()))
-            .map_err(|_| CreateError::InvalidData("x-data-seed must be UTF-8".to_string())),
+            .map_err(|_| CreateError::InvalidData("x-data-seed must be UTF-8".to_string()))
+            .and_then(|seed| DataSeed::try_from(seed.to_string())),
         None => Ok(DataSeed::Personal)
     }
 }
@@ -133,12 +140,17 @@ mod tests {
     #[test]
     fn test_data_seed_from_string() {
         for personal in ["", "personal", "Personal"] {
-            assert_eq!(DataSeed::from(personal.to_string()), DataSeed::Personal);
+            assert_eq!(DataSeed::try_from(personal.to_string()).unwrap(), DataSeed::Personal);
         }
         for resolver in ["resolver", "RESOLVER"] {
-            assert_eq!(DataSeed::from(resolver.to_string()), DataSeed::Resolver);
+            assert_eq!(DataSeed::try_from(resolver.to_string()).unwrap(), DataSeed::Resolver);
         }
-        assert_eq!(DataSeed::from("My-Recipes".to_string()), DataSeed::Custom("My-Recipes".to_string()));
+        for custom in ["My-Recipes", "my recipes"] {
+            assert_eq!(DataSeed::try_from(custom.to_string()).unwrap(), DataSeed::Custom(custom.to_string()));
+        }
+        for spaced in [" ", "personal ", " resolver", "my-recipes\n"] {
+            assert!(matches!(DataSeed::try_from(spaced.to_string()), Err(CreateError::InvalidData(_))), "[{}]", spaced);
+        }
     }
 
     #[test]

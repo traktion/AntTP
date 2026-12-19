@@ -102,7 +102,7 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 The private key that owns a pointer is derived from a seed. Choose it with the `x-data-seed` header, or with `data_seed` in gRPC and MCP requests:
 *   `personal` (default): Uses your personal (app) key, derived from the `--app-private-seed` passphrase provided at startup.
 *   `resolver`: Uses the public PNR resolver key, derived from the resolver seed.
-*   Anything else, e.g. `my-recipes`: Uses a custom seed. The key is derived exactly as it is from `--resolver-seed`, so the same text gives the same pointers on any AntTP instance. Upper and lower case letters are different, and the text must be UTF-8.
+*   Anything else, e.g. `my-recipes`: Uses a custom seed. The key is derived exactly as it is from `--resolver-seed`, so the same text gives the same pointers on any AntTP instance. Upper and lower case letters are different, and the text must be UTF-8, without spaces at the start or end.
 
 Anyone who knows or guesses a custom seed can update the pointers made with it, unless they are [final](#final-pointers). To keep control of a pointer, use a seed that is as hard to guess as your app seed should be.
 

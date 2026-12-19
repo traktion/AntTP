@@ -55,3 +55,8 @@ And accept seeds with non-ASCII characters, e.g. `café`
 Given the MCP pointer tools required `data_key`
 When replacing it with `data_seed`
 Then make it optional, so that a missing seed is `personal` there too
+
+Given a seed starts or ends with spaces, e.g. `personal `
+When it is sent in a gRPC or MCP pointer request
+Then refuse it, rather than using it as a custom seed that is easy to guess
+And don't trim it, as HTTP headers are, so that a seed is never changed without saying so

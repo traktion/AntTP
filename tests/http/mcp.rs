@@ -84,4 +84,7 @@ async fn pointer_tools_take_an_optional_data_seed() {
 
     let personal = call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal" })).await.unwrap();
     assert_eq!(personal["address"], addresses[0]);
+
+    // not a custom seed, which anyone could guess
+    assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal " })).await.is_err());
 }

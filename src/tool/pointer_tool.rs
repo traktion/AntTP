@@ -78,7 +78,7 @@ impl McpTool {
         Ok(self.pointer_service.create_pointer(
             pointer,
             StoreType::from(store_type),
-            DataSeed::from(data_seed.unwrap_or_default())
+            DataSeed::try_from(data_seed.unwrap_or_default()).map_err(PointerError::from)?
         ).await?.into())
     }
 
@@ -92,7 +92,7 @@ impl McpTool {
             address,
             pointer,
             StoreType::from(store_type),
-            DataSeed::from(data_seed.unwrap_or_default())
+            DataSeed::try_from(data_seed.unwrap_or_default()).map_err(PointerError::from)?
         ).await?.into())
     }
 
@@ -101,7 +101,7 @@ impl McpTool {
         &self,
         Parameters(GetPointerRequest { address, data_seed }): Parameters<GetPointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.pointer_service.get_pointer(address, DataSeed::from(data_seed.unwrap_or_default())).await?.into())
+        Ok(self.pointer_service.get_pointer(address, DataSeed::try_from(data_seed.unwrap_or_default()).map_err(PointerError::from)?).await?.into())
     }
 }
 

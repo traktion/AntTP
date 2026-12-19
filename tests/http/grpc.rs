@@ -97,8 +97,12 @@ mod pointer {
         }
         assert_ne!(addresses[0], addresses[1]);
 
-        let personal = client.get_pointer(GetPointerRequest { address: name, data_seed: Some("personal".to_string()) })
+        let personal = client.get_pointer(GetPointerRequest { address: name.clone(), data_seed: Some("personal".to_string()) })
             .await.unwrap().into_inner().pointer.unwrap();
         assert_eq!(personal.address, addresses[0]);
+
+        // not a custom seed, which anyone could guess
+        let spaced = GetPointerRequest { address: name, data_seed: Some("personal ".to_string()) };
+        assert_eq!(client.get_pointer(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 }

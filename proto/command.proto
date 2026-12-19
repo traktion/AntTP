@@ -4,9 +4,44 @@ package command;
 
 service CommandService {
   rpc GetCommands(GetCommandsRequest) returns (CommandList);
+  // NOT_FOUND if the command is not listed.
+  rpc GetCommand(GetCommandRequest) returns (Command);
+  rpc GetQueues(GetQueuesRequest) returns (QueueList);
 }
 
-message GetCommandsRequest {}
+// A command must match every filter given, and any one of the values of a repeated filter.
+// Times are in milliseconds since the Unix epoch.
+message GetCommandsRequest {
+  // 100 by default, and at most 1,000.
+  optional uint32 limit = 1;
+  uint32 offset = 2;
+  // Newest first by default. With updated_since, the order commands last changed in, oldest first by default.
+  SortOrder order = 3;
+  repeated CommandState state = 4;
+  repeated Stage stage = 5;
+  repeated QueueType queue = 6;
+  repeated string name = 7;
+  // The address written to, in hex.
+  optional string address = 8;
+  optional string batch_id = 9;
+  // Queued at or after from, and at or before to.
+  optional uint64 from = 10;
+  optional uint64 to = 11;
+  // Changed at or after this time.
+  optional uint64 updated_since = 12;
+}
+
+message GetCommandRequest {
+  string id = 1;
+}
+
+message GetQueuesRequest {}
+
+enum SortOrder {
+  SORT_ORDER_UNSPECIFIED = 0;
+  DESC = 1;
+  ASC = 2;
+}
 
 enum CommandState {
   STATE_UNSPECIFIED = 0;
@@ -49,6 +84,8 @@ enum QueueType {
   BULK = 1;
   KEYED = 2;
   UNORDERED = 3;
+  // Every command, when there is only one lane.
+  SHARED = 4;
 }
 
 enum ErrorKind {
@@ -108,5 +145,32 @@ message Progress {
 }
 
 message CommandList {
-  repeated Command commands = 1;
+  repeated Command items = 1;
+  // How many commands match the filters, across all pages.
+  uint64 total = 2;
+  // The limit used.
+  uint32 limit = 3;
+  uint32 offset = 4;
+}
+
+// A command at the front of its queue.
+message CurrentCommand {
+  string id = 1;
+  string name = 2;
+  Stage stage = 3;
+  repeated string blocked_by = 4;
+}
+
+message QueueInfo {
+  QueueType type = 1;
+  uint32 lane = 2;
+  // How many commands can wait on the queue itself. More can be waiting, in the buffer all queues share.
+  uint32 capacity = 3;
+  uint32 waiting = 4;
+  // The commands that are running, or blocked at the front of the queue.
+  repeated CurrentCommand current = 5;
+}
+
+message QueueList {
+  repeated QueueInfo items = 1;
 }

@@ -1,4 +1,4 @@
-//! Free HTTP integration tests: data is only stored in the local cache (memory or disk), so no
+//! Free HTTP, MCP and gRPC integration tests: data is only stored in the local cache (memory or disk), so no
 //! wallet is needed and no tokens are spent. Run with `cargo test --test http`.
 #[path = "../common/mod.rs"]
 mod common;
@@ -9,6 +9,8 @@ mod command;
 mod cors;
 mod crypto;
 mod file;
+mod grpc;
+mod mcp;
 mod pnr;
 mod pointer;
 mod public_data;

@@ -1,5 +1,5 @@
 //! Test harness that runs AntTP (as a library) in the background on free local ports, so that
-//! the HTTP endpoints can be tested at the protocol level.
+//! the REST, MCP and gRPC endpoints can be tested at the protocol level.
 //!
 //! One server is started per test binary (AntTP keeps its server handles in process-wide
 //! statics) and shared by all tests in that binary. It runs on its own thread and actix system,
@@ -16,11 +16,19 @@ use std::time::{Duration, Instant};
 use anttp::config::anttp_config::AntTpConfig;
 use clap::Parser;
 use reqwest::{Client, Method, RequestBuilder};
+use rmcp::{RoleClient, ServiceExt};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+#[cfg(not(grpc_disabled))]
+use anttp::grpc::command_handler::command_proto::command_service_client::CommandServiceClient;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct TestServer {
     pub base_url: String,
+    /// Empty for a server started without gRPC.
+    pub grpc_url: String,
 }
 
 static SERVER: OnceLock<TestServer> = OnceLock::new();
@@ -43,6 +51,7 @@ fn start_server(options: ServerOptions) -> TestServer {
 
     let listen_address = free_local_address();
     let https_listen_address = free_local_address();
+    let grpc_listen_address = free_local_address();
     let cache_dir = clean_cache_dir(options.name);
 
     let mut args: Vec<String> = vec![
@@ -52,7 +61,7 @@ fn start_server(options: ServerOptions) -> TestServer {
         // a directory inside the one that is wiped, as a devnet's cache is kept next to the one given
         "--map-cache-directory".into(), cache_dir.join("cache").to_string_lossy().into_owned(),
         "--queue-directory".into(), cache_dir.join("queue").to_string_lossy().into_owned(),
-        "--grpc-disabled".into(),
+        "--grpc-listen-address".into(), grpc_listen_address.to_string(),
         "--immutable-disk-cache-size".into(), "64".into(),
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)
         "--immutable-memory-cache-size".into(), "4096".into(),
@@ -64,21 +73,31 @@ fn start_server(options: ServerOptions) -> TestServer {
 
     let server_thread = thread::Builder::new()
         .name(format!("anttp-{}", options.name))
-        .spawn(move || actix_web::rt::System::new().block_on(anttp::run_server(config)))
+        .spawn(move || actix_web::rt::System::new().block_on(run_server(config)))
         .expect("failed to spawn test server thread");
 
+    // gRPC is left out of the build if protoc is not installed
+    let listen_addresses = if cfg!(grpc_disabled) { vec![listen_address] } else { vec![listen_address, grpc_listen_address] };
     let started = Instant::now();
-    while TcpStream::connect_timeout(&listen_address, Duration::from_millis(200)).is_err() {
+    while listen_addresses.iter().any(|address| TcpStream::connect_timeout(address, Duration::from_millis(200)).is_err()) {
         if server_thread.is_finished() {
             panic!("test server exited during startup: {:?}", server_thread.join());
         }
         if started.elapsed() > STARTUP_TIMEOUT {
-            panic!("test server did not start listening on [{}] within {:?}", listen_address, STARTUP_TIMEOUT);
+            panic!("test server did not start listening on {:?} within {:?}", listen_addresses, STARTUP_TIMEOUT);
         }
         thread::sleep(Duration::from_millis(100));
     }
 
-    TestServer { base_url: format!("http://{}", listen_address) }
+    TestServer { base_url: format!("http://{}", listen_address), grpc_url: format!("http://{}", grpc_listen_address) }
+}
+
+/// Runs AntTP until it stops. The MCP test client adds a second cryptography provider to the build,
+/// so rustls has to be told to use the one AntTP has when it is built by itself.
+pub async fn run_server(config: AntTpConfig) -> std::io::Result<()> {
+    // fails if it is set already, which is fine
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    anttp::run_server(config).await
 }
 
 fn free_local_address() -> SocketAddr {
@@ -105,14 +124,37 @@ pub struct Api {
     store_type: String,
 }
 
+/// HTTP client that uses AntTP as its proxy, as browsers do, so that the API's own hosts reach it.
+fn proxied_client(server: &TestServer) -> Client {
+    Client::builder()
+        .proxy(reqwest::Proxy::http(&server.base_url).expect("invalid proxy address"))
+        .build().expect("failed to build HTTP client")
+}
+
+/// MCP client, connected to AntTP's MCP host.
+pub async fn mcp_client(server: &TestServer) -> RunningService<RoleClient, ()> {
+    let transport = StreamableHttpClientTransport::with_client(
+        proxied_client(server), StreamableHttpClientTransportConfig::with_uri("http://v1.mcp.api/"));
+    ().serve(transport).await.expect("failed to connect to the MCP host")
+}
+
+/// Calls an MCP tool and returns its structured result.
+pub async fn call_tool(mcp: &RunningService<RoleClient, ()>, name: &'static str, arguments: serde_json::Value) -> Result<serde_json::Value, rmcp::ServiceError> {
+    let request = rmcp::model::CallToolRequestParam { name: name.into(), arguments: arguments.as_object().cloned() };
+    mcp.call_tool(request).await.map(|result| result.structured_content.expect("the tool returned no structured content"))
+}
+
+/// gRPC client for the command service.
+#[cfg(not(grpc_disabled))]
+pub async fn grpc_command_client(server: &TestServer) -> CommandServiceClient<tonic::transport::Channel> {
+    CommandServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
+}
+
 impl Api {
     pub fn new(server: &TestServer, store_type: &str) -> Self {
         Api {
             base_url: server.base_url.clone(),
-            // AntTP is the proxy, as for browsers, so that the API's own hosts reach it
-            client: Client::builder()
-                .proxy(reqwest::Proxy::http(&server.base_url).expect("invalid proxy address"))
-                .build().expect("failed to build HTTP client"),
+            client: proxied_client(server),
             store_type: store_type.to_string(),
         }
     }

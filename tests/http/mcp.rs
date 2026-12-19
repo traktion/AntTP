@@ -1,0 +1,62 @@
+//! The MCP tools, called with an MCP client. `reserved_host` checks the handshake without one.
+use rmcp::ServiceError;
+use rmcp::model::ErrorCode;
+use serde_json::{json, Value};
+use crate::common::{call_tool, mcp_client};
+use crate::server;
+
+fn error_code(result: Result<Value, ServiceError>) -> ErrorCode {
+    match result {
+        Err(ServiceError::McpError(error)) => error.code,
+        other => panic!("expected an MCP error but got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn command_tools_are_listed() {
+    let mcp = mcp_client(server()).await;
+    let tools = mcp.list_all_tools().await.unwrap();
+    for name in ["get_commands", "get_command", "get_queues"] {
+        assert!(tools.iter().any(|tool| tool.name == name), "[{}] is not listed", name);
+    }
+}
+
+#[tokio::test]
+async fn get_commands_takes_filters() {
+    let mcp = mcp_client(server()).await;
+    let commands = call_tool(&mcp, "get_commands", json!({})).await.unwrap();
+    assert_eq!(commands, json!({ "items": [], "total": 0, "limit": 100, "offset": 0 }));
+
+    let filters = json!({
+        "state": ["FAILED", "ABORTED"], "stage": ["CHECKING_PAYMENT"], "queue": ["KEYED"], "name": ["A"], "address": "ab",
+        "batch_id": "b", "from": 1, "to": 2, "updated_since": 3, "order": "asc", "limit": 5000, "offset": 10
+    });
+    let commands = call_tool(&mcp, "get_commands", filters).await.unwrap();
+    // a limit over the maximum is lowered to it
+    assert_eq!(commands, json!({ "items": [], "total": 0, "limit": 1000, "offset": 10 }));
+}
+
+#[tokio::test]
+async fn get_commands_refuses_invalid_parameters() {
+    let mcp = mcp_client(server()).await;
+    for arguments in [json!({ "limit": -1 }), json!({ "state": ["failed"] }), json!({ "order": "up" }), json!({ "stat": ["FAILED"] })] {
+        let code = error_code(call_tool(&mcp, "get_commands", arguments.clone()).await);
+        assert_eq!(code, ErrorCode::INVALID_PARAMS, "{}", arguments);
+    }
+}
+
+#[tokio::test]
+async fn get_command_that_is_not_listed() {
+    let mcp = mcp_client(server()).await;
+    for (id, code) in [("1", ErrorCode::RESOURCE_NOT_FOUND), ("abc", ErrorCode::INVALID_PARAMS)] {
+        assert_eq!(error_code(call_tool(&mcp, "get_command", json!({ "id": id })).await), code, "{}", id);
+    }
+}
+
+#[tokio::test]
+async fn get_queues_lists_empty_queues() {
+    let mcp = mcp_client(server()).await;
+    let queues = call_tool(&mcp, "get_queues", json!({})).await.unwrap();
+    let types: Vec<_> = queues["items"].as_array().unwrap().iter().map(|queue| queue["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["BULK", "KEYED", "KEYED", "KEYED", "UNORDERED"]);
+}

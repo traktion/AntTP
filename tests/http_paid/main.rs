@@ -24,7 +24,7 @@ use base64::prelude::BASE64_STANDARD;
 use clap::Parser;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
-use common::{send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
+use common::{call_tool, mcp_client, send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -80,8 +80,9 @@ async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let mut snapshots = Vec::new();
     let mut last_progress = String::new();
     loop {
-        let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
-        let commands = commands.as_array().expect("expected a list of commands").clone();
+        let list = send_json(api.get("http://v1.rest.api/command?order=asc&limit=1000"), 200).await;
+        let commands = list["items"].as_array().expect("expected a list of commands").clone();
+        assert_eq!(list["total"], commands.len(), "there are more commands than fit on a page");
         let progress = progress(&commands);
         if progress != last_progress {
             println!("[{:>4}s] {}", started.elapsed().as_secs(), progress);
@@ -106,9 +107,9 @@ async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
         .unwrap_or_else(|| panic!("expected command IDs in {}", response))
         .iter().map(|id| id.as_str().expect("command IDs are strings")).collect();
     assert_eq!(ids.len(), count, "unexpected command IDs in {}", response);
-    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
     for id in ids {
-        assert!(commands.as_array().unwrap().iter().any(|c| c["id"] == id), "command [{}] is not listed", id);
+        let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+        assert_eq!(command["id"], id);
     }
 }
 
@@ -135,6 +136,40 @@ async fn publish_chunk() {
 
     let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
+}
+
+/// REST, MCP and gRPC all find a write by its command ID, with the same details.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn follow_upload_through_each_api() {
+    let api = api();
+    let content = format!("followed public data {}", unique_name("data"));
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(content), 201).await;
+    let (id, address) = (created["command_ids"][0].as_str().unwrap(), str_field(&created, "address"));
+    wait_for_commands(&api).await;
+
+    let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+    assert_eq!((&command["state"], &command["payload"]["address"]), (&json!("COMPLETED"), &json!(address)), "{}", command);
+
+    let mcp = mcp_client(server()).await;
+    assert_eq!(call_tool(&mcp, "get_command", json!({ "id": id })).await.unwrap(), command);
+    let list = call_tool(&mcp, "get_commands", json!({ "address": address, "state": ["COMPLETED"] })).await.unwrap();
+    assert_eq!((&list["items"], &list["total"]), (&json!([command]), &json!(1)));
+
+    #[cfg(not(grpc_disabled))]
+    {
+        use anttp::grpc::command_handler::command_proto::{CommandState, GetCommandRequest, GetCommandsRequest, QueueType};
+        let mut grpc = common::grpc_command_client(server()).await;
+        let found = grpc.get_command(GetCommandRequest { id: id.to_string() }).await.unwrap().into_inner();
+        assert_eq!((found.id.as_str(), found.state()), (id, CommandState::Completed));
+        assert_eq!(found.queue.as_ref().unwrap().r#type(), QueueType::Bulk);
+        assert_eq!(found.payload.as_ref().unwrap().address.as_deref(), Some(address));
+        assert_eq!(json!(found.batch_ids), command["batch_ids"]);
+        assert_eq!(json!(found.updated_at), command["updated_at"]);
+        let filters = GetCommandsRequest { address: Some(address.to_string()), state: vec![CommandState::Completed.into()], ..Default::default() };
+        let list = grpc.get_commands(filters).await.unwrap().into_inner();
+        assert_eq!((list.items, list.total), (vec![found], 1));
+    }
 }
 
 #[tokio::test]
@@ -297,10 +332,8 @@ async fn publish_types_on_their_own_lanes() {
     assert!(seen_in_parallel, "the command list never showed a smaller write completed while the large upload was running");
 
     // every type ran, and smaller writes finished while the large upload was still running
-    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
-    let commands: Vec<&Value> = commands.as_array().unwrap().iter()
-        .filter(|c| millis(c, "waiting_at") >= started_at)
-        .collect();
+    let commands = send_json(api.get(&format!("http://v1.rest.api/command?from={}&order=asc&limit=1000", started_at)), 200).await;
+    let commands: Vec<&Value> = commands["items"].as_array().unwrap().iter().collect();
     let named = |name: &str| commands.iter().copied().filter(|c| c["name"] == name).collect::<Vec<&Value>>();
     let uploads = named("CreatePublicDataCommand");
     assert_eq!(uploads.len(), 2, "expected the large upload and the site re-upload: {:?}", commands);
@@ -475,7 +508,7 @@ fn killed_server_process() {
     ];
     args.extend(network_args());
     let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
-    actix_web::rt::System::new().block_on(anttp::run_server(config)).unwrap();
+    actix_web::rt::System::new().block_on(common::run_server(config)).unwrap();
 }
 
 /// An AntTP process that is killed when dropped, and the lines it logs.
@@ -498,7 +531,7 @@ impl ServerProcess {
         let server = Self { process, log };
         for _ in 0..300 {
             if std::net::TcpStream::connect(&address).is_ok() {
-                return (server, TestServer { base_url: format!("http://{}", address) });
+                return (server, TestServer { base_url: format!("http://{}", address), grpc_url: String::new() });
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

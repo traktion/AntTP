@@ -1,19 +1,21 @@
 # AntTP HTTP Integration Tests
 
-These tests start AntTP as a library in the background, on free local ports, and test the REST
-endpoints at the HTTP protocol level. They replace the former Postman/Newman collection.
+These tests start AntTP as a library in the background, on free local ports, and test the REST,
+MCP and gRPC endpoints at the protocol level. They replace the former Postman/Newman collection.
 
 ## Layout
 
 - `common/mod.rs`: the test harness. It starts one AntTP server per test binary (shared by all
   of its tests), on its own thread, with:
-  - free local ports for HTTP and HTTPS, and gRPC disabled
+  - free local ports for HTTP, HTTPS and gRPC
   - no wallet private key
   - a cache directory (which also holds the queue directory) under `target/tmp`, wiped before each run
   - a random app private seed, so pointer and PNR names never clash with earlier runs
 
-  It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request.
-- `http/`: free tests, one module per controller. Data is only stored in the local cache
+  It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request,
+  an MCP client (from `rmcp`) and a gRPC client (generated from `proto/`).
+- `http/`: free tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,
+  and one is shown as ignored, if `protoc` is not installed. Data is only stored in the local cache
   (`x-store-type: memory`, or `disk` where that is what's being tested), so no tokens are spent.
 - `http_paid/`: upload tests, which publish to a network (`x-store-type: network`) and pay for it, on a
   local devnet unless told otherwise. They are ignored by default.

@@ -1,6 +1,6 @@
 [package]
 name = "anttp"
-version = "0.27.23"
+version = "0.27.24"
 edition = "2024"
 authors = ["Paul Green"]
 description = "AntTP is an HTTP server for the Autonomi Network"
@@ -67,6 +67,7 @@ ant-core = "0.15.0"
 blake3 = "1"
 evmlib = "0.10.0"
 saorsa-pqc = "0.5.2"
+serde_html_form = "0.4.2"
 
 # musl's built-in allocator is slow under multi-threaded load and with large allocations,
 # so static musl builds use jemalloc as the global allocator (#285)
@@ -78,6 +79,8 @@ tikv-jemallocator = "0.8.0"
 libc = "0.2"
 
 [dev-dependencies]
+# the MCP client, to test the MCP tools
+rmcp = { version = "=0.12.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "test-util"] }
 

@@ -68,3 +68,37 @@ mod command {
         assert!(queues.iter().all(|queue| queue.capacity == 128 && queue.waiting == 0 && queue.current.is_empty()), "{:?}", queues);
     }
 }
+
+#[cfg(not(grpc_disabled))]
+mod pointer {
+    use anttp::grpc::pointer_handler::pointer_proto::{CreatePointerRequest, GetPointerRequest, Pointer, UpdatePointerRequest};
+    use crate::common::{grpc_pointer_client, unique_name};
+    use crate::server;
+
+    #[tokio::test]
+    async fn pointers_take_an_optional_data_seed() {
+        let mut client = grpc_pointer_client(server()).await;
+        let name = unique_name("grpc-seed");
+        let pointer = Some(Pointer { name: Some(name.clone()), content: "ab".repeat(32), ..Default::default() });
+        let store_type = Some("memory".to_string());
+        let mut addresses = vec![];
+        for data_seed in [None, Some("My-Recipes".to_string())] {
+            let created = client.create_pointer(CreatePointerRequest {
+                pointer: pointer.clone(), store_type: store_type.clone(), data_seed: data_seed.clone(),
+            }).await.unwrap().into_inner().pointer.unwrap();
+            let updated = client.update_pointer(UpdatePointerRequest {
+                address: name.clone(), pointer: pointer.clone(), store_type: store_type.clone(), data_seed: data_seed.clone(),
+            }).await.unwrap().into_inner().pointer.unwrap();
+            let fetched = client.get_pointer(GetPointerRequest { address: name.clone(), data_seed })
+                .await.unwrap().into_inner().pointer.unwrap();
+            assert_eq!(updated.address, created.address);
+            assert_eq!(fetched.address, created.address);
+            addresses.push(created.address);
+        }
+        assert_ne!(addresses[0], addresses[1]);
+
+        let personal = client.get_pointer(GetPointerRequest { address: name, data_seed: Some("personal".to_string()) })
+            .await.unwrap().into_inner().pointer.unwrap();
+        assert_eq!(personal.address, addresses[0]);
+    }
+}

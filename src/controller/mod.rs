@@ -1,5 +1,6 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use actix_web::HttpRequest;
+use crate::error::CreateError;
 
 pub mod archive_controller;
 pub mod pointer_controller;
@@ -48,27 +49,32 @@ fn get_store_type(request: &HttpRequest) -> StoreType {
     )
 }
 
-#[derive(Clone,Debug)]
-pub enum DataKey {
+/// Seed of the key that owns a named pointer.
+#[derive(Clone,Debug,PartialEq)]
+pub enum DataSeed {
     Personal,
     Resolver,
     Custom(String),
 }
 
-impl From<String> for DataKey {
+impl From<String> for DataSeed {
     fn from(s: String) -> Self {
         match s.to_lowercase().as_str() {
-            "resolver" => DataKey::Resolver,
-            "personal" | "" => DataKey::Personal,
-            custom => DataKey::Custom(custom.to_string())
+            "resolver" => DataSeed::Resolver,
+            "personal" | "" => DataSeed::Personal,
+            // not the lowercased value, as the case of a seed matters
+            _ => DataSeed::Custom(s)
         }
     }
 }
 
-fn data_key(request: &HttpRequest) -> DataKey {
-    match request.headers().get("x-data-key") {
-        Some(header_value) => DataKey::from(header_value.to_str().unwrap_or("").to_string()),
-        None => DataKey::Personal
+/// A seed that can't be read is refused, as falling back to another one would use the wrong key.
+fn data_seed(request: &HttpRequest) -> Result<DataSeed, CreateError> {
+    match request.headers().get("x-data-seed") {
+        Some(header_value) => std::str::from_utf8(header_value.as_bytes())
+            .map(|seed| DataSeed::from(seed.to_string()))
+            .map_err(|_| CreateError::InvalidData("x-data-seed must be UTF-8".to_string())),
+        None => Ok(DataSeed::Personal)
     }
 }
 
@@ -122,5 +128,32 @@ mod tests {
         let req = TestRequest::default()
             .to_http_request();
         assert_eq!(get_store_type(&req), StoreType::Network);
+    }
+
+    #[test]
+    fn test_data_seed_from_string() {
+        for personal in ["", "personal", "Personal"] {
+            assert_eq!(DataSeed::from(personal.to_string()), DataSeed::Personal);
+        }
+        for resolver in ["resolver", "RESOLVER"] {
+            assert_eq!(DataSeed::from(resolver.to_string()), DataSeed::Resolver);
+        }
+        assert_eq!(DataSeed::from("My-Recipes".to_string()), DataSeed::Custom("My-Recipes".to_string()));
+    }
+
+    #[test]
+    fn test_data_seed_from_header() {
+        use actix_web::http::header::HeaderValue;
+        use actix_web::test::TestRequest;
+
+        let seed_of = |value: &[u8]| data_seed(&TestRequest::default()
+            .insert_header(("x-data-seed", HeaderValue::from_bytes(value).unwrap()))
+            .to_http_request());
+        assert_eq!(seed_of(b"").unwrap(), DataSeed::Personal);
+        assert_eq!(seed_of(b"resolver").unwrap(), DataSeed::Resolver);
+        assert_eq!(seed_of("Café".as_bytes()).unwrap(), DataSeed::Custom("Café".to_string()));
+        assert!(matches!(seed_of(b"caf\xe9"), Err(CreateError::InvalidData(_))));
+
+        assert_eq!(data_seed(&TestRequest::default().to_http_request()).unwrap(), DataSeed::Personal);
     }
 }

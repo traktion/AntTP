@@ -23,19 +23,22 @@ message Pointer {
 message CreatePointerRequest {
   Pointer pointer = 1;
   optional string store_type = 2;
-  optional string data_key = 3;
+  // personal (default), resolver, or any other text as a custom seed
+  optional string data_seed = 3;
 }
 
 message UpdatePointerRequest {
   string address = 1;
   Pointer pointer = 2;
   optional string store_type = 3;
-  optional string data_key = 4;
+  // personal (default), resolver, or any other text as a custom seed
+  optional string data_seed = 4;
 }
 
 message GetPointerRequest {
   string address = 1;
-  optional string data_key = 2;
+  // personal (default), resolver, or any other text as a custom seed
+  optional string data_seed = 2;
 }
 
 message PointerResponse {

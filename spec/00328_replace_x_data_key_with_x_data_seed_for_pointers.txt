@@ -1,0 +1,57 @@
+As a pointer API consumer
+I want to choose the key of a pointer with a memorable seed
+So that I don't have to generate and pass around a raw private key
+
+## Background
+
+`x-data-key` on the pointer API accepts `personal` (default), `resolver`, or a custom value. A custom value must be a raw ML-DSA-65 secret key, which is 8,064 hex characters. The personal and resolver keys are already derived from seeds (`--app-private-seed`, `--resolver-seed`), so a custom key should be too.
+
+Given a pointer is created, updated or retrieved
+When `x-data-seed` is `personal`, empty or missing
+Then the key derived from `--app-private-seed` is used, as now
+
+Given a pointer is created, updated or retrieved
+When `x-data-seed` is `resolver`
+Then the key derived from `--resolver-seed` is used, as now
+
+Given a pointer is created, updated or retrieved
+When `x-data-seed` is anything else, e.g. `my-recipes`
+Then derive the key from it, exactly as `--resolver-seed` does
+
+Given a custom seed is the same as the `--resolver-seed` of an AntTP instance
+When a pointer is named with either the custom seed or `resolver`
+Then both give the same address
+
+Given a custom seed contains upper-case letters
+When deriving its key
+Then keep its case, as `--resolver-seed` does
+
+Given the gRPC and MCP pointer requests have a `data_key`
+When moving to seeds
+Then replace it with `data_seed`
+
+## Breaking change
+
+The next release breaks backwards compatibility, so `x-data-key` and `data_key` are removed, with no handling for older clients.
+
+- Pointers made with a custom raw key can no longer be updated, or found by name, through AntTP. They can still be read by address.
+- Pointers made with `personal` or `resolver` keep their addresses. Clients that send either in `x-data-key` must rename the header.
+
+## Notes
+
+- Anyone who knows or guesses a custom seed can update the pointers made with it, unless they are final. Document that a seed must be hard to guess to keep control of a pointer, as for `--app-private-seed`.
+- `DataKey::from` in `src/controller/mod.rs` lowercases custom values, and `get_secret_key` in `src/service/mod.rs` decodes them as a raw key. Rename `DataKey` to match.
+- Update the OpenAPI descriptions, `docs/data_types/pointers.md` and the tests that pass a raw key.
+- Include the spec file for this issue, and bump the patch version.
+- Related: #330 adds the same header to PNR.
+
+Amendments
+
+Given `x-data-seed` is not valid UTF-8
+When a pointer is created, updated or retrieved
+Then respond with 400, rather than using the personal key
+And accept seeds with non-ASCII characters, e.g. `café`
+
+Given the MCP pointer tools required `data_key`
+When replacing it with `data_seed`
+Then make it optional, so that a missing seed is `personal` there too

@@ -6,13 +6,13 @@ Each pointer is signed by an owner key (ML-DSA-65). Every update is signed one p
 
 ## Named Pointers
 
-AntTP creates pointers from a **name** and a private key (`x-data-key`). The pointer's key pair is derived deterministically, so the same name and key always give the same pointer address:
+AntTP creates pointers from a **name** and the private key of a seed (`x-data-seed`). The pointer's key pair is derived deterministically, so the same name and seed always give the same pointer address:
 
 1.  `seed = BLAKE3::derive_key("anttp.pointer.seed.v1", owner_key_bytes || name)` gives a 32-byte ML-DSA-65 seed.
 2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the pointer's key pair.
 3.  The pointer address is derived from its public key by the network.
 
-Anywhere a pointer address is accepted, you may instead pass the pointer's name, together with the `x-data-key` used to create it.
+Anywhere a pointer address is accepted, you may instead pass the pointer's name, together with the `x-data-seed` used to create it.
 
 ## Targets
 
@@ -33,7 +33,7 @@ A final pointer cannot be undone, so use it with care.
 ## Data Flow
 
 ### Create/Update Pointer Flow
-A pointer is created using a private key (`x-data-key`). Only the holder of this key can update the pointer.
+A pointer is created using the private key of a seed (`x-data-seed`). Only someone who knows the seed can update the pointer.
 
 ```mermaid
 sequenceDiagram
@@ -41,8 +41,8 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST/PUT v1.rest.api/pointer (JSON + x-data-key)
-    AntTP->>AntTP: Derive Pointer Key (Name + Key)
+    Client->>AntTP: POST/PUT v1.rest.api/pointer (JSON + x-data-seed)
+    AntTP->>AntTP: Derive Pointer Key (Name + Seed)
     AntTP->>Autonomi: Create/Update Pointer (async command)
     AntTP-->>Client: Pointer Address
 ```
@@ -98,11 +98,13 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 *   `UpdatePointer`: Update a pointer.
 *   `GetPointer`: Retrieve a pointer.
 
-## Private Keys (`x-data-key`)
-When working with pointers, you must specify which private key to use:
-*   `personal`: Uses your personal (app) key, derived from the `--app-private-seed` passphrase provided at startup.
+## Seeds (`x-data-seed`)
+The private key that owns a pointer is derived from a seed. Choose it with the `x-data-seed` header, or with `data_seed` in gRPC and MCP requests:
+*   `personal` (default): Uses your personal (app) key, derived from the `--app-private-seed` passphrase provided at startup.
 *   `resolver`: Uses the public PNR resolver key, derived from the resolver seed.
-*   `[Hex String]`: Uses a custom hex-encoded ML-DSA-65 private key.
+*   Anything else, e.g. `my-recipes`: Uses a custom seed. The key is derived exactly as it is from `--resolver-seed`, so the same text gives the same pointers on any AntTP instance. Upper and lower case letters are different, and the text must be UTF-8.
+
+Anyone who knows or guesses a custom seed can update the pointers made with it, unless they are [final](#final-pointers). To keep control of a pointer, use a seed that is as hard to guess as your app seed should be.
 
 The personal key is derived from the app seed in the same way as the resolver key, but with its own context, so the same passphrase never gives the same key for both:
 

@@ -7,7 +7,7 @@ use rmcp::model::{CallToolResult, ErrorCode};
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use crate::controller::{StoreType, DataKey};
+use crate::controller::{StoreType, DataSeed};
 use crate::error::pointer_error::PointerError;
 use crate::service::pointer_service::Pointer;
 use crate::tool::McpTool;
@@ -24,8 +24,8 @@ struct CreatePointerRequest {
     is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
-    data_key: String,
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -42,16 +42,16 @@ struct UpdatePointerRequest {
     is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
-    data_key: String,
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetPointerRequest {
     #[schemars(description = "Address or name of the pointer")]
     address: String,
-    #[schemars(description = "Data key type (personal, resolver, or custom hex key)")]
-    data_key: String,
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 impl From<Pointer> for CallToolResult {
@@ -72,36 +72,36 @@ impl McpTool {
     #[tool(description = "Create a new pointer")]
     async fn create_pointer(
         &self,
-        Parameters(CreatePointerRequest { name, content, target_kind, is_final, store_type, data_key }): Parameters<CreatePointerRequest>,
+        Parameters(CreatePointerRequest { name, content, target_kind, is_final, store_type, data_seed }): Parameters<CreatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let pointer = Pointer::new(Some(name), content, None, None, None, target_kind).with_final(is_final.unwrap_or(false));
         Ok(self.pointer_service.create_pointer(
             pointer,
             StoreType::from(store_type),
-            DataKey::from(data_key)
+            DataSeed::from(data_seed.unwrap_or_default())
         ).await?.into())
     }
 
     #[tool(description = "Update an existing pointer")]
     async fn update_pointer(
         &self,
-        Parameters(UpdatePointerRequest { address, name, content, target_kind, is_final, store_type, data_key }): Parameters<UpdatePointerRequest>,
+        Parameters(UpdatePointerRequest { address, name, content, target_kind, is_final, store_type, data_seed }): Parameters<UpdatePointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let pointer = Pointer::new(Some(name), content, None, None, None, target_kind).with_final(is_final.unwrap_or(false));
         Ok(self.pointer_service.update_pointer(
             address,
             pointer,
             StoreType::from(store_type),
-            DataKey::from(data_key)
+            DataSeed::from(data_seed.unwrap_or_default())
         ).await?.into())
     }
 
     #[tool(description = "Get a pointer by its address or name")]
     async fn get_pointer(
         &self,
-        Parameters(GetPointerRequest { address, data_key }): Parameters<GetPointerRequest>,
+        Parameters(GetPointerRequest { address, data_seed }): Parameters<GetPointerRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.pointer_service.get_pointer(address, DataKey::from(data_key)).await?.into())
+        Ok(self.pointer_service.get_pointer(address, DataSeed::from(data_seed.unwrap_or_default())).await?.into())
     }
 }
 

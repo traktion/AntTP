@@ -209,8 +209,14 @@ impl AntTpConfig {
         if self.resolver_seed.is_empty() {
             return Err(CreateError::DataKeyMissing("resolver seed is empty".to_string()));
         }
-        let (_, resolver_secret_key) = ml_dsa_65().generate_keypair_from_seed(&Self::derive_resolver_seed(&self.resolver_seed));
-        Ok(resolver_secret_key)
+        Ok(Self::get_private_key_from_seed(&self.resolver_seed))
+    }
+
+    /// Derives the key of a seed passphrase given by a client. It is derived as the resolver key is,
+    /// so a seed gives the same key whether it is sent by a client or set as the resolver seed.
+    pub fn get_private_key_from_seed(seed: &str) -> MlDsaSecretKey {
+        let (_, secret_key) = ml_dsa_65().generate_keypair_from_seed(&Self::derive_resolver_seed(seed));
+        secret_key
     }
 
     /// The 32-byte ML-DSA-65 seed (FIPS 204 xi) derived from a resolver seed passphrase.
@@ -243,6 +249,14 @@ mod tests {
         assert_ne!(custom.get_resolver_private_key().unwrap().to_bytes(), default_key.to_bytes());
         let empty = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", ""]).unwrap();
         assert!(empty.get_resolver_private_key().is_err());
+    }
+
+    #[test]
+    fn test_client_seed_derives_same_key_as_resolver_seed() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "My-Recipes"]).unwrap();
+        let resolver_key = config.get_resolver_private_key().unwrap().to_bytes();
+        assert_eq!(AntTpConfig::get_private_key_from_seed("My-Recipes").to_bytes(), resolver_key);
+        assert_ne!(AntTpConfig::get_private_key_from_seed("my-recipes").to_bytes(), resolver_key);
     }
 
     #[test]

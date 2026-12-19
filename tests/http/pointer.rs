@@ -107,3 +107,69 @@ async fn create_pointer_with_invalid_target_is_rejected() {
         .json(&json!({ "name": unique_name("invalid"), "content": "not-an-address" })).send().await.unwrap();
     assert!(response.status().is_client_error(), "unexpected status [{}]", response.status());
 }
+
+/// Creates a pointer on a new chunk, with the seed if there is one, and returns its address.
+async fn create_with_seed(api: &Api, name: &str, seed: Option<&str>) -> String {
+    let chunk = create_chunk(api, name.as_bytes()).await;
+    let mut request = api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk }));
+    if let Some(seed) = seed {
+        request = request.header("x-data-seed", seed.as_bytes());
+    }
+    str_field(&send_json(request, 201).await, "address").to_string()
+}
+
+#[tokio::test]
+async fn pointer_with_custom_seed_is_found_and_updated_by_name() {
+    let api = api();
+    let name = unique_name("seeded");
+    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let address = create_with_seed(&api, &name, Some("My-Recipes")).await;
+
+    let fetched = send_json(api.get(&url).header("x-data-seed", "My-Recipes"), 200).await;
+    assert_eq!(str_field(&fetched, "address"), address);
+
+    let chunk = create_chunk(&api, b"seeded pointer update").await;
+    let body = json!({ "name": name, "content": chunk });
+    let updated = send_json(api.put(&url).header("x-data-seed", "My-Recipes").json(&body), 200).await;
+    assert_eq!(str_field(&updated, "address"), address);
+    assert_eq!(str_field(&updated, "content"), chunk);
+
+    // the case of a seed matters, so this is someone else's key
+    let response = api.put(&format!("http://v1.rest.api/pointer/{}", address))
+        .header("x-data-seed", "my-recipes").json(&body).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test]
+async fn pointer_seed_defaults_to_personal() {
+    let api = api();
+    let name = unique_name("default-seed");
+    let address = create_with_seed(&api, &name, None).await;
+    for seed in ["personal", ""] {
+        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)).header("x-data-seed", seed), 200).await;
+        assert_eq!(str_field(&fetched, "address"), address, "[{}]", seed);
+    }
+}
+
+#[tokio::test]
+async fn custom_seed_matching_the_resolver_seed_gives_the_same_pointer() {
+    let api = api();
+    let name = unique_name("resolver-seed");
+    let address = create_with_seed(&api, &name, Some("resolver")).await;
+    // the default of --resolver-seed
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)).header("x-data-seed", "anttp.resolver.v1"), 200).await;
+    assert_eq!(str_field(&fetched, "address"), address);
+}
+
+#[tokio::test]
+async fn pointer_seed_must_be_utf8() {
+    let api = api();
+    let name = unique_name("utf8-seed");
+    let address = create_with_seed(&api, &name, Some("café")).await;
+    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let fetched = send_json(api.get(&url).header("x-data-seed", "café".as_bytes()), 200).await;
+    assert_eq!(str_field(&fetched, "address"), address);
+
+    let response = api.get(&url).header("x-data-seed", &b"caf\xe9"[..]).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+}

@@ -1,6 +1,6 @@
 #[double]
 use crate::client::ChunkCachingClient;
-use crate::controller::{DataKey, StoreType};
+use crate::controller::{DataSeed, StoreType};
 use crate::error::chunk_error::ChunkError;
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
@@ -52,7 +52,7 @@ impl PnrService {
         let personal_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), zone_address, None, None, None, Some("chunk".to_string())),
             store_type.clone(),
-            DataKey::Personal,
+            DataSeed::Personal,
         ).await?;
         let personal_address = personal_pointer.address.clone()
             .ok_or_else(|| CreateError::InvalidData("personal pointer has no address".to_string()))?;
@@ -60,7 +60,7 @@ impl PnrService {
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), personal_address.clone(), None, None, None, Some("pointer".to_string())).with_final(true),
             store_type,
-            DataKey::Resolver,
+            DataSeed::Resolver,
         ).await?;
         info!("Created mutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
         command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
@@ -78,7 +78,7 @@ impl PnrService {
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), zone_address, None, None, None, Some("chunk".to_string())).with_final(true),
             store_type,
-            DataKey::Resolver,
+            DataSeed::Resolver,
         ).await?;
         info!("Created immutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
         command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
@@ -102,7 +102,7 @@ impl PnrService {
             personal_address.clone(),
             Pointer::new(Some(name.clone()), zone_address, None, None, None, Some("chunk".to_string())),
             store_type,
-            DataKey::Personal,
+            DataSeed::Personal,
         ).await?;
         command_ids.extend(personal_pointer.command_ids.unwrap_or_default());
 
@@ -167,12 +167,12 @@ impl PnrService {
     async fn ensure_name_available(&self, name: &String, store_type: &StoreType) -> Result<(), PointerError> {
         let resolver_address = self.pointer_service.get_resolver_address(name)?;
         if *store_type != StoreType::Network {
-            return match self.pointer_service.get_cached_pointer(resolver_address.clone(), DataKey::Resolver).await? {
+            return match self.pointer_service.get_cached_pointer(resolver_address.clone(), DataSeed::Resolver).await? {
                 Some(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
                 None => Ok(()),
             };
         }
-        match self.pointer_service.get_pointer(resolver_address.clone(), DataKey::Resolver).await {
+        match self.pointer_service.get_pointer(resolver_address.clone(), DataSeed::Resolver).await {
             Ok(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
             Err(PointerError::GetError(GetError::RecordNotFound(_))) => Ok(()),
             Err(e) => Err(e),
@@ -185,7 +185,7 @@ impl PnrService {
         let mut at = resolver_address.clone();
         let mut personal_address = None;
         for _ in 0..MAX_POINTER_HOPS {
-            let pointer = self.pointer_service.get_pointer(at.clone(), DataKey::Resolver).await?;
+            let pointer = self.pointer_service.get_pointer(at.clone(), DataSeed::Resolver).await?;
             match pointer.target_kind.as_deref() {
                 Some("pointer") => {
                     personal_address = Some(pointer.content.clone());

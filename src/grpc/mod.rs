@@ -14,8 +14,6 @@ pub mod public_data_handler;
 #[cfg(not(grpc_disabled))]
 pub mod resolver_handler;
 #[cfg(not(grpc_disabled))]
-pub mod key_value_handler;
-#[cfg(not(grpc_disabled))]
 pub mod crypto_handler;
 
 /// A write refused for lack of room in the queue, or else an internal error.

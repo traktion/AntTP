@@ -1,0 +1,27 @@
+As an AntTP developer
+I want the unused key/value code to be removed
+So that names and data are handled in one way, with PNR
+
+## Background
+
+Key/value (#90, #176, #178) has been commented out since the Autonomi 2.0 migration (#225). It only uploaded public data and added a PNR record pointing to it, which can be done with `POST /binary/public_data` and `PUT /pnr/{name}/{record}`. #326 proposed re-enabling it, and was closed as it is too close to PNR to be worth a separate API.
+
+Given the key/value code is commented out
+When removing it
+Then delete `key_value_controller.rs`, `key_value_service.rs`, `key_value_handler.rs`, `key_value_tool.rs`, `model/key_value.rs` and `proto/key_value.proto`
+And remove what refers to them in `build.rs`, `src/lib.rs` and the `mod.rs` files
+
+Given the key/value code has been removed
+When AntTP is built, with and without gRPC
+Then it compiles, and the REST, gRPC and MCP APIs are unchanged
+
+## Notes
+
+- The `Amendments` of the #175 spec say that data key support will be added when key/value is re-enabled (see #326). Change them to say that key/value was removed by this issue.
+- Include the spec file for this issue, and bump the patch version.
+
+Amendments
+
+Given specs are a log of completed stories
+When removing the key/value code
+Then leave the #175 spec unchanged, rather than changing its amendments as the notes above ask

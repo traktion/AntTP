@@ -71,7 +71,6 @@ use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent};
-/*use crate::service::key_value_service::KeyValueService;*/
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
@@ -98,8 +97,6 @@ use crate::grpc::pnr_handler::{PnrHandler, PnrServiceServer};
 use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::resolver_handler::{ResolverHandler, ResolverServiceServer};
-/*#[cfg(not(grpc_disabled))]
-use crate::grpc::key_value_handler::{KeyValueHandler, KeyValueServiceServer};*/
 #[cfg(not(grpc_disabled))]
 use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
 
@@ -144,10 +141,6 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         pnr_controller::put_pnr,
         pnr_controller::put_pnr_record,
         pnr_controller::patch_pnr,
-        /*key_value_controller::post_key_value,
-        key_value_controller::post_key_value_binary,
-        key_value_controller::get_key_value,
-        key_value_controller::get_key_value_binary,*/
         resolver_controller::resolve,
         crypto_controller::post_verify,
         crypto_controller::post_sign,
@@ -178,8 +171,6 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/command", web::get().to(command_controller::get_commands))
         .route("/command/{id}", web::get().to(command_controller::get_command))
         .route("/queue", web::get().to(command_controller::get_queues))
-        //.route("/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value))
-        //.route("/binary/key_value/{bucket}/{object}", web::get().to(key_value_controller::get_key_value_binary))
         .route("/archive/{address}", web::get().to(archive_controller::get_archive_root))
         .route("/archive/{address}/{path:.*}", web::get().to(archive_controller::get_archive))
         .route("/resolve/{name}", web::get().to(resolver_controller::resolve))
@@ -192,8 +183,6 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         return scope;
     }
     scope
-        //.route("/key_value/{bucket}/{object}", web::post().to(key_value_controller::post_key_value))
-        //.route("/binary/key_value/{bucket}/{object}", web::post().to(key_value_controller::post_key_value_binary))
         .route("/chunk", web::post().to(chunk_controller::post_chunk))
         .route("/binary/chunk", web::post().to(chunk_controller::post_chunk_binary))
         .route("/pointer", web::post().to(pointer_controller::post_pointer))
@@ -317,7 +306,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         ant_tp_config.clone()
     ));
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
-    //let key_value_service_data = Data::new(KeyValueService::new(public_data_service_data.clone(), pnr_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
 
     // MCP
@@ -329,7 +317,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         pointer_service_data.clone(),
         archive_service_data.clone(),
         resolver_service_data.clone(),
-        /*key_value_service_data.clone(),*/
         crypto_service_data.clone()
     );
     let mcp_tool_service = StreamableHttpService::builder()
@@ -349,7 +336,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
         let resolver_handler = ResolverHandler::new(resolver_service_data.clone());
-        //let key_value_handler = KeyValueHandler::new(key_value_service_data.clone(), evm_wallet_data.clone());
         let crypto_handler = CryptoHandler::new(crypto_service_data.clone());
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -368,7 +354,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(PublicServiceServer::new(public_data_handler))
                 .add_service(ArchiveServiceServer::new(archive_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))
-                //.add_service(KeyValueServiceServer::new(key_value_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
                 .serve_with_shutdown(grpc_listen_address, async {
                     rx.await.ok();
@@ -449,7 +434,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(public_data_service_data.clone())
             .app_data(resolver_service_data.clone())
             .app_data(pnr_service_data.clone())
-            //.app_data(key_value_service_data.clone())
             .app_data(web::PayloadConfig::new(1024 * 1024 * 10))
             // the form-wide limit defaults to 50 MiB, which would override the 1 GB file limit of ArchiveForm
             .app_data(MultipartFormConfig::default().total_limit(MULTIPART_TOTAL_LIMIT));

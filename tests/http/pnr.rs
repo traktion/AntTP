@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use crate::api;
-use crate::common::{send_json, str_field, unique_name, Api};
+use crate::common::{send, send_json, str_field, unique_name, Api};
 
 pub async fn create_chunk(api: &Api, content: &str) -> String {
     let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.to_string()), 201).await;
@@ -110,4 +110,229 @@ async fn invalid_pnr_name_is_rejected() {
     let response = api().post("http://v1.rest.api/pnr/mutable")
         .json(&json!({ "name": "-invalid name-", "records": {} })).send().await.unwrap();
     assert!(response.status().is_client_error(), "unexpected status [{}]", response.status());
+}
+
+/// Namespaces of PNR names, which are chosen with `x-data-seed`.
+mod data_seed {
+    use super::*;
+    use anttp::config::anttp_config::DEFAULT_RESOLVER_SEED;
+    use reqwest::RequestBuilder;
+
+    fn with_seed(request: RequestBuilder, seed: &str) -> RequestBuilder {
+        request.header("x-data-seed", seed)
+    }
+
+    fn create(api: &Api, kind: &str, name: &str, address: &str) -> RequestBuilder {
+        api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&json!({ "name": name, "records": { "": record(address) } }))
+    }
+
+    fn zone_url(name: &str) -> String {
+        format!("http://v1.rest.api/pnr/{}", name)
+    }
+
+    /// The zone is found, replaced, appended to, and its records are updated, in the same namespace.
+    async fn update_and_get(api: &Api, name: &str, seed: &str, address: &str) -> Value {
+        send_json(with_seed(api.put(&zone_url(name)), seed).json(&json!({ "name": name, "records": { "a": record(address) } })), 200).await;
+        send_json(with_seed(api.patch(&zone_url(name)), seed).json(&json!({ "name": name, "records": { "b": record(address) } })), 200).await;
+        send_json(with_seed(api.put(&format!("{}/c", zone_url(name))), seed).json(&record(address)), 200).await;
+        let fetched = send_json(with_seed(api.get(&zone_url(name)), seed), 200).await;
+        assert_eq!(fetched["records"].as_object().unwrap().len(), 3, "{}", fetched);
+        fetched
+    }
+
+    #[tokio::test]
+    async fn resolver_is_the_default() {
+        let api = api();
+        let name = unique_name("pnr-default");
+        let home = create_chunk(&api, "pnr default").await;
+        let created = send_json(create(&api, "mutable", &name, &home), 201).await;
+        for seed in ["resolver", "", DEFAULT_RESOLVER_SEED] {
+            let fetched = send_json(with_seed(api.get(&zone_url(&name)), seed), 200).await;
+            assert_eq!(fetched["resolver_address"], created["resolver_address"], "seed [{}]", seed);
+        }
+    }
+
+    #[tokio::test]
+    async fn mutable_zone_in_a_custom_namespace() {
+        let api = api();
+        let name = unique_name("pnr-custom");
+        let home = create_chunk(&api, "pnr custom").await;
+        let created = send_json(with_seed(create(&api, "mutable", &name, &home), "my-recipes"), 201).await;
+        assert_ne!(created["resolver_address"], created["personal_address"]);
+
+        let fetched = update_and_get(&api, &name, "my-recipes", &home).await;
+        assert_eq!(fetched["resolver_address"], created["resolver_address"]);
+
+        // taken, for mutable and immutable zones
+        for kind in ["mutable", "immutable"] {
+            send_json_error(with_seed(create(&api, kind, &name, &home), "my-recipes"), "already registered").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mutable_personal_zone_has_one_pointer() {
+        let api = api();
+        let name = unique_name("pnr-personal");
+        let home = create_chunk(&api, "pnr personal").await;
+        let created = send_json(with_seed(create(&api, "mutable", &name, &home), "personal"), 201).await;
+        let address = str_field(&created, "personal_address");
+        assert_eq!(str_field(&created, "resolver_address"), address);
+
+        let fetched = update_and_get(&api, &name, "personal", &home).await;
+        assert_eq!(str_field(&fetched, "personal_address"), address);
+
+        // it is the ordinary personal pointer with that name
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        assert_eq!(str_field(&pointer, "address"), address);
+        assert_eq!(pointer["is_final"], false);
+
+        send_json_error(with_seed(create(&api, "mutable", &name, &home), "personal"), "already registered").await;
+    }
+
+    #[tokio::test]
+    async fn immutable_personal_zone_cannot_be_updated() {
+        let api = api();
+        let name = unique_name("ipnr-personal");
+        let home = create_chunk(&api, "immutable pnr personal").await;
+        let created = send_json(with_seed(create(&api, "immutable", &name, &home), "personal"), 201).await;
+        assert!(created["personal_address"].is_null());
+
+        let fetched = send_json(with_seed(api.get(&zone_url(&name)), "personal"), 200).await;
+        assert!(fetched["personal_address"].is_null());
+        assert_eq!(record_address(&fetched, ""), home);
+
+        let update = with_seed(api.put(&zone_url(&name)), "personal").json(&json!({ "name": name, "records": {} }));
+        send_json_error(update, "immutable").await;
+    }
+
+    #[tokio::test]
+    async fn mutable_name_is_used_in_one_namespace_only() {
+        let api = api();
+        let home = create_chunk(&api, "pnr one namespace").await;
+        let other = create_chunk(&api, "pnr other namespace").await;
+        for (first, second) in [("personal", "resolver"), ("resolver", "my-recipes"), ("my-recipes", "personal")] {
+            let name = unique_name("pnr-clash");
+            send_json(with_seed(create(&api, "mutable", &name, &home), first), 201).await;
+            send_json_error(with_seed(create(&api, "mutable", &name, &other), second), "already").await;
+            let fetched = send_json(with_seed(api.get(&zone_url(&name)), first), 200).await;
+            assert_eq!(record_address(&fetched, ""), home, "[{}] then [{}]", first, second);
+        }
+    }
+
+    #[tokio::test]
+    async fn name_of_a_personal_pointer_is_refused() {
+        let api = api();
+        let name = unique_name("pnr-pointer");
+        let home = create_chunk(&api, "pnr pointer").await;
+        send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": home })), 201).await;
+
+        send_json_error(create(&api, "mutable", &name, &home), "personal pointer").await;
+        for kind in ["mutable", "immutable"] {
+            send_json_error(with_seed(create(&api, kind, &name, &home), "personal"), "already registered").await;
+        }
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        assert_eq!(str_field(&pointer, "content"), home);
+        assert_eq!(pointer["counter"], 0);
+
+        // an immutable public name doesn't use the personal pointer
+        send_json(create(&api, "immutable", &name, &home), 201).await;
+    }
+
+    #[tokio::test]
+    async fn pointer_that_does_not_lead_to_a_zone_is_not_updated() {
+        let api = api();
+        let name = unique_name("pnr-not-a-zone");
+        let file = create_chunk(&api, "not a zone").await;
+        send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": file })), 201).await;
+
+        let update = with_seed(api.put(&zone_url(&name)), "personal").json(&json!({ "name": name, "records": {} }));
+        send_json_error(update, "does not lead to a PNR zone").await;
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        assert_eq!(str_field(&pointer, "content"), file);
+    }
+
+    #[tokio::test]
+    async fn name_is_claimed_once_by_requests_at_the_same_time() {
+        let api = api();
+        let home = create_chunk(&api, "pnr at once").await;
+        for _ in 0..5 {
+            let name = unique_name("pnr-at-once");
+            let claim = |seed: &'static str| with_seed(create(&api, "mutable", &name, &home), seed).send();
+            let (a, b, c) = tokio::join!(claim("personal"), claim("resolver"), claim("my-recipes"));
+            let mut statuses = [a, b, c].map(|response| response.unwrap().status().as_u16());
+            statuses.sort();
+            assert_eq!(statuses, [201, 400, 400]);
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_zone_can_be_made_public_on_purpose() {
+        let api = api();
+        let name = unique_name("pnr-publish");
+        let (first, second) = (create_chunk(&api, "pnr publish first").await, create_chunk(&api, "pnr publish second").await);
+        let created = send_json(with_seed(create(&api, "mutable", &name, &first), "personal"), 201).await;
+
+        let publish = json!({ "name": name, "content": created["personal_address"], "target_kind": "pointer", "is_final": true });
+        send_json(with_seed(api.post("http://v1.rest.api/pointer"), "resolver").json(&publish), 201).await;
+        let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
+        assert_eq!(str_field(&resolved, "content"), first);
+
+        // updated in either namespace
+        for (seed, address) in [("personal", &second), ("resolver", &first)] {
+            send_json(with_seed(api.patch(&zone_url(&name)), seed).json(&json!({ "name": name, "records": { "": record(address) } })), 200).await;
+            let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
+            assert_eq!(str_field(&resolved, "content"), address);
+        }
+    }
+
+    #[tokio::test]
+    async fn hosts_use_the_namespace_of_the_resolver_seed() {
+        let api = api();
+        let home = create_chunk(&api, "pnr host").await;
+        let name = unique_name("pnr-host");
+        send_json(with_seed(create(&api, "mutable", &name, &home), DEFAULT_RESOLVER_SEED), 201).await;
+        let body = send(api.get(&format!("http://{}/", name)), 200).await.text().await.unwrap();
+        assert_eq!(body, "pnr host");
+
+        for seed in ["personal", "my-recipes"] {
+            let name = unique_name("pnr-no-host");
+            send_json(with_seed(create(&api, "mutable", &name, &home), seed), 201).await;
+            // the header of the API is not used for hosts
+            let response = with_seed(api.get(&format!("http://{}/", name)), seed).send().await.unwrap();
+            assert!(!response.status().is_success(), "seed [{}]", seed);
+        }
+    }
+
+    #[tokio::test]
+    async fn zone_of_someone_else_cannot_be_updated() {
+        let api = api();
+        let name = unique_name("pnr-owned");
+        let home = create_chunk(&api, "pnr owned").await;
+        // a public pointer to a pointer that isn't made with this app seed, as another instance makes
+        let pointer = |seed: &str, body: Value| with_seed(api.post("http://v1.rest.api/pointer"), seed).json(&body);
+        let zone = create_chunk(&api, &json!({ "name": name, "records": { "": record(&home) } }).to_string()).await;
+        let owned = send_json(pointer("someone-else", json!({ "name": name, "content": zone })), 201).await;
+        send_json(pointer("my-recipes", json!({ "name": name, "content": owned["address"], "target_kind": "pointer", "is_final": true })), 201).await;
+
+        let update = json!({ "name": name, "records": {} });
+        send_json_error(with_seed(api.put(&zone_url(&name)), "my-recipes").json(&update), "someone else").await;
+        send_json_error(with_seed(api.patch(&zone_url(&name)), "my-recipes").json(&update), "someone else").await;
+        send_json_error(with_seed(api.put(&format!("{}/a", zone_url(&name))), "my-recipes").json(&record(&home)), "someone else").await;
+        send_json_error(with_seed(create(&api, "mutable", &name, &home), "my-recipes"), "already registered").await;
+
+        let fetched = send_json(with_seed(api.get(&zone_url(&name)), "my-recipes"), 200).await;
+        assert_eq!(record_address(&fetched, ""), home);
+    }
+
+    #[tokio::test]
+    async fn seed_that_is_not_utf8_is_refused() {
+        let api = api();
+        let request = api.get(&zone_url("any")).header("x-data-seed", reqwest::header::HeaderValue::from_bytes(b"caf\xe9").unwrap());
+        send_json_error(request, "UTF-8").await;
+    }
+
+    async fn send_json_error(request: RequestBuilder, message: &str) {
+        let body = send(request, 400).await.text().await.unwrap();
+        assert!(body.contains(message), "expected [{}] in: {}", message, body);
+    }
 }

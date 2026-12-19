@@ -1,0 +1,98 @@
+As a PNR API consumer
+I want to choose the namespace of a PNR name with a memorable seed
+So that I can use my own namespaces, as well as the public one
+
+## Background
+
+PNR names are found with the key derived from `--resolver-seed`, so an AntTP instance can only use one namespace. An `x-data-seed` header lets each request choose one, in the same way as #328 does for pointers.
+
+| `x-data-seed` | Namespace | Who can claim a name | Who can change its zone |
+|---|---|---|---|
+| `resolver` (default) | The public one, from `--resolver-seed` | Anyone, first come, first served | Only the creator |
+| `personal` | Private, from `--app-private-seed` | Only the holder of the app seed | Only the holder of the app seed |
+| Anything else, e.g. `my-recipes` | From that seed, derived as `--resolver-seed` is | Anyone who knows the seed, first come, first served | Only the creator |
+
+The default is `resolver`, not `personal` as it is for pointers, as PNR names are public unless asked otherwise.
+
+Given a PNR zone is created, updated or retrieved
+When `x-data-seed` is set
+Then the name is looked up in that namespace
+And the gRPC and MCP requests do the same with `data_seed`
+
+Given a name was created with a custom seed
+When it is requested from another AntTP instance with the same `x-data-seed`
+Then its zone is returned
+
+Given a name was created with a custom seed
+When someone else who knows the seed tries to claim it again, or to change its zone
+Then they are refused, and the zone is not changed
+
+Given a custom seed is the same as the `--resolver-seed` of an AntTP instance
+When a host with a name from that namespace is requested from it
+Then the host is resolved
+
+Given a host is requested
+When resolving it
+Then only the namespace of `--resolver-seed` is used, as a browser doesn't send `x-data-seed`
+
+## Browsers use the public namespace
+
+This is a decision, not an omission. The main benefit of PNR is as a public resolver, where a name leads everyone to the same place. Names in `personal` or a custom namespace can be created, updated and looked up with the API, but a browser always looks a host up in the namespace of `--resolver-seed`, so they don't open as sites. If the same name is registered there by someone else, the browser shows their site.
+
+There may be a way to choose `personal` or a custom namespace in a browser in the future, but it is not part of this issue.
+
+## Personal namespace
+
+Only the holder of the app seed can claim a name in `personal`, so it doesn't need a public pointer. With one, both pointers would be derived from the app seed and the name, so the pointer would lead to itself. Without one, there is also one less pointer to look up and to pay for.
+
+| Namespace | Mutable | Immutable |
+|---|---|---|
+| `personal` | Personal pointer ⇒ zone | Personal pointer (final) ⇒ zone |
+| `resolver` or a custom seed | Public pointer (final) ⇒ personal pointer ⇒ zone | Public pointer (final) ⇒ zone |
+
+Given a mutable PNR zone is created with `x-data-seed: personal`
+When it is requested with the same app seed and `x-data-seed: personal`
+Then its zone is returned, and it can be updated
+And no public pointer is created
+
+Given an immutable PNR zone is created with `x-data-seed: personal`
+When it is updated
+Then it is refused, as its personal pointer is final
+
+## One personal pointer for a name
+
+The creator owns a mutable zone through a personal pointer, which is derived from their app seed and the name only, so that it is easy to find. The same name in two namespaces would therefore share a pointer, and so a zone. Registering a public name would make the records of a personal zone with that name public, with every later update, and it can't be undone, as the public pointer is final.
+
+Given the creator has a personal pointer with a name, from a PNR zone or the pointer API
+When they create a mutable zone with that name in any namespace, or an immutable one in `personal`
+Then it is refused before anything is paid, with an error that says why
+And neither the pointer nor its zone is changed
+
+Given requests to create mutable zones with the same name in different namespaces arrive at the same time
+When one of them is accepted
+Then the others are refused
+
+Given a personal pointer that does not lead to a zone, e.g. one made with the pointer API
+When it is updated as a PNR zone with `x-data-seed: personal`
+Then it is refused, and the pointer is not changed
+
+Given the creator wants to make a personal zone public
+When they create a final pointer with that name and `x-data-seed: resolver`, which points to their personal pointer
+Then the name resolves to the zone for everyone
+And the zone can still be updated
+
+Given someone updates a zone that they don't own
+When it is refused
+Then no zone has been written or paid for
+
+## Notes
+
+- First come, first served was checked on a local devnet, with two AntTP instances that had different app seeds and the same `--resolver-seed`. The second could read a name, but was refused when it tried to claim it, change its records or finalize its public pointer. Two claims at the same moment were not tested.
+- Anyone who knows a custom seed can claim names that are not taken yet, but not change existing ones. Document that, and that zones are public data in every namespace.
+- An app seed can have any number of names, but each mutable name in one namespace only. Immutable names in `resolver` or a custom namespace don't use the personal pointer, so they aren't limited.
+- Existing names are not affected: they resolve and can be updated as before, and names are transferred as before.
+- Document how to make a personal zone public, and that it is permanent.
+- Depends on #328, for deriving a key from a seed.
+- Add HTTP integration tests in `tests/http`, and update `docs/data_types/pnr.md`.
+- Include the spec file for this issue, and bump the patch version.
+

@@ -1,7 +1,8 @@
 use tonic::{Request, Response, Status};
 use actix_web::web::Data;
 use crate::service::pnr_service::PnrService;
-use crate::controller::StoreType;
+use crate::controller::{DataSeed, StoreType};
+use crate::error::pointer_error::PointerError;
 use crate::model::pnr::{PnrZone as ServicePnrZone, PnrRecord as ServicePnrRecord, PnrRecordType as ServicePnrRecordType};
 
 pub mod pnr_proto {
@@ -95,17 +96,20 @@ impl PnrServiceTrait for PnrHandler {
         request: Request<CreatePnrRequest>,
     ) -> Result<Response<PnrResponse>, Status> {
         let req = request.into_inner();
+        let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
         let pnr_zone = req.pnr_zone.ok_or_else(|| Status::invalid_argument("PnrZone is required"))?;
 
         let result = if req.is_immutable {
             self.pnr_service.create_immutable_pnr(
                 ServicePnrZone::from(pnr_zone),
                 StoreType::from(req.store_type.unwrap_or_default()),
+                data_seed,
             ).await?
         } else {
             self.pnr_service.create_mutable_pnr(
                 ServicePnrZone::from(pnr_zone),
                 StoreType::from(req.store_type.unwrap_or_default()),
+                data_seed,
             ).await?
         };
 
@@ -119,12 +123,14 @@ impl PnrServiceTrait for PnrHandler {
         request: Request<UpdatePnrRequest>,
     ) -> Result<Response<PnrResponse>, Status> {
         let req = request.into_inner();
+        let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
         let pnr_zone = req.pnr_zone.ok_or_else(|| Status::invalid_argument("PnrZone is required"))?;
 
         let result = self.pnr_service.update_pnr(
             req.name,
             ServicePnrZone::from(pnr_zone),
             StoreType::from(req.store_type.unwrap_or_default()),
+            data_seed,
         ).await?;
 
         Ok(Response::new(PnrResponse {
@@ -137,7 +143,8 @@ impl PnrServiceTrait for PnrHandler {
         request: Request<GetPnrRequest>,
     ) -> Result<Response<PnrResponse>, Status> {
         let req = request.into_inner();
-        let result = self.pnr_service.get_pnr(req.name).await?;
+        let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
+        let result = self.pnr_service.get_pnr(req.name, data_seed).await?;
 
         Ok(Response::new(PnrResponse {
             pnr_zone: Some(PnrZone::from(result)),
@@ -149,6 +156,7 @@ impl PnrServiceTrait for PnrHandler {
         request: Request<UpdatePnrRecordRequest>,
     ) -> Result<Response<PnrResponse>, Status> {
         let req = request.into_inner();
+        let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
         let pnr_record = req.pnr_record.ok_or_else(|| Status::invalid_argument("PnrRecord is required"))?;
 
         let result = self.pnr_service.update_pnr_record(
@@ -156,6 +164,7 @@ impl PnrServiceTrait for PnrHandler {
             req.record,
             ServicePnrRecord::from(pnr_record),
             StoreType::from(req.store_type.unwrap_or_default()),
+            data_seed,
         ).await?;
 
         Ok(Response::new(PnrResponse {
@@ -182,6 +191,7 @@ mod tests {
             }),
             store_type: Some("memory".to_string()),
             is_immutable: true,
+            data_seed: None,
         };
         assert_eq!(req.pnr_zone.unwrap().name, "example.com");
         assert_eq!(req.store_type.unwrap(), "memory");
@@ -227,6 +237,7 @@ mod tests {
                 command_ids: vec![],
             }),
             store_type: Some("memory".to_string()),
+            data_seed: None,
         };
         assert_eq!(req.name, "example.com");
         assert_eq!(req.pnr_zone.unwrap().name, "example.com");
@@ -237,6 +248,7 @@ mod tests {
     async fn test_get_pnr_request_mapping() {
         let req = GetPnrRequest {
             name: "example.com".to_string(),
+            data_seed: None,
         };
         assert_eq!(req.name, "example.com");
     }
@@ -252,6 +264,7 @@ mod tests {
                 ttl: 3600,
             }),
             store_type: Some("memory".to_string()),
+            data_seed: None,
         };
         assert_eq!(req.name, "example.com");
         assert_eq!(req.record, "www");

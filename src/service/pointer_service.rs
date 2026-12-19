@@ -154,9 +154,9 @@ impl PointerService {
             .map(|record| Pointer::from_record(None, &record)))
     }
 
-    /// Address of the pointer named `name` in the shared (public) resolver namespace.
-    pub fn get_resolver_address(&self, name: &str) -> Result<String, CreateError> {
-        let (owner, _) = self.pointer_key(name, DataSeed::Resolver)?;
+    /// Address of the pointer named `name` that is owned by the key of the data seed.
+    pub fn get_named_address(&self, name: &str, data_seed: DataSeed) -> Result<String, CreateError> {
+        let (owner, _) = self.pointer_key(name, data_seed)?;
         Ok(hex::encode(pointer_address(&owner)))
     }
 
@@ -503,13 +503,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_resolver_address_matches_resolver_key_derivation() {
+    async fn test_get_named_address_matches_resolver_key_derivation() {
         let config = test_config();
         let resolver_key = config.get_resolver_private_key().unwrap();
         let (owner, _) = pointer_key_from_name(&resolver_key, "example");
         let service = PointerService::new(MockPointerCachingClient::default(), config, MockResolverService::default());
 
-        assert_eq!(service.get_resolver_address("example").unwrap(), hex::encode(pointer_address(&owner)));
-        assert_ne!(service.get_resolver_address("example").unwrap(), service.get_resolver_address("other").unwrap());
+        assert_eq!(service.get_named_address("example", DataSeed::Resolver).unwrap(), hex::encode(pointer_address(&owner)));
+        assert_ne!(service.get_named_address("example", DataSeed::Resolver).unwrap(), service.get_named_address("other", DataSeed::Resolver).unwrap());
     }
 }

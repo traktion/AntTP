@@ -88,3 +88,27 @@ async fn pointer_tools_take_an_optional_data_seed() {
     // not a custom seed, which anyone could guess
     assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal " })).await.is_err());
 }
+
+#[tokio::test]
+async fn pnr_tools_take_an_optional_data_seed() {
+    let mcp = mcp_client(server()).await;
+    for seed in [None, Some("my-recipes"), Some("personal")] {
+        let name = unique_name("mcp-pnr");
+        let mut write = json!({ "name": name, "record": "www", "address": "ab".repeat(32), "ttl": 60, "store_type": "memory" });
+        if let Some(seed) = seed {
+            write["data_seed"] = json!(seed);
+        }
+        let created = call_tool(&mcp, "create_pnr_zone", write.clone()).await.unwrap();
+        call_tool(&mcp, "update_pnr_zone", write.clone()).await.unwrap();
+        call_tool(&mcp, "update_pnr_record", write).await.unwrap();
+
+        // the public namespace is the default
+        let get = json!({ "name": name, "data_seed": seed.unwrap_or("resolver") });
+        let fetched = call_tool(&mcp, "get_pnr_zone", get).await.unwrap();
+        assert_eq!(fetched["resolver_address"], created["resolver_address"]);
+        assert_eq!(fetched["records"].as_object().unwrap().len(), 2);
+        assert_eq!(created["resolver_address"] == created["personal_address"], seed == Some("personal"));
+    }
+
+    assert!(call_tool(&mcp, "get_pnr_zone", json!({ "name": "any", "data_seed": "personal " })).await.is_err());
+}

@@ -106,3 +106,43 @@ mod pointer {
         assert_eq!(client.get_pointer(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 }
+
+#[cfg(not(grpc_disabled))]
+mod pnr {
+    use anttp::grpc::pnr_handler::pnr_proto::{
+        CreatePnrRequest, GetPnrRequest, PnrRecord, PnrZone, UpdatePnrRecordRequest, UpdatePnrRequest,
+    };
+    use crate::common::{grpc_pnr_client, unique_name};
+    use crate::server;
+
+    #[tokio::test]
+    async fn zones_take_an_optional_data_seed() {
+        let mut client = grpc_pnr_client(server()).await;
+        let store_type = Some("memory".to_string());
+        for seed in [None, Some("my-recipes"), Some("personal")] {
+            let data_seed = seed.map(str::to_string);
+            let name = unique_name("grpc-pnr");
+            let pnr_zone = Some(PnrZone { name: name.clone(), ..Default::default() });
+            let record = PnrRecord { address: "ab".repeat(32), ttl: 60, ..Default::default() };
+            let created = client.create_pnr(CreatePnrRequest {
+                pnr_zone: pnr_zone.clone(), store_type: store_type.clone(), is_immutable: false, data_seed: data_seed.clone(),
+            }).await.unwrap().into_inner().pnr_zone.unwrap();
+            client.update_pnr(UpdatePnrRequest {
+                name: name.clone(), pnr_zone, store_type: store_type.clone(), data_seed: data_seed.clone(),
+            }).await.unwrap();
+            client.update_pnr_record(UpdatePnrRecordRequest {
+                name: name.clone(), record: "www".to_string(), pnr_record: Some(record), store_type: store_type.clone(), data_seed: data_seed.clone(),
+            }).await.unwrap();
+
+            // the public namespace is the default
+            let data_seed = data_seed.or(Some("resolver".to_string()));
+            let fetched = client.get_pnr(GetPnrRequest { name, data_seed }).await.unwrap().into_inner().pnr_zone.unwrap();
+            assert_eq!(fetched.resolver_address, created.resolver_address);
+            assert_eq!(fetched.records.len(), 1);
+            assert_eq!(created.resolver_address == created.personal_address, seed == Some("personal"));
+        }
+
+        let spaced = GetPnrRequest { name: "any".to_string(), data_seed: Some("personal ".to_string()) };
+        assert_eq!(client.get_pnr(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+}

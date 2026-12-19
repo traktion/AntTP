@@ -33,12 +33,16 @@ message CreatePnrRequest {
   PnrZone pnr_zone = 1;
   optional string store_type = 2;
   bool is_immutable = 3;
+  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  optional string data_seed = 4;
 }
 
 message UpdatePnrRequest {
   string name = 1;
   PnrZone pnr_zone = 2;
   optional string store_type = 3;
+  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  optional string data_seed = 4;
 }
 
 message UpdatePnrRecordRequest {
@@ -46,10 +50,14 @@ message UpdatePnrRecordRequest {
   string record = 2;
   PnrRecord pnr_record = 3;
   optional string store_type = 4;
+  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  optional string data_seed = 5;
 }
 
 message GetPnrRequest {
   string name = 1;
+  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  optional string data_seed = 2;
 }
 
 message PnrResponse {

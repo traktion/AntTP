@@ -1,7 +1,7 @@
 use tonic::{Request, Response, Status};
 use actix_web::web::Data;
 use crate::service::pointer_service::{Pointer as ServicePointer, PointerService};
-use crate::controller::{StoreType, DataKey};
+use crate::controller::{StoreType, DataSeed};
 
 pub mod pointer_proto {
     tonic::include_proto!("pointer");
@@ -78,7 +78,7 @@ impl PointerServiceTrait for PointerHandler {
         let result = self.pointer_service.create_pointer(
             ServicePointer::from(pointer),
             StoreType::from(req.store_type.unwrap_or_default()),
-            DataKey::from(req.data_key.unwrap_or_default()),
+            DataSeed::try_from(req.data_seed.unwrap_or_default()).map_err(PointerError::from)?,
         ).await?;
 
         Ok(Response::new(PointerResponse {
@@ -97,7 +97,7 @@ impl PointerServiceTrait for PointerHandler {
             req.address,
             ServicePointer::from(pointer),
             StoreType::from(req.store_type.unwrap_or_default()),
-            DataKey::from(req.data_key.unwrap_or_default()),
+            DataSeed::try_from(req.data_seed.unwrap_or_default()).map_err(PointerError::from)?,
         ).await?;
 
         Ok(Response::new(PointerResponse {
@@ -110,7 +110,7 @@ impl PointerServiceTrait for PointerHandler {
         request: Request<GetPointerRequest>,
     ) -> Result<Response<PointerResponse>, Status> {
         let req = request.into_inner();
-        let result = self.pointer_service.get_pointer(req.address, DataKey::from(req.data_key.unwrap_or_default())).await?;
+        let result = self.pointer_service.get_pointer(req.address, DataSeed::try_from(req.data_seed.unwrap_or_default()).map_err(PointerError::from)?).await?;
 
         Ok(Response::new(PointerResponse {
             pointer: Some(Pointer::from(result)),

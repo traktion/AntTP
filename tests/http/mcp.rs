@@ -2,7 +2,7 @@
 use rmcp::ServiceError;
 use rmcp::model::ErrorCode;
 use serde_json::{json, Value};
-use crate::common::{call_tool, mcp_client};
+use crate::common::{call_tool, mcp_client, unique_name};
 use crate::server;
 
 fn error_code(result: Result<Value, ServiceError>) -> ErrorCode {
@@ -59,4 +59,32 @@ async fn get_queues_lists_empty_queues() {
     let queues = call_tool(&mcp, "get_queues", json!({})).await.unwrap();
     let types: Vec<_> = queues["items"].as_array().unwrap().iter().map(|queue| queue["type"].as_str().unwrap()).collect();
     assert_eq!(types, ["BULK", "KEYED", "KEYED", "KEYED", "UNORDERED"]);
+}
+
+#[tokio::test]
+async fn pointer_tools_take_an_optional_data_seed() {
+    let mcp = mcp_client(server()).await;
+    let name = unique_name("mcp-seed");
+    let target = "ab".repeat(32);
+    let mut addresses = vec![];
+    for seed in [json!({}), json!({ "data_seed": "My-Recipes" })] {
+        let with_seed = |mut arguments: Value| {
+            arguments.as_object_mut().unwrap().extend(seed.as_object().unwrap().clone());
+            arguments
+        };
+        let write = with_seed(json!({ "address": name, "name": name, "content": target, "store_type": "memory" }));
+        let created = call_tool(&mcp, "create_pointer", write.clone()).await.unwrap();
+        let updated = call_tool(&mcp, "update_pointer", write).await.unwrap();
+        let fetched = call_tool(&mcp, "get_pointer", with_seed(json!({ "address": name }))).await.unwrap();
+        assert_eq!(updated["address"], created["address"]);
+        assert_eq!(fetched["address"], created["address"]);
+        addresses.push(created["address"].clone());
+    }
+    assert_ne!(addresses[0], addresses[1]);
+
+    let personal = call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal" })).await.unwrap();
+    assert_eq!(personal["address"], addresses[0]);
+
+    // not a custom seed, which anyone could guess
+    assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal " })).await.is_err());
 }

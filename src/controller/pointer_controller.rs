@@ -2,7 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
 use log::debug;
 use crate::error::pointer_error::PointerError;
-use crate::controller::{get_store_type, data_key};
+use crate::controller::{get_store_type, data_seed};
 use crate::service::pointer_service::{Pointer, PointerService};
 
 #[utoipa::path(
@@ -13,12 +13,12 @@ use crate::service::pointer_service::{Pointer, PointerService};
     ),
     responses(
         (status = CREATED, description = "Pointer created successfully", body = Pointer),
-        (status = BAD_REQUEST, description = "Pointer body was invalid")
+        (status = BAD_REQUEST, description = "Pointer body or x-data-seed was invalid")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
-        ("x-data-key", Header, description = "Private key used to create mutable data (personal|resolver|'custom')",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),
 )]
@@ -29,7 +29,7 @@ pub async fn post_pointer(
 ) -> Result<HttpResponse, PointerError> {
     debug!("Creating new pointer");
     Ok(HttpResponse::Created().json(
-        pointer_service.create_pointer(pointer.into_inner(), get_store_type(&request), data_key(&request)).await?
+        pointer_service.create_pointer(pointer.into_inner(), get_store_type(&request), data_seed(&request)?).await?
     ))
 }
 
@@ -40,7 +40,7 @@ pub async fn post_pointer(
         ("address", description = "Address or name of pointer"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
-        ("x-data-key", Header, description = "Private key used to create mutable data (personal|resolver|'custom')",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),
     request_body(
@@ -48,7 +48,7 @@ pub async fn post_pointer(
     ),
     responses(
         (status = OK, description = "Pointer updated successfully", body = Pointer),
-        (status = BAD_REQUEST, description = "Pointer body was invalid")
+        (status = BAD_REQUEST, description = "Pointer body or x-data-seed was invalid")
     ),
 )]
 pub async fn put_pointer(
@@ -61,7 +61,7 @@ pub async fn put_pointer(
 
     debug!("Updating pointer");
     Ok(HttpResponse::Ok().json(
-        pointer_service.update_pointer(address, pointer.into_inner(), get_store_type(&request), data_key(&request)).await?
+        pointer_service.update_pointer(address, pointer.into_inner(), get_store_type(&request), data_seed(&request)?).await?
     ))
 }
 
@@ -70,11 +70,12 @@ pub async fn put_pointer(
     path = "/pointer/{address}",
     params(
         ("address" = String, Path, description = "Pointer address or name"),
-        ("x-data-key", Header, description = "Private key used to derive named pointer addresses (personal|resolver|'custom')",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer, when it is requested by name: personal (default), resolver, or any other text as a custom seed",
         example = "personal"),
     ),
     responses(
         (status = OK, description = "Pointer found successfully", body = Pointer),
+        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
         (status = NOT_FOUND, description = "Pointer was not found")
     ),
 )]
@@ -86,5 +87,5 @@ pub async fn get_pointer(
     let address = path.into_inner();
 
     debug!("Getting pointer at [{}]", address);
-    Ok(HttpResponse::Ok().json(pointer_service.get_pointer(address, data_key(&request)).await?))
+    Ok(HttpResponse::Ok().json(pointer_service.get_pointer(address, data_seed(&request)?).await?))
 }

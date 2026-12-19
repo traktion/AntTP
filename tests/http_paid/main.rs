@@ -245,6 +245,35 @@ async fn publish_mutable_pnr() {
     assert_eq!(str_field(&resolved, "content"), home);
 }
 
+/// Publishes a personal zone, which has no public pointer, then makes it public on purpose.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn publish_personal_pnr_then_make_it_public() {
+    let api = api();
+    let name = unique_name("paid-personal-pnr");
+    let zone = |address: &str| json!({ "name": name, "records": { "": { "address": address, "record_type": "A", "ttl": 60 } } });
+
+    let created = send_json(api.post("http://v1.rest.api/pnr/mutable").header("x-data-seed", "personal").json(&zone(TARGET_A)), 201).await;
+    // the zone chunk and the personal pointer
+    assert_commands_listed(&api, &created, 2).await;
+    wait_for_commands(&api).await;
+
+    // refused, as it would make the personal zone public
+    send(api.post("http://v1.rest.api/pnr/mutable").json(&zone(TARGET_B)), 400).await;
+
+    let public = json!({ "name": name, "content": created["personal_address"], "target_kind": "pointer", "is_final": true });
+    send_json(api.post("http://v1.rest.api/pointer").header("x-data-seed", "resolver").json(&public), 201).await;
+    wait_for_commands(&api).await;
+    let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
+    assert_eq!(str_field(&resolved, "content"), TARGET_A);
+
+    let updated = send_json(api.put(&format!("http://v1.rest.api/pnr/{}", name)).json(&zone(TARGET_B)), 200).await;
+    assert_commands_listed(&api, &updated, 2).await;
+    wait_for_commands(&api).await;
+    let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
+    assert_eq!(str_field(&resolved, "content"), TARGET_B);
+}
+
 /// Downloads public data with a client of its own, bypassing the server and its cache. Finds the
 /// data from its address alone, so the root data map must be on the network too.
 async fn download_from_network(address: &str) -> Vec<u8> {

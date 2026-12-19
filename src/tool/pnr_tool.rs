@@ -8,7 +8,8 @@ use rmcp::model::{CallToolResult};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use crate::controller::StoreType;
+use crate::controller::{DataSeed, StoreType};
+use crate::error::pointer_error::PointerError;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
 use crate::tool::McpTool;
 
@@ -22,6 +23,8 @@ struct PnrRequest {
     ttl: u64,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -34,6 +37,8 @@ struct UpdatePnrRequest {
     ttl: u64,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -50,12 +55,16 @@ struct UpdatePnrRecordRequest {
     record_type: Option<String>,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetPnrRequest {
     #[schemars(description = "Name of the PNR zone")]
     name: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -84,7 +93,7 @@ impl McpTool {
     #[tool(description = "Create PNR zone with default PNR record")]
     async fn create_pnr_zone(
         &self,
-        Parameters(PnrRequest { name, address, ttl, store_type }): Parameters<PnrRequest>,
+        Parameters(PnrRequest { name, address, ttl, store_type, data_seed }): Parameters<PnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let pnr_zone = PnrZone::new(
@@ -94,14 +103,14 @@ impl McpTool {
             None
         );
         Ok(self.pnr_service.create_mutable_pnr(
-            pnr_zone, StoreType::from(store_type)
+            pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
     }
 
     #[tool(description = "Update PNR zone with default PNR record")]
     async fn update_pnr_zone(
         &self,
-        Parameters(UpdatePnrRequest { name, address, ttl, store_type }): Parameters<UpdatePnrRequest>,
+        Parameters(UpdatePnrRequest { name, address, ttl, store_type, data_seed }): Parameters<UpdatePnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let pnr_zone = PnrZone::new(
@@ -111,14 +120,14 @@ impl McpTool {
             None
         );
         Ok(self.pnr_service.update_pnr(
-            name, pnr_zone, StoreType::from(store_type)
+            name, pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
     }
 
     #[tool(description = "Update or add PNR record to an existing PNR zone")]
     async fn update_pnr_record(
         &self,
-        Parameters(UpdatePnrRecordRequest { name, record, address, ttl, record_type, store_type }): Parameters<UpdatePnrRecordRequest>,
+        Parameters(UpdatePnrRecordRequest { name, record, address, ttl, record_type, store_type, data_seed }): Parameters<UpdatePnrRecordRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let record_type = match record_type.as_deref() {
@@ -127,16 +136,16 @@ impl McpTool {
         };
         let pnr_record = PnrRecord::new(address, record_type, ttl_or_default);
         Ok(self.pnr_service.update_pnr_record(
-            name, record, pnr_record, StoreType::from(store_type)
+            name, record, pnr_record, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
     }
 
     #[tool(description = "Get PNR zone by name")]
     async fn get_pnr_zone(
         &self,
-        Parameters(GetPnrRequest { name }): Parameters<GetPnrRequest>,
+        Parameters(GetPnrRequest { name, data_seed }): Parameters<GetPnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.pnr_service.get_pnr(name).await?.into())
+        Ok(self.pnr_service.get_pnr(name, DataSeed::for_pnr(data_seed).map_err(PointerError::from)?).await?.into())
     }
 }
 

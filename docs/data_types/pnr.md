@@ -23,6 +23,10 @@ sequenceDiagram
 
 An immutable zone (`POST v1.rest.api/pnr/immutable`) skips the personal pointer: the public pointer is frozen directly on the zone chunk.
 
+With `x-data-seed: personal`, there is no public pointer: the personal pointer leads to the zone, and is final if the zone is immutable. With a custom seed, the public pointer is derived from that seed rather than the resolver seed.
+
+A mutable name is refused if you already have a personal pointer with that name, see [PNR](../pnr.md#one-personal-pointer-for-a-name).
+
 ### Update Zone Flow
 Updating a mutable zone stores the new zone as a chunk and updates the personal pointer to it. Only the owner of the personal pointer can do this; immutable zones cannot be updated.
 
@@ -40,7 +44,7 @@ sequenceDiagram
 ```
 
 ### Resolve Name Flow
-When a name is encountered (e.g., in a browser URL), AntTP follows the pointer chain to the zone and looks up the record for the sub-name.
+When a name is encountered (e.g., in a browser URL), AntTP always uses the public namespace of `--resolver-seed`. It follows the pointer chain to the zone and looks up the record for the sub-name.
 
 ```mermaid
 sequenceDiagram
@@ -72,6 +76,10 @@ sequenceDiagram
 *   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name.
 
 All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
+
+All endpoints accept the `x-data-seed` header, which chooses the namespace of the name: `resolver` (default), `personal` or a custom seed. Use `data_seed` in gRPC and MCP requests. See [Namespaces](../pnr.md#namespaces).
+
+`resolver_address` is the pointer that the name leads to first, and `personal_address` is the pointer that its owner updates, which isn't set for an immutable zone. They are the same for a mutable `personal` zone.
 
 ### MCP Tools
 *   `create_pnr_zone`: Registers a name with a mutable zone and a default record.

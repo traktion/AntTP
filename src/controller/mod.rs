@@ -75,14 +75,31 @@ impl TryFrom<String> for DataSeed {
     }
 }
 
-/// A seed that can't be read is refused, as falling back to another one would use the wrong key.
-fn data_seed(request: &HttpRequest) -> Result<DataSeed, CreateError> {
-    match request.headers().get("x-data-seed") {
-        Some(header_value) => std::str::from_utf8(header_value.as_bytes())
-            .map_err(|_| CreateError::InvalidData("x-data-seed must be UTF-8".to_string()))
-            .and_then(|seed| DataSeed::try_from(seed.to_string())),
-        None => Ok(DataSeed::Personal)
+impl DataSeed {
+    /// The seed that chooses the namespace of a PNR name. Unlike for pointers, it is the public one
+    /// if none is given.
+    pub fn for_pnr(seed: Option<String>) -> Result<Self, CreateError> {
+        match seed {
+            Some(seed) if !seed.is_empty() => DataSeed::try_from(seed),
+            _ => Ok(DataSeed::Resolver),
+        }
     }
+}
+
+/// A seed that can't be read is refused, as falling back to another one would use the wrong key.
+fn data_seed_header(request: &HttpRequest) -> Result<Option<String>, CreateError> {
+    request.headers().get("x-data-seed")
+        .map(|header_value| std::str::from_utf8(header_value.as_bytes()).map(str::to_string))
+        .transpose()
+        .map_err(|_| CreateError::InvalidData("x-data-seed must be UTF-8".to_string()))
+}
+
+fn data_seed(request: &HttpRequest) -> Result<DataSeed, CreateError> {
+    DataSeed::try_from(data_seed_header(request)?.unwrap_or_default())
+}
+
+fn pnr_data_seed(request: &HttpRequest) -> Result<DataSeed, CreateError> {
+    DataSeed::for_pnr(data_seed_header(request)?)
 }
 
 #[cfg(test)]
@@ -154,6 +171,20 @@ mod tests {
     }
 
     #[test]
+    fn test_pnr_data_seed_is_public_by_default() {
+        for (seed, expected) in [
+            (None, DataSeed::Resolver),
+            (Some(""), DataSeed::Resolver),
+            (Some("resolver"), DataSeed::Resolver),
+            (Some("personal"), DataSeed::Personal),
+            (Some("my-recipes"), DataSeed::Custom("my-recipes".to_string())),
+        ] {
+            assert_eq!(DataSeed::for_pnr(seed.map(str::to_string)).unwrap(), expected, "{:?}", seed);
+        }
+        assert!(DataSeed::for_pnr(Some("personal ".to_string())).is_err());
+    }
+
+    #[test]
     fn test_data_seed_from_header() {
         use actix_web::http::header::HeaderValue;
         use actix_web::test::TestRequest;
@@ -167,5 +198,6 @@ mod tests {
         assert!(matches!(seed_of(b"caf\xe9"), Err(CreateError::InvalidData(_))));
 
         assert_eq!(data_seed(&TestRequest::default().to_http_request()).unwrap(), DataSeed::Personal);
+        assert_eq!(pnr_data_seed(&TestRequest::default().to_http_request()).unwrap(), DataSeed::Resolver);
     }
 }

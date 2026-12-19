@@ -14,16 +14,23 @@ use bytes::Bytes;
 use hex::FromHex;
 use log::{info, warn};
 use mockall_double::double;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use tokio::sync::{Mutex, MutexGuard};
 
 /// Maximum pointer hops followed from the public resolver pointer to the zone chunk.
 const MAX_POINTER_HOPS: usize = 10;
 
+const CREATE_LOCKS: usize = 64;
+
 /// Where a PNR name currently resolves to.
 struct PnrChain {
-    /// Public resolver pointer (shared namespace, final).
+    /// Pointer that the name is derived to in its namespace.
     resolver_address: String,
     /// Last pointer before the zone chunk (the owner's personal pointer), if mutable.
     personal_address: Option<String>,
+    /// Whether the last pointer before the zone chunk can never change again.
+    is_final: bool,
     /// Zone chunk holding the records.
     zone_address: String,
 }
@@ -32,20 +39,38 @@ struct PnrChain {
 ///
 /// Mutable zone: public resolver pointer (final, transferred) → personal pointer (mutable) → zone chunk.
 /// Immutable zone: public resolver pointer (final, frozen) → zone chunk.
+///
+/// The data seed chooses the namespace, which the public resolver pointer is derived from. In the
+/// personal one only the holder of the app seed can claim a name, so there is no public pointer:
+/// Mutable zone: personal pointer (mutable) → zone chunk.
+/// Immutable zone: personal pointer (final, frozen) → zone chunk.
 #[derive(Clone)]
 pub struct PnrService {
     chunk_caching_client: ChunkCachingClient,
     pointer_service: Data<PointerService>,
+    /// Held from checking that a name is free until its pointers are written, so that two requests can't
+    /// both claim it, in the same namespace or in different ones. Names share a lock by hash.
+    create_locks: Arc<Vec<Mutex<()>>>,
 }
 
 impl PnrService {
     pub fn new(chunk_caching_client: ChunkCachingClient, pointer_service: Data<PointerService>) -> Self {
-        Self { chunk_caching_client, pointer_service }
+        Self { chunk_caching_client, pointer_service, create_locks: Arc::new((0..CREATE_LOCKS).map(|_| Mutex::new(())).collect()) }
     }
 
-    pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
+    async fn lock_create(&self, name: &str) -> MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        self.create_locks[hasher.finish() as usize % CREATE_LOCKS].lock().await
+    }
+
+    pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        self.ensure_name_available(&pnr_zone.name, &store_type).await?;
+        let _create_lock = self.lock_create(&pnr_zone.name).await;
+        self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
+        if data_seed != DataSeed::Personal {
+            self.ensure_personal_pointer_unused(&pnr_zone.name, &store_type).await?;
+        }
 
         // 1. zone chunk, 2. mutable personal pointer to it, 3. public resolver pointer transferred to it
         let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
@@ -57,10 +82,14 @@ impl PnrService {
         let personal_address = personal_pointer.address.clone()
             .ok_or_else(|| CreateError::InvalidData("personal pointer has no address".to_string()))?;
         command_ids.extend(personal_pointer.command_ids.unwrap_or_default());
+        if data_seed == DataSeed::Personal {
+            info!("Created mutable personal PNR zone [{}] at address [{}]", pnr_zone.name, personal_address);
+            return Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, Some(personal_address.clone()), Some(personal_address)).with_command_ids(command_ids));
+        }
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), personal_address.clone(), None, None, None, Some("pointer".to_string())).with_final(true),
             store_type,
-            DataSeed::Resolver,
+            data_seed,
         ).await?;
         info!("Created mutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
         command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
@@ -68,17 +97,18 @@ impl PnrService {
         Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, Some(personal_address)).with_command_ids(command_ids))
     }
 
-    pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
+    pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
         validate_immutable_addresses(&pnr_zone.records)?;
-        self.ensure_name_available(&pnr_zone.name, &store_type).await?;
+        let _create_lock = self.lock_create(&pnr_zone.name).await;
+        self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
 
         // 1. zone chunk, 2. public resolver pointer frozen on it
         let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
         let resolver_pointer = self.pointer_service.create_pointer(
             Pointer::new(Some(pnr_zone.name.clone()), zone_address, None, None, None, Some("chunk".to_string())).with_final(true),
             store_type,
-            DataSeed::Resolver,
+            data_seed,
         ).await?;
         info!("Created immutable PNR zone [{}] at resolver address [{:?}]", pnr_zone.name, resolver_pointer.address);
         command_ids.extend(resolver_pointer.command_ids.unwrap_or_default());
@@ -86,18 +116,30 @@ impl PnrService {
         Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, None).with_command_ids(command_ids))
     }
 
-    pub async fn update_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
+    pub async fn update_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
         pnr_zone.name = pnr_zone.name.trim().to_string();
 
-        let chain = self.resolve_chain(&name).await?;
+        let chain = self.resolve_chain(&name, data_seed.clone()).await?;
         let personal_address = match chain.personal_address {
-            Some(personal_address) => personal_address,
-            None => return Err(UpdateError::InvalidData("Cannot update an immutable PNR zone".to_string()).into()),
+            Some(personal_address) if !chain.is_final => personal_address,
+            _ => return Err(UpdateError::InvalidData("Cannot update an immutable PNR zone".to_string()).into()),
         };
+        // only the owner of the personal pointer can update it (address must derive from name + personal key),
+        // which is checked before the zone is paid for
+        if personal_address != self.pointer_service.get_named_address(&name, DataSeed::Personal)? {
+            return Err(UpdateError::NotDerivedAddress(format!("PNR zone [{}] is owned by someone else", name)).into());
+        }
+        // a personal name can also be an ordinary pointer, which must not be replaced with a zone
+        if data_seed == DataSeed::Personal && let Err(e) = self.read_zone(&chain.zone_address).await {
+            return Err(match e {
+                PointerError::GetError(GetError::Decode(_)) => UpdateError::InvalidData(
+                    format!("Personal pointer [{}] does not lead to a PNR zone", name)).into(),
+                e => e,
+            });
+        }
 
         let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
-        // only the owner of the personal pointer can update it (address must derive from name + personal key)
         let personal_pointer = self.pointer_service.update_pointer(
             personal_address.clone(),
             Pointer::new(Some(name.clone()), zone_address, None, None, None, Some("chunk".to_string())),
@@ -109,15 +151,11 @@ impl PnrService {
         Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), Some(personal_address)).with_command_ids(command_ids))
     }
 
-    pub async fn get_pnr(&self, name: String) -> Result<PnrZone, PointerError> {
+    pub async fn get_pnr(&self, name: String, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
-        let chain = self.resolve_chain(&name).await?;
+        let chain = self.resolve_chain(&name, data_seed).await?;
 
-        let zone_address = XorName::from_hex(&chain.zone_address)?;
-        let chunk = self.chunk_caching_client.chunk_get_internal(&zone_address).await
-            .map_err(|e| GetError::RecordNotFound(format!("PNR zone chunk [{}] not found: {}", chain.zone_address, e)))?;
-        let mut pnr_zone: PnrZone = serde_json::from_slice(chunk.content.as_ref())
-            .map_err(|e| GetError::Decode(format!("PNR zone chunk [{}] is invalid: {}", chain.zone_address, e)))?;
+        let mut pnr_zone = self.read_zone(&chain.zone_address).await?;
 
         if chain.personal_address.is_none() {
             pnr_zone.records.retain(|key, record| {
@@ -133,23 +171,30 @@ impl PnrService {
         Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), chain.personal_address))
     }
 
-    pub async fn append_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType) -> Result<PnrZone, PointerError> {
+    pub async fn append_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
         pnr_zone.name = pnr_zone.name.trim().to_string();
 
-        let mut existing_pnr_zone = self.get_pnr(name.clone()).await?;
+        let mut existing_pnr_zone = self.get_pnr(name.clone(), data_seed.clone()).await?;
         merge_records(&mut existing_pnr_zone, pnr_zone.records);
 
-        self.update_pnr(name, existing_pnr_zone, store_type).await
+        self.update_pnr(name, existing_pnr_zone, store_type, data_seed).await
     }
 
-    pub async fn update_pnr_record(&self, name: String, record_key: String, record: PnrRecord, store_type: StoreType) -> Result<PnrZone, PointerError> {
+    pub async fn update_pnr_record(&self, name: String, record_key: String, record: PnrRecord, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
 
-        let mut existing_pnr_zone = self.get_pnr(name.clone()).await?;
+        let mut existing_pnr_zone = self.get_pnr(name.clone(), data_seed.clone()).await?;
         merge_records(&mut existing_pnr_zone, [(record_key, record)].into());
 
-        self.update_pnr(name, existing_pnr_zone, store_type).await
+        self.update_pnr(name, existing_pnr_zone, store_type, data_seed).await
+    }
+
+    async fn read_zone(&self, zone_address: &str) -> Result<PnrZone, PointerError> {
+        let chunk = self.chunk_caching_client.chunk_get_internal(&XorName::from_hex(zone_address)?).await
+            .map_err(|e| GetError::RecordNotFound(format!("PNR zone chunk [{}] not found: {}", zone_address, e)))?;
+        Ok(serde_json::from_slice(chunk.content.as_ref())
+            .map_err(|e| GetError::Decode(format!("PNR zone chunk [{}] is invalid: {}", zone_address, e)))?)
     }
 
     /// Writes the zone chunk, and returns its address and the IDs of the commands queued to write it.
@@ -162,36 +207,68 @@ impl PnrService {
         Ok((hex::encode(written.value), crate::service::command_ids(&written.command_ids)))
     }
 
-    /// Names are first-come, first-served: refuse before paying if the resolver pointer exists.
-    /// Zones only kept locally (memory/disk) are not published, so only the cache is checked.
-    async fn ensure_name_available(&self, name: &String, store_type: &StoreType) -> Result<(), PointerError> {
-        let resolver_address = self.pointer_service.get_resolver_address(name)?;
-        if *store_type != StoreType::Network {
-            return match self.pointer_service.get_cached_pointer(resolver_address.clone(), DataSeed::Resolver).await? {
-                Some(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
-                None => Ok(()),
-            };
+    /// Names are first-come, first-served: refuse before paying if the pointer of the name exists.
+    async fn ensure_name_available(&self, name: &str, store_type: &StoreType, data_seed: &DataSeed) -> Result<(), PointerError> {
+        let address = self.pointer_service.get_named_address(name, data_seed.clone())?;
+        if self.pointer_exists(&address, store_type).await? {
+            return Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, address)).into());
         }
-        match self.pointer_service.get_pointer(resolver_address.clone(), DataSeed::Resolver).await {
-            Ok(_) => Err(CreateError::InvalidData(format!("PNR name [{}] is already registered at [{}]", name, resolver_address)).into()),
-            Err(PointerError::GetError(GetError::RecordNotFound(_))) => Ok(()),
+        Ok(())
+    }
+
+    /// The owner has one personal pointer for a name, whatever the namespace. If it is in use already,
+    /// registering the name would lead everyone to what it points to, for good.
+    ///
+    /// Known and accepted: this can miss a pointer that was just created by another AntTP instance with
+    /// the same app seed, if this one looked it up before and still has "not found" cached. The network
+    /// then refuses to create the personal pointer again, but the public pointer is still transferred to
+    /// it, so the zone made by the other instance becomes public. It is rare, so the cache is not bypassed.
+    ///
+    /// `ensure_name_available` has the same gap: an immutable personal zone would then replace the
+    /// pointer made by the other instance, for good, as the network lets its owner finalize it.
+    async fn ensure_personal_pointer_unused(&self, name: &str, store_type: &StoreType) -> Result<(), PointerError> {
+        let address = self.pointer_service.get_named_address(name, DataSeed::Personal)?;
+        if self.pointer_exists(&address, store_type).await? {
+            return Err(CreateError::InvalidData(format!(
+                "PNR name [{}] is already used by your personal pointer [{}]. Registering it here as well would make what that pointer leads to available in this namespace, permanently. Use another name. If that is what you want, or an earlier attempt to register this name did not finish, create a final pointer to it with this name and data seed in the pointer API",
+                name, address)).into());
+        }
+        Ok(())
+    }
+
+    /// Pointers only kept locally (memory/disk) are not published, so only the cache is checked for them.
+    async fn pointer_exists(&self, address: &str, store_type: &StoreType) -> Result<bool, PointerError> {
+        // the address is hex, so the data seed isn't used
+        if *store_type != StoreType::Network {
+            return Ok(self.pointer_service.get_cached_pointer(address.to_string(), DataSeed::Resolver).await?.is_some());
+        }
+        match self.pointer_service.get_pointer(address.to_string(), DataSeed::Resolver).await {
+            Ok(_) => Ok(true),
+            Err(PointerError::GetError(GetError::RecordNotFound(_))) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// Follows the pointers from the public resolver pointer to the zone chunk.
-    async fn resolve_chain(&self, name: &String) -> Result<PnrChain, PointerError> {
-        let resolver_address = self.pointer_service.get_resolver_address(name)?;
+    /// Follows the pointers from the pointer of the name, in the namespace of the data seed, to the zone chunk.
+    async fn resolve_chain(&self, name: &str, data_seed: DataSeed) -> Result<PnrChain, PointerError> {
+        let resolver_address = self.pointer_service.get_named_address(name, data_seed.clone())?;
         let mut at = resolver_address.clone();
         let mut personal_address = None;
         for _ in 0..MAX_POINTER_HOPS {
             let pointer = self.pointer_service.get_pointer(at.clone(), DataSeed::Resolver).await?;
+            let is_final = pointer.is_final.unwrap_or(false);
             match pointer.target_kind.as_deref() {
                 Some("pointer") => {
                     personal_address = Some(pointer.content.clone());
                     at = pointer.content;
                 }
-                Some("chunk") => return Ok(PnrChain { resolver_address, personal_address, zone_address: pointer.content }),
+                Some("chunk") => {
+                    // a personal name has no public pointer, so its own pointer is the owner's
+                    if personal_address.is_none() && data_seed == DataSeed::Personal && !is_final {
+                        personal_address = Some(at);
+                    }
+                    return Ok(PnrChain { resolver_address, personal_address, is_final, zone_address: pointer.content });
+                }
                 other => return Err(GetError::Decode(format!("PNR pointer [{}] has unsupported target kind [{:?}]", at, other)).into()),
             }
         }
@@ -226,7 +303,13 @@ fn zone_error(error: ChunkError) -> CreateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{MockChunkCachingClient, MockPointerCachingClient};
+    use crate::config::anttp_config::AntTpConfig;
     use crate::model::pnr::PnrRecordType;
+    use crate::service::resolver_service::MockResolverService;
+    use crate::service::{get_secret_key, pointer_key_from_name};
+    use ant_core::data::{PointerTarget, PointerTargetKind, FINAL_COUNTER};
+    use clap::Parser;
     use std::collections::HashMap;
 
     #[test]
@@ -273,5 +356,77 @@ mod tests {
         assert!(validate_immutable_addresses(&too_short).is_err());
         let non_hex = HashMap::from([("invalid".to_string(), PnrRecord::new("g".repeat(64), PnrRecordType::A, 60))]);
         assert!(validate_immutable_addresses(&non_hex).is_err());
+    }
+
+    const TARGET: [u8; 32] = [7; 32];
+
+    fn config(app_seed: &str) -> AntTpConfig {
+        AntTpConfig::try_parse_from(&["anttp", "--app-private-seed", app_seed]).unwrap()
+    }
+
+    /// A service that knows `pointers`. Its mocks panic on any write, so nothing can be paid for.
+    fn read_only_service(config: &AntTpConfig, pointers: Vec<ant_core::data::Pointer>) -> PnrService {
+        let mut pointer_client = MockPointerCachingClient::default();
+        pointer_client.expect_pointer_get().returning(move |address| pointers.iter()
+            .find(|pointer| pointer.address() == *address).cloned()
+            .ok_or_else(|| GetError::RecordNotFound("none".to_string()).into()));
+        let mut resolver_service = MockResolverService::default();
+        resolver_service.expect_is_immutable_address().returning(|address| address.len() == 64);
+        PnrService::new(MockChunkCachingClient::default(),
+            Data::new(PointerService::new(pointer_client, config.clone(), resolver_service)))
+    }
+
+    fn pointer(config: &AntTpConfig, seed: DataSeed, kind: PointerTargetKind, target: XorName, is_final: bool) -> ant_core::data::Pointer {
+        let (owner, secret_key) = pointer_key_from_name(&get_secret_key(config, seed).unwrap(), "mycat");
+        let counter = if is_final { FINAL_COUNTER } else { 0 };
+        ant_core::data::Pointer::sign(&secret_key, &owner, counter, PointerTarget::new(kind, target)).unwrap()
+    }
+
+    fn zone() -> PnrZone {
+        PnrZone::new("mycat".to_string(), HashMap::new(), None, None)
+    }
+
+    #[tokio::test]
+    async fn test_zone_of_another_app_seed_is_refused_before_writing() {
+        let seed = DataSeed::Custom("my-recipes".to_string());
+        let (creator, other) = (config("the seed of the creator"), config("the seed of another"));
+        let owned = pointer(&creator, DataSeed::Personal, PointerTargetKind::Chunk, XorName::from(TARGET), false);
+        let public = pointer(&creator, seed.clone(), PointerTargetKind::Pointer, owned.address(), true);
+        let service = read_only_service(&other, vec![owned.clone(), public.clone()]);
+
+        // the same name and seed lead to the same zone on both
+        let chain = service.resolve_chain("mycat", seed.clone()).await.unwrap();
+        assert_eq!(chain.resolver_address, hex::encode(public.address()));
+        assert_eq!(chain.personal_address, Some(hex::encode(owned.address())));
+
+        let updated = service.update_pnr("mycat".to_string(), zone(), StoreType::Network, seed.clone()).await;
+        assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::NotDerivedAddress(_)))));
+        let claimed = service.create_mutable_pnr(zone(), StoreType::Network, seed).await;
+        assert!(matches!(claimed, Err(PointerError::CreateError(CreateError::InvalidData(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_name_of_a_personal_pointer_is_refused_before_writing() {
+        let config = config("the seed of the creator");
+        let personal = pointer(&config, DataSeed::Personal, PointerTargetKind::Chunk, XorName::from(TARGET), false);
+        let service = read_only_service(&config, vec![personal]);
+        for seed in [DataSeed::Resolver, DataSeed::Custom("my-recipes".to_string()), DataSeed::Personal] {
+            let created = service.create_mutable_pnr(zone(), StoreType::Network, seed.clone()).await;
+            assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))), "{:?}", seed);
+        }
+        let created = service.create_immutable_pnr(zone(), StoreType::Network, DataSeed::Personal).await;
+        assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_zone_with_a_final_personal_pointer_is_refused_before_writing() {
+        let config = config("the seed of the creator");
+        let personal = pointer(&config, DataSeed::Personal, PointerTargetKind::Chunk, XorName::from(TARGET), true);
+        let public = pointer(&config, DataSeed::Resolver, PointerTargetKind::Pointer, personal.address(), true);
+        let service = read_only_service(&config, vec![personal, public]);
+        for seed in [DataSeed::Personal, DataSeed::Resolver] {
+            let updated = service.update_pnr("mycat".to_string(), zone(), StoreType::Network, seed.clone()).await;
+            assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::InvalidData(_)))), "{:?}", seed);
+        }
     }
 }

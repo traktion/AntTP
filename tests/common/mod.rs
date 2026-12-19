@@ -24,6 +24,8 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use anttp::grpc::command_handler::command_proto::command_service_client::CommandServiceClient;
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::pointer_handler::pointer_proto::pointer_service_client::PointerServiceClient;
+#[cfg(not(grpc_disabled))]
+use anttp::grpc::pnr_handler::pnr_proto::pnr_service_client::PnrServiceClient;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -156,6 +158,12 @@ pub async fn grpc_command_client(server: &TestServer) -> CommandServiceClient<to
 #[cfg(not(grpc_disabled))]
 pub async fn grpc_pointer_client(server: &TestServer) -> PointerServiceClient<tonic::transport::Channel> {
     PointerServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
+}
+
+/// gRPC client for the PNR service.
+#[cfg(not(grpc_disabled))]
+pub async fn grpc_pnr_client(server: &TestServer) -> PnrServiceClient<tonic::transport::Channel> {
+    PnrServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
 }
 
 impl Api {

@@ -456,6 +456,7 @@ mod tests {
             is_allowed: true,
             archive: None,
             ttl: 0,
+            text: None,
         };
 
         let result = service.get_data(&req, &resolved_address).await;

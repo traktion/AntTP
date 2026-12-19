@@ -1,0 +1,79 @@
+As a PNR API consumer
+I want to store text directly in a PNR zone with TXT records
+So that small pieces of data are quicker to read and cheaper to write
+
+## Background
+
+A PNR record can only hold an address today. To keep a small piece of data under a name, it must be uploaded separately, then a record pointed to it. With the text in the zone itself:
+
+- **Reading** needs the zone chunk only, not the zone and then the content.
+- **Writing** pays for the new zone chunk only, not the zone and a chunk for the content.
+
+DNS does the same with its TXT records.
+
+Given a PNR zone is created or updated
+When a record has the type `TXT`
+Then it holds its value in a `text` field, instead of an `address`
+
+Given a `TXT` record was stored in a zone
+When the zone is retrieved
+Then the record has the same text
+
+Given a record is needed, but not the rest of the zone
+When `GET /pnr/{name}/{record}` is requested
+Then only that record is returned, or a 404 if there isn't one
+And gRPC and MCP can do the same
+
+Given a `TXT` record has an `address`, or no `text`
+When it is created or updated
+Then it is refused with a 400
+
+Given an `A` or `X` record has `text`, or no `address`
+When it is created or updated
+Then it is refused with a 400
+
+Given the zone would be larger than a chunk (4 MiB) with its records
+When it is created or updated
+Then it is refused with a 413 before anything is paid for
+And the existing zone is not changed
+
+Given a zone has a `TXT` record
+When a host with its name is requested (e.g. `record.name`)
+Then the record is ignored, so it is not used as an address
+
+Given an immutable zone has a `TXT` record
+When it is created or retrieved
+Then the record is kept, though it has no immutable address to check
+
+## Notes
+
+- The limit is for the whole zone as JSON, including names, other records and escaping, not for each record.
+- A zone holds one record for each name, so a `TXT` record replaces an `A` or `X` record with the same name. DNS allows both.
+- Each update writes the whole zone again, so this suits small data that is read more than it is written. Larger content should be uploaded as public data.
+- An update reads the zone, changes it and writes it back. Make sure that two updates to the same zone at once don't lose one of them.
+- The text is public, as the rest of the zone is. It is UTF-8, so binary data has to be encoded, e.g. as base64.
+- AntTP versions before this can't read a zone that has a `TXT` record.
+- `resolve_map` in `src/service/pointer_name_resolver.rs` ignores the record type today, and `validate_immutable_addresses` in `src/service/mod.rs` expects every record to have an address.
+- Add HTTP integration tests in `tests/http`, and update `docs/data_types/pnr.md` and `proto/pnr.proto`.
+- Include the spec file for this issue, and bump the patch version.
+
+Amendments
+
+Given a zone has a `TXT` record
+When a host with its name is requested (e.g. `http://record.name/`, or `http://name/` for the default record)
+Then its text is served, as an `A` record serves the content at its address
+And the type is always `text/plain; charset=utf-8` with `nosniff`, so that a browser doesn't run it as HTML
+And this replaces the criterion that the record is ignored. It is still never used as an address, so resolving the name to an address, or requesting a path under it, returns a 404
+
+Given the `X` record type did the same as `A`, and is not a DNS type
+When records are created, updated or read
+Then `A` and `TXT` are the only types, and any other is refused with a 400
+And this is a breaking change: a zone with an `X` record can't be read any more
+
+Given a `TXT` record has an empty `text`
+When it is created or updated
+Then it is accepted, as an empty text is still a value
+
+Given a zone is larger than the default request limits (2 MiB for JSON, 4 MiB for gRPC)
+When it is created or updated
+Then requests of up to 10 MiB are read, so that the size of the zone itself decides if it is refused

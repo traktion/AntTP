@@ -28,7 +28,7 @@ An immutable zone skips the personal pointer:
 
 `Public Resolver Pointer (final) ⇒ PNR Zone (chunk)`
 
-The public pointer is frozen on the zone chunk, so the zone can never change. All records in an immutable zone must be immutable XOR addresses (64-character hex strings).
+The public pointer is frozen on the zone chunk, so the zone can never change. Each `A` record in an immutable zone must have an immutable XOR address (64-character hex string).
 
 ### Namespaces
 
@@ -89,13 +89,35 @@ A zone holds a map of records, keyed by sub-name. The empty key (`""`) is the re
 {
   "name": "mysite",
   "records": {
-    "": { "address": "<xor address>", "record_type": "X", "ttl": 60 },
-    "blog": { "address": "<xor address>", "record_type": "X", "ttl": 60 }
+    "": { "address": "<xor address>", "record_type": "A", "ttl": 60 },
+    "blog": { "address": "<xor address>", "record_type": "A", "ttl": 60 },
+    "note": { "text": "Back on Monday", "record_type": "TXT", "ttl": 60 }
   }
 }
 ```
 
-With this zone, `mysite` resolves to the first address and `blog.mysite` to the second. The `ttl` (seconds) controls how long AntTP caches the resolved pointers.
+With this zone, `mysite` resolves to the first address and `blog.mysite` to the second, while `note.mysite` is a text. The `ttl` (seconds) controls how long AntTP caches the resolved pointers.
+
+| `record_type` | Holds | `http://` request for its name |
+|---|---|---|
+| `A` | `address`: an archive, file or chunk, or another name | Serves what is at the address |
+| `TXT` | `text`: UTF-8 text, which can be empty | Serves the text, always as `text/plain` |
+
+A record with a missing or wrong field for its type, or with any other type, is refused with a `400`.
+
+#### TXT Records
+
+A `TXT` record stores a small text in the zone itself, so there is nothing else to upload or download:
+
+*   The zone, including names, other records and JSON escaping, must fit in a chunk (4 MiB). A larger one is refused with a `413` before anything is paid for.
+*   Every update writes the whole zone again, so `TXT` records suit small texts that are read more than they are written. Upload larger content as public data.
+*   The text is public, as the rest of the zone is. Encode binary data, e.g. as base64.
+*   A zone has one record for each name, so a `TXT` record replaces an `A` record with the same name. DNS allows both.
+*   A text has no address, so `v1.rest.api/resolve/{name}` returns a `404` for its name, as does a path under it (e.g. `http://note.mysite/page`).
+
+Use `GET v1.rest.api/pnr/{name}/{record}` to read one record as JSON.
+
+> **Breaking change in 0.27.28:** the `X` record type was removed, as it did the same as `A`. AntTP can't read a zone with an `X` record any more. Replace all of its records with `PUT v1.rest.api/pnr/{name}`, using `A` instead. This is not possible for an immutable zone, nor for a zone in the `personal` namespace. Versions before 0.27.28 can't read a zone with a `TXT` record.
 
 Names ending in a common public suffix are split DNS-style, so `blog.mysite.com` is the `blog` record in the `mysite.com` zone.
 

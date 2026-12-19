@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use rmcp::schemars;
+use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -29,22 +31,51 @@ impl PnrZone {
     }
 }
 
+/// An `A` record has an `address`, and a `TXT` record has a `text` instead.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct PnrRecord {
-    pub address: String,
+    /// What an `A` record leads to: the address of an archive, file or chunk, or another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Text of a `TXT` record, which is stored in the zone itself. It can be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub record_type: PnrRecordType,
     pub ttl: u64,
 }
 
-impl PnrRecord {
-    pub fn new(address: String, record_type: PnrRecordType, ttl: u64) -> Self {
-        Self { address, record_type, ttl }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema)]
+pub enum PnrRecordType {
+    A, TXT
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub enum PnrRecordType {
-    A, X
+/// What a valid record holds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PnrRecordContent<'a> {
+    Address(&'a str),
+    Text(&'a str),
+}
+
+impl PnrRecord {
+    pub fn a(address: String, ttl: u64) -> Self {
+        Self { address: Some(address), text: None, record_type: PnrRecordType::A, ttl }
+    }
+
+    pub fn txt(text: String, ttl: u64) -> Self {
+        Self { address: None, text: Some(text), record_type: PnrRecordType::TXT, ttl }
+    }
+
+    /// The content for the type of the record, or why the record is invalid.
+    pub fn content(&self) -> Result<PnrRecordContent<'_>, &'static str> {
+        match (self.record_type, &self.address, &self.text) {
+            (PnrRecordType::A, Some(address), None) if !address.trim().is_empty() => Ok(PnrRecordContent::Address(address)),
+            (PnrRecordType::A, _, Some(_)) => Err("an A record can't have text"),
+            (PnrRecordType::A, _, None) => Err("an A record needs an address"),
+            (PnrRecordType::TXT, None, Some(text)) => Ok(PnrRecordContent::Text(text)),
+            (PnrRecordType::TXT, Some(_), _) => Err("a TXT record can't have an address"),
+            (PnrRecordType::TXT, None, None) => Err("a TXT record needs text"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -61,5 +92,42 @@ mod tests {
 
         let returned = serde_json::to_value(request.with_command_ids(vec!["2".to_string()])).unwrap();
         assert_eq!(returned["command_ids"], serde_json::json!(["2"]));
+    }
+
+    fn record(json: &str) -> PnrRecord {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn test_content_matches_the_record_type() {
+        assert_eq!(record(r#"{"record_type": "A", "ttl": 1, "address": "ab"}"#).content(), Ok(PnrRecordContent::Address("ab")));
+        assert_eq!(record(r#"{"record_type": "TXT", "ttl": 1, "text": "hi"}"#).content(), Ok(PnrRecordContent::Text("hi")));
+        assert_eq!(record(r#"{"record_type": "TXT", "ttl": 1, "text": ""}"#).content(), Ok(PnrRecordContent::Text("")));
+        for invalid in [
+            r#"{"record_type": "A", "ttl": 1}"#,
+            r#"{"record_type": "A", "ttl": 1, "address": " "}"#,
+            r#"{"record_type": "A", "ttl": 1, "text": "hi"}"#,
+            r#"{"record_type": "A", "ttl": 1, "address": "ab", "text": "hi"}"#,
+            r#"{"record_type": "TXT", "ttl": 1}"#,
+            r#"{"record_type": "TXT", "ttl": 1, "text": null}"#,
+            r#"{"record_type": "TXT", "ttl": 1, "address": "ab"}"#,
+            r#"{"record_type": "TXT", "ttl": 1, "address": "ab", "text": "hi"}"#,
+        ] {
+            assert!(record(invalid).content().is_err(), "{}", invalid);
+        }
+    }
+
+    #[test]
+    fn test_unknown_record_types_are_refused() {
+        for record_type in ["X", "a", "txt", "MX", ""] {
+            let json = format!(r#"{{"record_type": "{}", "ttl": 1, "address": "ab"}}"#, record_type);
+            assert!(serde_json::from_str::<PnrRecord>(&json).is_err(), "{}", record_type);
+        }
+    }
+
+    #[test]
+    fn test_unused_field_is_not_stored() {
+        let json = serde_json::to_string(&[PnrRecord::a("ab".to_string(), 1), PnrRecord::txt("a \"b\"\n\u{e9}".to_string(), 2)]).unwrap();
+        assert_eq!(json, r#"[{"address":"ab","record_type":"A","ttl":1},{"text":"a \"b\"\né","record_type":"TXT","ttl":2}]"#);
     }
 }

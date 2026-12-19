@@ -7,6 +7,7 @@ service PnrService {
   rpc UpdatePnr(UpdatePnrRequest) returns (PnrResponse);
   rpc UpdatePnrRecord(UpdatePnrRecordRequest) returns (PnrResponse);
   rpc GetPnr(GetPnrRequest) returns (PnrResponse);
+  rpc GetPnrRecord(GetPnrRecordRequest) returns (PnrRecordResponse);
 }
 
 message PnrZone {
@@ -19,14 +20,21 @@ message PnrZone {
 }
 
 message PnrRecord {
-  string address = 2;
+  // Only for an A record, which needs it.
+  optional string address = 2;
   PnrRecordType record_type = 3;
   uint64 ttl = 4;
+  // Only for a TXT record, which needs it. It can be empty.
+  optional string text = 5;
 }
 
 enum PnrRecordType {
+  // Was X, which did the same as A.
+  reserved 1;
+  reserved "X";
+
   A = 0;
-  X = 1;
+  TXT = 2;
 }
 
 message CreatePnrRequest {
@@ -58,6 +66,18 @@ message GetPnrRequest {
   string name = 1;
   // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
   optional string data_seed = 2;
+}
+
+message GetPnrRecordRequest {
+  string name = 1;
+  // Empty for the record of the bare name.
+  string record = 2;
+  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  optional string data_seed = 3;
+}
+
+message PnrRecordResponse {
+  PnrRecord pnr_record = 1;
 }
 
 message PnrResponse {

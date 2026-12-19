@@ -110,7 +110,7 @@ mod pointer {
 #[cfg(not(grpc_disabled))]
 mod pnr {
     use anttp::grpc::pnr_handler::pnr_proto::{
-        CreatePnrRequest, GetPnrRequest, PnrRecord, PnrZone, UpdatePnrRecordRequest, UpdatePnrRequest,
+        CreatePnrRequest, GetPnrRecordRequest, GetPnrRequest, PnrRecord, PnrRecordType, PnrZone, UpdatePnrRecordRequest, UpdatePnrRequest,
     };
     use crate::common::{grpc_pnr_client, unique_name};
     use crate::server;
@@ -123,7 +123,7 @@ mod pnr {
             let data_seed = seed.map(str::to_string);
             let name = unique_name("grpc-pnr");
             let pnr_zone = Some(PnrZone { name: name.clone(), ..Default::default() });
-            let record = PnrRecord { address: "ab".repeat(32), ttl: 60, ..Default::default() };
+            let record = PnrRecord { address: Some("ab".repeat(32)), ttl: 60, ..Default::default() };
             let created = client.create_pnr(CreatePnrRequest {
                 pnr_zone: pnr_zone.clone(), store_type: store_type.clone(), is_immutable: false, data_seed: data_seed.clone(),
             }).await.unwrap().into_inner().pnr_zone.unwrap();
@@ -144,5 +144,45 @@ mod pnr {
 
         let spaced = GetPnrRequest { name: "any".to_string(), data_seed: Some("personal ".to_string()) };
         assert_eq!(client.get_pnr(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn text_records() {
+        let mut client = grpc_pnr_client(server()).await;
+        let name = unique_name("grpc-text");
+        // over the 4 MiB that messages are limited to by default, but not once it is refused as a zone
+        let record = |text: String| PnrRecord { text: Some(text), record_type: PnrRecordType::Txt.into(), ttl: 60, ..Default::default() };
+        let create = |record: PnrRecord| CreatePnrRequest {
+            pnr_zone: Some(PnrZone { name: name.clone(), records: [("".to_string(), record)].into(), ..Default::default() }),
+            store_type: Some("memory".to_string()), ..Default::default()
+        };
+        let large = client.create_pnr(create(record("a".repeat(5 * 1024 * 1024)))).await.unwrap_err();
+        assert_eq!(large.code(), tonic::Code::ResourceExhausted);
+        assert!(large.message().contains("PNR zone"), "{}", large.message());
+
+        client.create_pnr(create(record("hello".to_string()))).await.unwrap();
+        let update = |record: PnrRecord| UpdatePnrRecordRequest {
+            name: name.clone(), record: "empty".to_string(), pnr_record: Some(record), store_type: Some("memory".to_string()), data_seed: None,
+        };
+        client.update_pnr_record(update(record(String::new()))).await.unwrap();
+        for (key, text) in [("", "hello"), ("empty", "")] {
+            let request = GetPnrRecordRequest { name: name.clone(), record: key.to_string(), data_seed: None };
+            let fetched = client.get_pnr_record(request).await.unwrap().into_inner().pnr_record.unwrap();
+            assert_eq!(fetched, record(text.to_string()));
+        }
+        let missing = GetPnrRecordRequest { name: name.clone(), record: "missing".to_string(), data_seed: None };
+        assert_eq!(client.get_pnr_record(missing).await.unwrap_err().code(), tonic::Code::NotFound);
+
+        // 1 was the X type
+        let address = Some("ab".repeat(32));
+        for invalid in [
+            PnrRecord { record_type: 1, address: address.clone(), ..Default::default() },
+            PnrRecord { record_type: 99, address: address.clone(), ..Default::default() },
+            PnrRecord { record_type: PnrRecordType::Txt.into(), ..Default::default() },
+            PnrRecord { address, ..record("hello".to_string()) },
+            PnrRecord::default(),
+        ] {
+            assert_eq!(client.update_pnr_record(update(invalid.clone())).await.unwrap_err().code(), tonic::Code::InvalidArgument, "{:?}", invalid);
+        }
     }
 }

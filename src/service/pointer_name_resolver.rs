@@ -6,7 +6,7 @@ use once_cell::sync::Lazy;
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
-use crate::model::pnr::PnrZone;
+use crate::model::pnr::{PnrRecordContent, PnrZone};
 use crate::service::{pointer_key_from_name, validate_immutable_address};
 use mockall::mock;
 use mockall_double::double;
@@ -85,14 +85,28 @@ static PUBLIC_SUFFIX_LIST: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     s
 });
 
+/// What a name leads to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedContent {
+    /// From an `A` record, or the pointer target of a name that has no zone record.
+    Address(String),
+    /// From a `TXT` record.
+    Text(String),
+}
+
+#[derive(Debug)]
 pub struct ResolvedRecord {
-    pub address: String,
+    pub content: ResolvedContent,
     pub ttl: u64,
 }
 
 impl ResolvedRecord {
-    pub fn new(address: String, ttl: u64) -> Self {
-        Self { address, ttl }
+    pub fn address(address: String, ttl: u64) -> Self {
+        Self { content: ResolvedContent::Address(address), ttl }
+    }
+
+    pub fn text(text: String, ttl: u64) -> Self {
+        Self { content: ResolvedContent::Text(text), ttl }
     }
 }
 
@@ -190,18 +204,23 @@ impl PointerNameResolver {
 
         let chain = self.resolve_chain(resolver_address).await?;
         let resolved_record = match self.resolve_map(&chain.zone_address, &sub_name).await {
-            Some(resolved_record) => {
+            Some(Ok(resolved_record)) => {
                 // use resolved record TTL to update TTLs for cache
                 for pointer_address in &chain.pointer_addresses {
                     let _ = self.pointer_caching_client.pointer_update_ttl(pointer_address, resolved_record.ttl).await;
                 }
                 resolved_record
             }
+            Some(Err(e)) => {
+                warn!("Ignoring invalid record for [{}]: {}", name, e);
+                return None;
+            }
             // no zone record: a bare name resolves to the pointer target itself
-            None if sub_name.is_empty() => ResolvedRecord::new(hex::encode(chain.zone_address), self.ttl_default),
+            None if sub_name.is_empty() => ResolvedRecord::address(hex::encode(chain.zone_address), self.ttl_default),
             None => return None,
         };
-        if chain.is_immutable && let Err(e) = validate_immutable_address(&resolved_record.address) {
+        if chain.is_immutable && let ResolvedContent::Address(address) = &resolved_record.content
+            && let Err(e) = validate_immutable_address(address) {
             warn!("Ignoring invalid immutable address for record in immutable PNR zone '{}': {}", name, e);
             return None;
         }
@@ -245,7 +264,8 @@ impl PointerNameResolver {
         None
     }
 
-    async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<ResolvedRecord> {
+    /// The record of the sub-name, or why it is invalid. `None` if there is no such record or zone.
+    async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<Result<ResolvedRecord, &'static str>> {
         match self.chunk_caching_client.chunk_get_internal(zone_address).await {
             Ok(chunk) => match serde_json::from_slice::<PnrZone>(&chunk.content) {
                 Ok(pnr_zone) => {
@@ -253,7 +273,10 @@ impl PointerNameResolver {
                     match pnr_zone.records.get(sub_name) {
                         Some(pnr_record) => {
                             debug!("found PNR record for sub_name: '{}'", sub_name);
-                            Some(ResolvedRecord::new(pnr_record.address.to_string(), pnr_record.ttl))
+                            Some(pnr_record.content().map(|content| match content {
+                                PnrRecordContent::Address(address) => ResolvedRecord::address(address.to_string(), pnr_record.ttl),
+                                PnrRecordContent::Text(text) => ResolvedRecord::text(text.to_string(), pnr_record.ttl),
+                            }))
                         }
                         None => {
                             debug!("no PNR record found for sub_name: '{}'", sub_name);
@@ -281,12 +304,16 @@ mod tests {
     use crate::error::chunk_error::ChunkError;
     use crate::error::pointer_error::PointerError;
     use crate::error::GetError;
-    use crate::model::pnr::{PnrRecord, PnrRecordType};
+    use crate::model::pnr::PnrRecord;
     use ant_core::data::{ml_dsa_65, pointer_address, DataChunk, MlDsaPublicKey, Pointer, PointerTarget, FINAL_COUNTER};
     use bytes::Bytes;
     use std::collections::HashMap;
 
     const RECORD_ADDRESS: &str = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
+
+    fn address(address: &str) -> ResolvedContent {
+        ResolvedContent::Address(address.to_string())
+    }
 
     fn resolver_key() -> MlDsaSecretKey {
         ml_dsa_65().generate_keypair_from_seed(&[3u8; 32]).1
@@ -376,16 +403,16 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_mutable_zone_default_and_sub_name() {
         let chunk = zone_chunk(HashMap::from([
-            ("".to_string(), PnrRecord::new(RECORD_ADDRESS.to_string(), PnrRecordType::X, 120)),
-            ("www".to_string(), PnrRecord::new("not-immutable-is-ok-when-mutable".to_string(), PnrRecordType::A, 30)),
+            ("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 120)),
+            ("www".to_string(), PnrRecord::a("not-immutable-is-ok-when-mutable".to_string(), 30)),
         ]));
         let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
 
         let default = resolver.resolve(&"zone".to_string()).await.unwrap();
-        assert_eq!(default.address, RECORD_ADDRESS);
+        assert_eq!(default.content, address(RECORD_ADDRESS));
         assert_eq!(default.ttl, 120);
         let sub = resolver.resolve(&"www.zone".to_string()).await.unwrap();
-        assert_eq!(sub.address, "not-immutable-is-ok-when-mutable");
+        assert_eq!(sub.content, address("not-immutable-is-ok-when-mutable"));
         assert_eq!(sub.ttl, 30);
         assert!(resolver.resolve(&"missing.zone".to_string()).await.is_none());
     }
@@ -393,14 +420,32 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_immutable_zone() {
         let chunk = zone_chunk(HashMap::from([
-            ("".to_string(), PnrRecord::new(RECORD_ADDRESS.to_string(), PnrRecordType::X, 60)),
-            ("bad".to_string(), PnrRecord::new("short".to_string(), PnrRecordType::X, 60)),
+            ("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60)),
+            ("bad".to_string(), PnrRecord::a("short".to_string(), 60)),
         ]));
         let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk));
 
-        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().address, RECORD_ADDRESS);
+        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
         // immutable zones may only point at immutable addresses
         assert!(resolver.resolve(&"bad.zone".to_string()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_text_in_mutable_and_immutable_zones() {
+        let invalid = PnrRecord { address: None, ..PnrRecord::a("".to_string(), 60) };
+        let records = |default: PnrRecord| HashMap::from([("".to_string(), default), ("empty".to_string(), PnrRecord::txt("".to_string(), 30))]);
+        for zone in [mutable_zone, immutable_zone] {
+            let chunk = zone_chunk(records(PnrRecord::txt("hello".to_string(), 120)));
+            let text = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
+            let default = text.resolve(&"zone".to_string()).await.unwrap();
+            assert_eq!((default.content, default.ttl), (ResolvedContent::Text("hello".to_string()), 120));
+            assert_eq!(text.resolve(&"empty.zone".to_string()).await.unwrap().content, ResolvedContent::Text("".to_string()));
+
+            // an invalid record is not served as the zone itself
+            let chunk = zone_chunk(records(invalid.clone()));
+            let resolver = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
+            assert!(resolver.resolve(&"zone".to_string()).await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -409,7 +454,7 @@ mod tests {
         let chunk = DataChunk::from_content(Bytes::from_static(b"not a pnr zone"));
         let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk.clone()));
 
-        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().address, hex::encode(chunk.address));
+        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(&hex::encode(chunk.address)));
         assert!(resolver.resolve(&"www.zone".to_string()).await.is_none());
     }
 

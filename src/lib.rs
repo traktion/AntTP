@@ -140,6 +140,7 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         pnr_controller::post_immutable_pnr,
         pnr_controller::put_pnr,
         pnr_controller::put_pnr_record,
+        pnr_controller::get_pnr_record,
         pnr_controller::patch_pnr,
         resolver_controller::resolve,
         crypto_controller::post_verify,
@@ -166,7 +167,7 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/chunk/{address}", web::get().to(chunk_controller::get_chunk))
         .route("/binary/chunk/{address}", web::get().to(chunk_controller::get_chunk_binary))
         .route("/pointer/{address}", web::get().to(pointer_controller::get_pointer))
-        .route("/pnr/{name}", web::get().to(pnr_controller::get_pnr))
+        .service(pnr_scope(is_upload_enabled))
         .route("/binary/public_data/{address}", web::get().to(public_data_controller::get_public_data))
         .route("/command", web::get().to(command_controller::get_commands))
         .route("/command/{id}", web::get().to(command_controller::get_command))
@@ -195,11 +196,26 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/archive/{address}", web::post().to(archive_controller::push_archive))
         .route("/public_data/{address}", web::post().to(public_data_controller::push_public_data))
         .route("/binary/public_data", web::post().to(public_data_controller::post_public_data))
-        .route("/pnr/mutable", web::post().to(pnr_controller::post_mutable_pnr))
-        .route("/pnr/immutable", web::post().to(pnr_controller::post_immutable_pnr))
-        .route("/pnr/{name}", web::put().to(pnr_controller::put_pnr))
-        .route("/pnr/{name}", web::patch().to(pnr_controller::patch_pnr))
-        .route("/pnr/{name}/{record}", web::put().to(pnr_controller::put_pnr_record))
+}
+
+/// Largest request for a PNR zone. It leaves room for a zone that fills a chunk (4 MiB) to be sent with
+/// more whitespace or escaping than it is stored with. The size of the zone itself is checked later.
+const PNR_REQUEST_LIMIT: usize = 10 * 1024 * 1024;
+
+fn pnr_scope(is_upload_enabled: bool) -> Scope {
+    let scope = web::scope("/pnr")
+        .app_data(web::JsonConfig::default().limit(PNR_REQUEST_LIMIT))
+        .route("/{name}", web::get().to(pnr_controller::get_pnr))
+        .route("/{name}/{record}", web::get().to(pnr_controller::get_pnr_record));
+    if !is_upload_enabled {
+        return scope;
+    }
+    scope
+        .route("/mutable", web::post().to(pnr_controller::post_mutable_pnr))
+        .route("/immutable", web::post().to(pnr_controller::post_immutable_pnr))
+        .route("/{name}", web::put().to(pnr_controller::put_pnr))
+        .route("/{name}", web::patch().to(pnr_controller::patch_pnr))
+        .route("/{name}/{record}", web::put().to(pnr_controller::put_pnr_record))
 }
 
 /// How long a devnet has to answer at startup.
@@ -350,7 +366,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(PointerServiceServer::new(pointer_handler))
                 .add_service(ChunkServiceServer::new(chunk_handler))
                 .add_service(CommandServiceServer::new(command_handler))
-                .add_service(PnrServiceServer::new(pnr_handler))
+                .add_service(PnrServiceServer::new(pnr_handler).max_decoding_message_size(PNR_REQUEST_LIMIT))
                 .add_service(PublicServiceServer::new(public_data_handler))
                 .add_service(ArchiveServiceServer::new(archive_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))

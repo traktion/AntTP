@@ -11,7 +11,7 @@ pub mod pnr_proto {
 
 use pnr_proto::pnr_service_server::PnrService as PnrServiceTrait;
 pub use pnr_proto::pnr_service_server::PnrServiceServer;
-use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest};
+use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest, GetPnrRecordRequest, PnrRecordResponse};
 
 pub struct PnrHandler {
     pnr_service: Data<PnrService>,
@@ -27,7 +27,7 @@ impl From<PnrRecordType> for ServicePnrRecordType {
     fn from(t: PnrRecordType) -> Self {
         match t {
             PnrRecordType::A => ServicePnrRecordType::A,
-            PnrRecordType::X => ServicePnrRecordType::X,
+            PnrRecordType::Txt => ServicePnrRecordType::TXT,
         }
     }
 }
@@ -36,18 +36,18 @@ impl From<ServicePnrRecordType> for PnrRecordType {
     fn from(t: ServicePnrRecordType) -> Self {
         match t {
             ServicePnrRecordType::A => PnrRecordType::A,
-            ServicePnrRecordType::X => PnrRecordType::X,
+            ServicePnrRecordType::TXT => PnrRecordType::Txt,
         }
     }
 }
 
-impl From<PnrRecord> for ServicePnrRecord {
-    fn from(r: PnrRecord) -> Self {
-        ServicePnrRecord {
-            address: r.address,
-            record_type: ServicePnrRecordType::from(PnrRecordType::try_from(r.record_type).unwrap_or(PnrRecordType::A)),
-            ttl: r.ttl,
-        }
+impl TryFrom<PnrRecord> for ServicePnrRecord {
+    type Error = Status;
+
+    fn try_from(r: PnrRecord) -> Result<Self, Status> {
+        let record_type = PnrRecordType::try_from(r.record_type)
+            .map_err(|_| Status::invalid_argument(format!("Unknown PNR record type [{}]", r.record_type)))?;
+        Ok(ServicePnrRecord { address: r.address, text: r.text, record_type: record_type.into(), ttl: r.ttl })
     }
 }
 
@@ -55,22 +55,25 @@ impl From<ServicePnrRecord> for PnrRecord {
     fn from(r: ServicePnrRecord) -> Self {
         PnrRecord {
             address: r.address,
+            text: r.text,
             record_type: PnrRecordType::from(r.record_type) as i32,
             ttl: r.ttl,
         }
     }
 }
 
-impl From<PnrZone> for ServicePnrZone {
-    fn from(z: PnrZone) -> Self {
-        ServicePnrZone {
+impl TryFrom<PnrZone> for ServicePnrZone {
+    type Error = Status;
+
+    fn try_from(z: PnrZone) -> Result<Self, Status> {
+        Ok(ServicePnrZone {
             name: z.name,
-            records: z.records.into_iter().map(|(k, v)| (k, ServicePnrRecord::from(v))).collect(),
+            records: z.records.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<_, Status>>()?,
             resolver_address: z.resolver_address,
             personal_address: z.personal_address,
             // only returned
             command_ids: None,
-        }
+        })
     }
 }
 
@@ -101,13 +104,13 @@ impl PnrServiceTrait for PnrHandler {
 
         let result = if req.is_immutable {
             self.pnr_service.create_immutable_pnr(
-                ServicePnrZone::from(pnr_zone),
+                ServicePnrZone::try_from(pnr_zone)?,
                 StoreType::from(req.store_type.unwrap_or_default()),
                 data_seed,
             ).await?
         } else {
             self.pnr_service.create_mutable_pnr(
-                ServicePnrZone::from(pnr_zone),
+                ServicePnrZone::try_from(pnr_zone)?,
                 StoreType::from(req.store_type.unwrap_or_default()),
                 data_seed,
             ).await?
@@ -128,7 +131,7 @@ impl PnrServiceTrait for PnrHandler {
 
         let result = self.pnr_service.update_pnr(
             req.name,
-            ServicePnrZone::from(pnr_zone),
+            ServicePnrZone::try_from(pnr_zone)?,
             StoreType::from(req.store_type.unwrap_or_default()),
             data_seed,
         ).await?;
@@ -162,13 +165,26 @@ impl PnrServiceTrait for PnrHandler {
         let result = self.pnr_service.update_pnr_record(
             req.name,
             req.record,
-            ServicePnrRecord::from(pnr_record),
+            ServicePnrRecord::try_from(pnr_record)?,
             StoreType::from(req.store_type.unwrap_or_default()),
             data_seed,
         ).await?;
 
         Ok(Response::new(PnrResponse {
             pnr_zone: Some(PnrZone::from(result)),
+        }))
+    }
+
+    async fn get_pnr_record(
+        &self,
+        request: Request<GetPnrRecordRequest>,
+    ) -> Result<Response<PnrRecordResponse>, Status> {
+        let req = request.into_inner();
+        let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
+        let result = self.pnr_service.get_pnr_record(req.name, req.record, data_seed).await?;
+
+        Ok(Response::new(PnrRecordResponse {
+            pnr_record: Some(PnrRecord::from(result)),
         }))
     }
 }
@@ -201,12 +217,13 @@ mod tests {
     #[tokio::test]
     async fn test_create_pnr_records_mapping() {
         let proto_record = PnrRecord {
-            address: "address1".to_string(),
+            address: Some("address1".to_string()),
+            text: None,
             record_type: PnrRecordType::A as i32,
             ttl: 3600,
         };
         
-        let service_record = ServicePnrRecord::from(proto_record.clone());
+        let service_record = ServicePnrRecord::try_from(proto_record.clone()).unwrap();
         assert_eq!(service_record.address, proto_record.address);
         assert!(matches!(service_record.record_type, ServicePnrRecordType::A));
         assert_eq!(service_record.ttl, proto_record.ttl);
@@ -219,10 +236,10 @@ mod tests {
             command_ids: vec![],
         };
         
-        let service_zone = ServicePnrZone::from(proto_zone.clone());
+        let service_zone = ServicePnrZone::try_from(proto_zone.clone()).unwrap();
         assert_eq!(service_zone.name, proto_zone.name);
         assert_eq!(service_zone.records.len(), 1);
-        assert_eq!(service_zone.records.get("www").unwrap().address, "address1");
+        assert_eq!(service_zone.records.get("www").unwrap().address.as_deref(), Some("address1"));
     }
 
     #[tokio::test]
@@ -259,7 +276,8 @@ mod tests {
             name: "example.com".to_string(),
             record: "www".to_string(),
             pnr_record: Some(PnrRecord {
-                address: "address1".to_string(),
+                address: Some("address1".to_string()),
+            text: None,
                 record_type: PnrRecordType::A as i32,
                 ttl: 3600,
             }),
@@ -268,7 +286,7 @@ mod tests {
         };
         assert_eq!(req.name, "example.com");
         assert_eq!(req.record, "www");
-        assert_eq!(req.pnr_record.unwrap().address, "address1");
+        assert_eq!(req.pnr_record.unwrap().address.as_deref(), Some("address1"));
         assert_eq!(req.store_type.unwrap(), "memory");
     }
 }

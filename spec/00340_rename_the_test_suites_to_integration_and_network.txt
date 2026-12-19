@@ -1,0 +1,41 @@
+As an AntTP developer
+I want the test suites to be named after what they need to run
+So that it is clear what each one covers, and when to run it
+
+## Background
+
+There are three categories of tests:
+
+| Category | Now | New name | Needs |
+|---|---|---|---|
+| Unit | `src/` (`cargo test --lib`) | No change | Nothing |
+| Integration | `tests/http` | `tests/integration` | Nothing: data is only stored in the local cache |
+| Network | `tests/http_paid` | `tests/network` | A network: a local devnet, or a public one |
+
+The current names are out of date:
+
+- `http` also covers MCP and gRPC.
+- `http_paid` runs on a local devnet by default, which is free. What sets it apart is that it publishes to a network. It only spends tokens if it is told to use a public one.
+
+Given the tests in `tests/http`
+When they are run
+Then the command is `cargo test --test integration`
+
+Given the tests in `tests/http_paid`
+When they are run
+Then the command is `devnet/test.sh`, or `cargo test --test network -- --ignored --test-threads 1` with a devnet that is already up
+And they are still ignored by default
+
+Given the network tests can be run on a public network
+When their docs and comments are updated
+Then they still warn that this spends tokens, and that a wallet key must never be committed
+And `ANTTP_TEST_EVM_NETWORK` and `ANTTP_TEST_WALLET_KEY` are both still needed
+
+## Notes
+
+- Use `git mv`, so that the history of the files is kept.
+- Update `.github/workflows/ci.yml`, `devnet/test.sh`, `tests/README.md`, `.junie/guidelines.md`, and the comments in `tests/common/mod.rs` and both `main.rs` files.
+- Rename the test servers (`ServerOptions.name`, used for the cache directory) and the `anttp-http-paid-tests-` and `anttp-http-tests-` seed prefixes to match.
+- Don't change the specs of completed issues.
+- This is only a rename: what the tests do, and which of them run in CI, stays the same.
+- Include the spec file for this issue, and bump the patch version.

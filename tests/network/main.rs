@@ -1,4 +1,4 @@
-//! HTTP integration tests that publish data to a network. They run on a local devnet, where it costs
+//! Network tests, which publish data to a network. They run on a local devnet, where it costs
 //! nothing, and are ignored by default as they need one. This starts a devnet, runs them and stops it:
 //!
 //! ```text
@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! ANTTP_TEST_EVM_NETWORK=evm-arbitrum-one ANTTP_TEST_WALLET_KEY=<private key> \
-//!     cargo test --test http_paid -- --ignored --test-threads 1
+//!     cargo test --test network -- --ignored --test-threads 1
 //! ```
 #[path = "../common/mod.rs"]
 mod common;
@@ -53,8 +53,8 @@ fn server() -> &'static TestServer {
         let mut extra_args = network_args();
         // random per run, so PNR names are registered in a namespace of their own rather than
         // claimed for good in the public one, and tests can be run again
-        extra_args.extend(["--resolver-seed".to_string(), format!("anttp-http-paid-tests-{}", uuid::Uuid::new_v4())]);
-        ServerOptions { name: "http-paid", extra_args }
+        extra_args.extend(["--resolver-seed".to_string(), format!("anttp-network-tests-{}", uuid::Uuid::new_v4())]);
+        ServerOptions { name: "network", extra_args }
     })
 }
 

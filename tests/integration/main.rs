@@ -1,5 +1,5 @@
-//! Free HTTP, MCP and gRPC integration tests: data is only stored in the local cache (memory or disk), so no
-//! wallet is needed and no tokens are spent. Run with `cargo test --test http`.
+//! Integration tests of the REST, MCP and gRPC endpoints: data is only stored in the local cache (memory or disk), so no
+//! wallet is needed and no tokens are spent. Run with `cargo test --test integration`.
 #[path = "../common/mod.rs"]
 mod common;
 
@@ -21,7 +21,7 @@ use common::{Api, ServerOptions, TestServer};
 
 pub fn server() -> &'static TestServer {
     common::server(|| ServerOptions {
-        name: "http",
+        name: "integration",
         extra_args: vec!["--cors-allowed-origins".into(), cors::LISTED_ORIGIN.into()],
     })
 }

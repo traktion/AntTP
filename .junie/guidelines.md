@@ -39,7 +39,7 @@ mod tests {
 #[double]
 
 #### Integration & Performance Tests
-- **HTTP integration tests**: `tests/http` contains Rust tests for the REST HTTP endpoints, run against AntTP started as a library (see `tests/README.md`). When controller endpoints are changed, ensure these tests are updated to reflect. Only store to the cache in these tests (`x-store-type: memory` or `disk`); tests that publish to the network belong in `tests/http_paid`.
+- **Integration tests**: `tests/integration` contains Rust tests for the REST, MCP and gRPC endpoints, run against AntTP started as a library (see `tests/README.md`). When controller endpoints are changed, ensure these tests are updated to reflect. Only store to the cache in these tests (`x-store-type: memory` or `disk`); tests that publish to the network belong in `tests/network`.
 - **Performance**: `test/performance` contains k6 scripts (`.js`) for load testing.
 
 ### Development Information

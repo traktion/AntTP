@@ -25,10 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-          - name: unit + HTTP
-            id: unit-http
-            # upload tests (http_paid) are only compiled here: they are ignored, as they need a devnet
-            args: --lib --bins --test http --test http_paid
+          - name: unit + integration
+            id: unit-integration
+            # network tests are only compiled here: they are ignored, as they need a devnet
+            args: --lib --bins --test integration --test network
           - name: no gRPC
             id: no-grpc
             # guards against tonic/prost usage leaking outside the grpc feature gate

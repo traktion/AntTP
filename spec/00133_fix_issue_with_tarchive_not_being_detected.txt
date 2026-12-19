@@ -1,0 +1,9 @@
+As an AntTP user
+I want tarchives to be processed as archives
+So that they are not returned as raw tar XOR files
+
+Amendments
+
+Given a tarchive can be downloaded as public data, but cannot be parsed as a public archive
+When archive_caching_client.rs looks up an archive
+Then fall back to the tarchive when parsing as a public archive fails, not only when the download fails

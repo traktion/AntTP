@@ -1,0 +1,66 @@
+As a software engineer
+I want the spec folder to contain the specs for all AntTP issues
+So that there is a complete history of the requirements behind each change
+
+Given the spec folder contains one file per GitHub issue, named `NNNNN_<issue_title_in_snake_case>.txt` (issue number zero-padded to 5 digits)
+And each file contains the GitHub issue body (user story, Given/When/Then and notes), optionally followed by an `Amendments` section
+When backfilling the missing specs
+Then create a spec file for each of the following issues, using the issue body as the content:
+
+- #95 Fix error: could not find streamable_http_server in transport
+- #125 Fix bugs around paths and error handling
+- #133 Fix issue with tarchive not being detected
+- #175 Add user defined data key support to key value REST API endpoints
+- #180 Use relative links in HTML directory indexes
+- #197 Update foyer to latest version (the issue has no body, so use the title as a one-line spec)
+- #224 Migrate AntTP to Autonomi 2.0 libraries
+- #226 Remove unused code and warnings since Autonomi 2.0 migration
+- #228 Fix failing public data uploads to cache for Autonomi 2.0
+- #230 Bump AntTP to latest libraries (the issue has no body, so use the title as a one-line spec)
+- #232 Enable pointers against latest autonomi libs
+- #234 Enable pointer create/update against latest autonomi libs
+- #236 Enable PNR (pointer name resolver) against latest autonomi libs
+- #237 Replace --app-private-key with --app-private-seed
+- #240 Remove code relating to registers, scratchpads and graph entries
+- #241 Backfill spec folder with missing issue specs (this issue)
+- #243 Fix build without the grpc feature (--no-default-features)
+- #245 Fix archive (tarchive) detection when the index is larger than 20 KB
+- #246 Remove public archive code and merge tarchive into a single archive API
+- #248 Cap streamed data at the expected length
+- #249 Only get the network client on chunk cache misses
+- #251 Move the REST and MCP APIs to reserved, versioned hosts (v1.rest.api, v1.mcp.api)
+- #253 Upgrade to chunk-streamer 0.7.2 for exact range reads and fewer chunk fetches
+- #254 Reduce ant-core's in-memory chunk cache to the minimum, as the hybrid cache provides caching
+- #255 Single-byte range requests (e.g. bytes=0-0) fail with bad range length
+- #257 Use the range length for Content-Length on HEAD range requests
+- #259 Create integration tests for HTTP endpoints
+- #260 Make x-store-type options consistently memory, disk or network in docs and OpenAPI
+- #266 Add CORS handling for content, including preflight (OPTIONS) and error responses
+- #271 Panic 'date must be before year 9999' when PNR record TTL is very large
+- #274 Public data over 12 MB stored with memory or disk store cannot be read back (shrunk data map chunks cached under wrong addresses)
+- #275 Wipe the disk cache on startup when the build's cache generation changes
+- #277 Run network write commands on multiple keyed queues without breaking ordering
+- #279 Idle disconnect leaves the P2P node running, leaking connections and keep-alive traffic
+- #281 Hybrid cache rewrites chunks to disk on every cache hit (foyer get_or_fetch with WriteOnInsertion)
+- #282 Create new performance benchmarks
+- #285 Use a faster global allocator for musl builds, and benchmark fully cached reads
+- #287 Hold the wallet lock only while paying, and batch queued chunk writes into one payment
+- #288 Make the command queue durable by keeping queued data in the foyer disk cache (still open; cover what has been merged)
+- #290 Speed up CI: build/test one binary on PRs, build all 3 targets on merge
+- #298 Show queue, stage, retries and errors in the commands API, with paging and lookup (planning spike, split into #312 to #315)
+- #312 List commands when accepted, keep unfinished ones, and return command IDs from writes
+- #313 Show each command's queue, stage, retries, errors and progress
+- #317 Fail public data downloads that can't fetch every chunk, rather than returning 200 with truncated data
+- #319 PNR HTTP tests sometimes fail with IncompleteMessage under the full suite
+- #322 Run upload tests against a local devnet instead of the real network
+
+Given each change should keep the spec folder complete
+When a pull request is created
+Then include the spec file for its issue, and document this in `.junie/guidelines.md`
+
+Notes:
+- Leave out #1 (Build not working?) and #5 (Feature request - Ability to move up directories). They are external bug reports or feature requests, not specs.
+- `Amendments` record decisions made through prompts after implementation started. They are not stored in GitHub, so they can't be copied directly. For each issue, compare the merged PR (diff, description and review comments) with the issue body. Where the implementation differs significantly from the spec, try to summarise the differences as an `Amendments` section, in the same Given/When/Then style as the existing specs (e.g. `00219_...`). Skip minor or uncertain differences rather than guess.
+- Do not change any existing spec files.
+- Other open issues get their spec file in the pull request that implements them.
+- #175 was closed without a linked pull request and the code has no data key support for key/value, so note that in its spec.

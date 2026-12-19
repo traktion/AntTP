@@ -1,0 +1,23 @@
+As a software engineer
+I want to re-enable pointer creation and updates using the ant-core pointer API
+So that AntTP can publish and update pointers again, not just read them.
+
+Notes
+- Follows #232 (pointer retrieval).
+- Pointers are signed with ML-DSA-65 keys. Named pointer keys are derived deterministically: `blake3::derive_key("anttp.pointer.v1", owner_sk_bytes || name)` → `ml_dsa_65().generate_keypair_from_seed`.
+- Create/update commands use `pointer_create`/`pointer_update`; the client manages the counter, so any `counter` input is ignored.
+- Keep memory/disk/network store types.
+- Re-enable REST POST/PUT routes, gRPC `PointerHandler` and MCP `pointer_tool`.
+- GET by pointer name should resolve via the same key derivation (`x-data-key`).
+- Pointer and chunk addresses are both 64-char hex, so the target type is given explicitly via `target_kind` (chunk|pointer, default chunk).
+- Verify by creating and updating a pointer on the network and reading it back.
+
+Amendments
+
+Given app and custom keys were loaded as ML-DSA-87, so the key suggested at startup could not be loaded
+When loading keys
+Then load them as ML-DSA-65
+
+Given #236 uses "seed" for the inputs that keys are derived from
+When it was implemented
+Then the pointer key context was renamed from anttp.pointer.v1 to anttp.pointer.seed.v1, so named pointers created before then have new addresses

@@ -1,0 +1,11 @@
+As an AntTP user
+I want to be able to upload public data to the disk or memory cache in an Autonomi 2.0 format
+So that I can persist data temporarily on the AntTP instance for drafting or testing, without having to upload to the network
+
+Given that public data is used to persist individual files
+When uploading files to the disk/memory cache
+Then they should be persisted correctly to the cache in an Autonomi 2.0 compatible format
+
+Given that public data is the basic data type for tarchives
+When uploading tarchives to the disk/memory cache
+Then they should be persisted correctly to the cache in an Autonomi 2.0 compatible format

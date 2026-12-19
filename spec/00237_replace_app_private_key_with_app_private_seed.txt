@@ -1,0 +1,31 @@
+As a user
+I want to configure my personal key with a short seed instead of a full 8064-hex ML-DSA key
+So that AntTP is easier to configure, without reducing security.
+
+Notes
+- Follows #236, which introduces `--resolver-seed` (passphrase → `blake3::derive_key(context, seed)` → 32-byte FIPS 204 seed ξ → `ml_dsa_65().generate_keypair_from_seed`).
+- Rename `--app-private-key` to `--app-private-seed` and derive the personal ML-DSA-65 key the same way, with its own BLAKE3 context (e.g. `anttp.app.seed.v1`), so app and resolver keys never collide for the same input.
+- Rename variables/fields that shadow the parameter (`app_private_key` → `app_private_seed`).
+- Unlike the resolver seed, this seed must stay secret and be unguessable: recommend 32 random bytes (64 hex chars). Consider warning on short/low-entropy seeds and generating a random one when none is provided (replacing the current "Try this one" full-key suggestion).
+- Note: the derived key differs from today's directly-loaded key, so existing personal pointers/PNR personal pointers would move to new addresses. Decide whether to keep accepting a full key for migration.
+- `x-data-key: <custom hex>` still takes a full key; consider whether it should also accept a seed.
+- Update `docs/configuration.md` and any README references.
+
+Amendments
+
+Given --app-private-seed replaces --app-private-key
+When deciding whether to support migration
+Then remove --app-private-key and do not accept a full key for the app key, so pointers owned by a previous app key can no longer be updated
+
+Given no seed is provided
+When AntTP starts
+Then suggest a random seed in the log, but do not use it
+And return 412 from operations that need the personal key
+
+Given a seed is shorter than 16 characters
+When AntTP starts
+Then log a warning
+
+Given x-data-key accepts a custom key
+When replacing the app key
+Then leave it taking a full key, not a seed

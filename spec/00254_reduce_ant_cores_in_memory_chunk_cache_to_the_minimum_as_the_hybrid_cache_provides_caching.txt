@@ -1,0 +1,72 @@
+As an AntTP operator
+I want ant-core's in-memory chunk cache reduced to a minimum
+So that chunk caching is controlled by AntTP's hybrid cache settings, and chunks are not held in memory twice
+
+Background:
+ant-core 0.15.0 gives every `Client` an in-memory LRU `ChunkCache` (`ant-core/src/data/client/cache.rs`):
+- **Size:** counted in chunks, not bytes. The default is 1,024 chunks, which is up to about 4 GB at 4 MB per chunk.
+- **Cannot be disabled:** `ChunkCache::new(0)` falls back to the default of 1,024, so the smallest cache is 1 chunk.
+- **Behaviour:** `chunk_get` returns a cached chunk (after verifying it against its address) without touching the network, and every chunk fetched from the network is cached.
+- **Lifetime in AntTP:** the cache belongs to the client, so it lasts until `ClientHarness::try_sleep` drops the client after `--idle-disconnect` seconds (default 30) or AntTP restarts.
+
+`ClientHarness::init_client` connects with `ClientConfig::default()` and never sets the cache, as noted by the existing TODO:
+
+```rust
+//todo: disable chunk cache, as foyer provides this (and with more control)
+let client = Client::connect(
+    bootstrap_peers.as_slice(),
+    ClientConfig::default(),
+).await?
+```
+
+So:
+- **Chunks are cached twice:** once in the foyer hybrid cache, and again in ant-core's LRU.
+- **Cache settings are ignored:** `--immutable-memory-cache-size 0 --immutable-disk-cache-size 0` does not stop caching. While testing #253, a 45 MB file was served in 0.9 s from ant-core's cache with both set to 0.
+- **Memory use is unbounded by AntTP config:** up to about 4 GB per client, outside the limits AntTP exposes.
+
+Before changing the default, benchmark the two in-memory caches against each other, so the choice is based on measurements:
+- **foyer:** AntTP's hybrid cache in memory only (`--immutable-disk-cache-size 0`), sized with `--immutable-memory-cache-size` (slots, default 32), with ant-core's cache at the minimum (`ChunkCache::new(1)`).
+- **ant-core:** AntTP's caches set to 0, with ant-core's default 1,024-chunk LRU.
+
+The idle disconnect is still needed, because dropping the client frees its CPU and memory while AntTP is idle. It also changes how the two caches behave, which the comparison should cover:
+- ant-core's cache belongs to the client, so it is emptied after `--idle-disconnect` seconds without requests (default 30);
+- foyer's cache lives outside the client, so it keeps its contents through a disconnect.
+
+Compare, with `--download-threads` of 4, 8 and 16:
+- **Cache hit latency and throughput:** repeat reads of a file that fits in each cache (full and ranged GETs). Note #249: a foyer hit currently also locks the client harness and calls `get_client()`, which may skew the result until that is fixed.
+- **Memory use:** resident memory while reading files larger than each cache, and whether it stays within the configured limits.
+- **Reads after an idle disconnect:** wait longer than `--idle-disconnect`, then re-read the same file. Expected: foyer serves it from memory, ant-core refetches from the network.
+- **Hit rate with equal budgets:** both caches sized to the same number of chunks, reading a working set larger than the cache (e.g. a video with seeks), as foyer uses an LFU eviction policy and ant-core uses LRU.
+
+Record the results in this issue, and pick the default (and whether ant-core's cache size should be configurable) based on them.
+
+Given AntTP connects to the network
+When the client is created
+Then it uses `Client::connect(...).await?.with_chunk_cache(ChunkCache::new(1))`, unless the benchmark shows ant-core's cache should be kept
+
+Given AntTP has fetched a chunk from the network
+When the same chunk is requested again
+Then it is served from the hybrid cache (if cached there) or fetched from the network, not from ant-core's cache
+
+Notes:
+- `ChunkCache::new(1)` is the minimum, as 0 means the default. Consider asking ant-core for a way to disable the cache completely.
+- Remove the TODO once done.
+- Related: #253 (integrated performance tests need caching disabled to measure network fetches).
+
+Amendments
+
+Given ant-core's chunk cache is useful for advanced use and testing
+When reducing it
+Then add an --ant-core-chunk-cache-size option, with a default of 1 (0 means ant-core's default of 1,024)
+
+Given one foyer shard per download thread leaves small caches with only 1 or 2 slots in each shard
+When building the memory cache
+Then keep at least 8 slots in each shard, using fewer shards if needed
+
+Given an immutable memory cache size of 0 still cached 1 entry
+When the size is 0
+Then turn the memory cache off
+
+Given a request addressed to AntTP's own IP address and port
+When resolving its address
+Then do not look up the host as a PNR name, as this took about 1.2 seconds when it was not cached

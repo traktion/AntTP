@@ -1,0 +1,56 @@
+As an AntTP user (e.g. a web app that shows content from another Autonomi address)
+I want every content response, including errors, redirects and preflight responses, to have the right CORS headers
+So that browser apps can read public content from any address, without opening the API to other origins
+
+Background:
+Apps served by AntTP often load content from another address. The IMIM blog app, for example, is served from its own address and fetches the article list and articles from the blog's address, which is cross-origin. Its API calls (`/anttp-0/...`) are to its own host, so they are same-origin and need no CORS.
+
+There is no global CORS handling. The only middleware in `src/lib.rs` is the logger and compression. `Access-Control-Allow-Origin: *` is added by hand, using `HeaderBuilder::build_cors_header()`, and only on most of `file_controller`'s success responses. As a result:
+- **Error responses** (e.g. 404, 400, 502 and 500) and the 301 redirect have no CORS header. A cross-origin app sees these as an opaque network error and can't read the status or JSON body. The 416 from #255 is the only exception, because `ChunkError::error_response` adds the header by hand.
+- **There's no `OPTIONS` preflight handling.** Requests that aren't CORS-safelisted are preflighted and fail. Examples are suffix ranges (`Range: bytes=-500`, as the Fetch spec only safelists `bytes=N-` and `bytes=N-M`) and custom headers such as `x-data-signature`.
+
+Scope:
+- **Content** is everything outside the API. It is public data, with no cookies or logins, so any origin may read it.
+- **The API** (`/anttp-0/...`) and MCP (`/mcp-0`) can spend from the wallet and use the personal key, so they stay same-origin, unless an origin is listed in a new `--cors-allowed-origins` option (empty by default).
+
+Given any content URL
+When a cross-origin request gets a success, redirect or error response
+Then the response has an `Access-Control-Allow-Origin` that allows the origin
+
+Given any content URL
+When a browser sends an `OPTIONS` preflight request asking for a method and request headers
+Then a 2xx response is returned with `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` that allow the request, and an `Access-Control-Max-Age`
+
+Given a cross-origin request for a file
+When the response is returned
+Then headers that clients need to read, such as `Content-Range`, `Accept-Ranges`, `Content-Length`, `ETag` and AntTP's `x-*` headers, are listed in `Access-Control-Expose-Headers`
+
+Given a cross-origin `GET` with `Range: bytes=-500`
+When it is preflighted and then sent
+Then both succeed, and the 206 response can be read by the app
+
+Given an API or MCP endpoint
+When a request or preflight comes from another origin that is not listed
+Then the response has no `Access-Control-Allow-Origin`
+
+Given an API or MCP endpoint
+When a request or preflight comes from an origin in `--cors-allowed-origins`
+Then it is allowed, as for content
+
+Notes:
+- Use the `actix-cors` middleware in `lib.rs` (for both the HTTP and HTTPS servers), so preflight, error responses and exposed headers are handled in one place. Don't allow credentials.
+- `actix-cors` can decide by path with `allowed_origin_fn`. It then returns the caller's origin rather than `*`, so keep its `Vary: Origin` header.
+- Compare the path in the same way as the router does, so that an encoded path (e.g. `/%61nttp-0/`) can't be treated as content.
+- Once it's in place, remove the per-response `build_cors_header()` calls in `file_controller` and the CORS header in `ChunkError::error_response` added in #255.
+- Add HTTP integration tests for content (a preflight, a range, a redirect and an error) and for the API (a listed and an unlisted origin).
+- CORS doesn't stop writes by itself: same-origin apps can call the API, and binary and multipart uploads from other origins need no preflight. #302 covers that.
+
+Amendments
+
+Given a local directory is hosted at /static, so its files may be private
+When adding CORS
+Then apply the same rule as the API while it is hosted
+
+Given the API later moved to reserved hosts (#251)
+When telling the API from content
+Then compare the host instead of the path

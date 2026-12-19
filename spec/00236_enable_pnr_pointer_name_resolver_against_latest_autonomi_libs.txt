@@ -1,0 +1,29 @@
+As a software engineer
+I want to re-enable the Pointer Name Resolver (PNR) on top of the ant-core pointer API
+So that human-readable names (with DNS-like sub-names) resolve on Autonomi again.
+
+Notes
+- Follows #232 (pointer retrieval) and #234 (pointer create/update).
+- Public resolver namespace: the resolver key is deliberately public and well-known. Rename `--resolver-private-key` to `--resolver-seed`, taking a memorable passphrase (default e.g. `anttp.resolver.v1`). The ML-DSA-65 key is derived via `blake3::derive_key("anttp.resolver.seed.v1", passphrase)` → 32-byte seed (FIPS 204 ξ) → `ml_dsa_65().generate_keypair_from_seed`. Document the default's derived 32-byte seed so other software can use it directly.
+- Mutable PNR zone: zone chunk (records map) ← personal pointer (private key, mutable) ← public resolver pointer, transferred at `FINAL_COUNTER` (`pointer_transfer`) so it can never change.
+- Immutable PNR zone: public resolver pointer finalized directly onto the zone chunk.
+- The old immutable routing hop is no longer needed, as pointers can target pointers.
+- Verify transfers with `pointer_finality`; be aware of the first-come race on public names.
+- Re-enable PNR REST, gRPC and MCP endpoints, plus name resolution in `ResolverService` (hostnames/sub-names).
+- Update README/docs (`docs/pnr.md`, `docs/data_types/pnr.md`, `docs/data_types/pointers.md`, `docs/configuration.md`) to describe the new behaviour.
+- Later idea (not in scope): accept a 64-hex seed for `--app-private-key` instead of the full 8064-hex key.
+
+Amendments
+
+Given PNR needs pointers that can never change again
+When adding them
+Then add an is_final option to pointers over REST, gRPC and MCP
+And transfer the address when the target is a pointer, or freeze it when the target is a chunk
+
+Given the owner of a PNR name may transfer their personal pointer
+When resolving or updating a name
+Then follow the chain of pointers, up to 10 hops and without looping
+
+Given named pointer keys use the same derivation
+When renaming key contexts
+Then rename anttp.pointer.v1 to anttp.pointer.seed.v1, which changes the address of named pointers created since #234

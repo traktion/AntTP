@@ -1,0 +1,41 @@
+As an AntTP user
+I want cached chunks to be served without touching the network client
+So that cached reads are fast, do not wait on each other, and do not keep the client awake
+
+Background:
+`ChunkCachingClient::chunk_get_internal` gets the network client before calling `get_or_fetch` on the hybrid cache:
+
+```rust
+let client = self.caching_client.get_client_harness().get_ref().lock().await.get_client().await?;
+```
+
+This runs on every chunk request, including cache hits, so:
+- **Cache hits queue on the client harness lock**: concurrent chunk requests wait on each other.
+- **Cache hits reconnect when idle**: if the client was disconnected after `idle_disconnect`, `get_client()` initialises a new client (network bootstrap) before returning data that is already cached.
+- **Cache hits keep the client awake**: `get_client()` updates `last_accessed_time`, so reads served entirely from the cache stop the idle disconnect.
+
+Given a chunk that is in the hybrid cache
+When it is requested
+Then it is returned without locking the client harness or calling `get_client()`
+
+Given a chunk that is not in the hybrid cache
+When it is requested
+Then the client is got inside the `get_or_fetch` fetch closure, and the chunk is fetched from the network and cached as now
+
+Given the client is idle-disconnected
+When only cached chunks are requested
+Then the client is not reconnected and the idle timer is not reset
+
+Notes:
+- Check other caching clients for the same pattern (getting the client outside the fetch closure).
+- Add tests with a mocked client harness asserting `get_client` is not called on cache hits.
+
+Amendments
+
+Given pointer_caching_client.rs also got the network client before checking the cache
+When fixing chunks
+Then fix pointers in the same way
+
+Given the HTTP tests in #259 need cached reads to work offline
+When implementing this issue
+Then include it in the pull request for #259, where the tests cover it, instead of adding tests with a mocked client harness

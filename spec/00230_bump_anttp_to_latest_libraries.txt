@@ -1,0 +1,11 @@
+Bump AntTP to latest libraries
+
+Amendments
+
+Given ant-core is upgraded from 0.2.4 to 0.15.0, evmlib to 0.10.0 and chunk-streamer to 0.7.0
+When upgrading
+Then also raise the actix, foyer and rcgen versions, and bump AntTP to 0.27.0
+
+Given no wallet private key is configured
+When the network client is created
+Then create a read-only client without a wallet, instead of failing

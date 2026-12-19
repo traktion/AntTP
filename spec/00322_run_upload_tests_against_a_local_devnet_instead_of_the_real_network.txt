@@ -1,0 +1,41 @@
+## Why
+
+The paid tests (`tests/http_paid`) spend real tokens on Arbitrum One. The largest one uploads the 81 MB release binary. That makes them slow and costly, so they are rarely run, and changes to uploads (e.g. #313) go untested end to end.
+
+Most of what they check doesn't need the real network: batching, payment, retries, resuming after a kill, command stages and progress. A local devnet would let us run them often, for free, and keep the real network for an occasional final check.
+
+The first aim is to connect AntTP to a devnet. The second is to prove it by running the tests on one.
+
+## What exists already
+
+- `ant-devnet` (a binary in the `ant-node` crate) starts local nodes and an Anvil EVM chain, and writes a manifest: bootstrap peers, RPC URL, payment token and vault addresses, and a funded wallet key. It can also serve the manifest over HTTP.
+- ant-core has the manifest type (`DevnetManifest`) and helpers to resolve the peers and EVM network from it.
+- The official local network guide advises a disposable machine, as its `ant dev stop` kills every `anvil` process and deletes local node data. Running the devnet in Docker avoids that. No official devnet image was found, and the ant-node Linux x64 release download does not include `ant-devnet`, so we build our own image.
+- AntTP parses `--peers` but never uses it, and treats any unknown `--evm-network` as Arbitrum One.
+
+## Plan
+
+### PR 1: connect AntTP to a devnet
+
+1. Add `--devnet-manifest <file>`, which gives the peers, payment network and wallet. Loopback is enabled only if the manifest's peers use it.
+2. Remove `--peers`: it does nothing, and the manifest covers devnets.
+3. Use Arbitrum One only when no network is specified. Unknown names, or a manifest combined with another network or a wallet key, stop startup.
+4. Exit with an error if the manifest is invalid, or if too few peers or the payment chain can be reached within about 30 seconds. Later reconnects only use the devnet's peers.
+5. Use a separate queue and cache for each devnet, so real queued writes are never resumed on one.
+6. Add a `Dockerfile` and compose file under `devnet/`: one container with the nodes and Anvil, at pinned versions.
+7. Check by hand: upload and read back a chunk, public data and a pointer, then confirm AntTP exits when the devnet is stopped.
+
+### PR 2: run the upload tests on it (after #321, which changes the same tests)
+
+1. Run `http_paid` against the devnet by default. Arbitrum One needs both the network and a wallet key set explicitly.
+2. Generate data instead of downloading the blog, and adjust the parallel upload and kill/resume tests for faster local uploads.
+3. Add one script that starts the devnet, runs the tests and always cleans up.
+4. Update `tests/README.md`.
+
+CI can follow, once we know how long the tests take and how reliable they are.
+
+## Done when
+
+- AntTP can be pointed at a devnet by hand for local testing, and never falls back to the real network.
+- The upload tests run against a local devnet with one documented command, with no real tokens or wallet key.
+- They can still be run against Arbitrum One when asked.

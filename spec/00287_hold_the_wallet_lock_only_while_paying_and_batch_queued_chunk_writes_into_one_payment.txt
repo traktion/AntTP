@@ -1,0 +1,47 @@
+Follow-up to #277 (items 4 and 5 of its plan).
+
+## Problem
+
+#277 split network writes into keyed lanes (`--command-threads`), but lanes still mostly run one at a time when they pay:
+
+- **The wallet lock covers the whole paid write.** `lock_wallet` (`src/client/command/mod.rs`) is held across `chunk_put`, `pointer_put` and the pointer finalize/update calls. Each of these collects quotes, pays on-chain and stores to the close group, so a lane holds the wallet for the full round trip while only the payment step needs it.
+- **One on-chain transaction per chunk.** Every `CreateChunkCommand` pays on its own, so N queued chunks cost N transactions (gas and confirmation time each), even when they sit in the queue together.
+
+## Plan
+
+### 1. Hold the wallet lock only while paying
+
+Split each paid command into prepare → pay → store, and take `wallet.lock()` only for the pay step:
+
+- **Pointers:** ant-core 0.15 already exposes the split: `prepare_pointer_payment` → pay the `ChunkPaymentPlan` → `pointer_put_paid(record, proof)`. A store that falls short can retry with the same proof without paying again.
+- **Chunks:** `prepare_chunk_payment` and `batch_pay` are public, but storing a `PaidChunk` to the close group (`chunk_put_to_close_group`, `store_paid_chunks_with_events`) is `pub(crate)`. `chunk_put_with_proof` sends to a single peer only. This needs a public close-group store for a paid chunk in ant-core, or `batch_upload_chunks` as an interim step (see below).
+- Error classification from #277 still applies. Failures in prepare are `Recoverable`, and failures from pay onwards are `Unrecoverable`. A store that fails after a successful payment should retry with the proof it already has, not pay again.
+
+### 2. Batch queued chunk writes into one payment
+
+- Gather the chunk writes waiting in the queue (up to a limit or a short window) and pay for them with one `batch_pay` call, under the wallet lock. ant-core's own wave size is 64 (`PAYMENT_WAVE_SIZE`).
+- Store each paid chunk to its close group concurrently, outside the lock.
+- Duplicate detection and per-key order from #277 must still hold. Chunks have no ordering needs among themselves, but a pointer that depends on a chunk (soft dependency) should not end up ahead of it for longer than now.
+- Report per-command status: a failed store for one chunk must not mark the whole batch as failed or paid twice.
+- Interim option: `batch_upload_chunks` (prepare, pay in one transaction, store) works with the current ant-core API. It needs the wallet lock held around the whole call, because `batch_pay` doesn't take it itself.
+
+## Notes
+
+- `batch_pay` and `pay_for_storage` call `wallet.pay_for_quotes()` without `wallet.lock()`, so AntTP must take the lock. `data_upload` already takes it internally.
+- Benchmark before and after with the upload benchmarks from #283.
+
+Amendments
+
+Given ant-core has no public way to store a paid chunk to its close group
+When batching chunk writes
+Then use the interim option of batch_upload_chunks, which locks the wallet only while paying
+And gather chunks for 250 ms after the first, or until a batch is full
+And add a --chunk-batch-size option (default 64)
+
+Given chunks have no ordering needs among themselves
+When running chunk commands
+Then run them concurrently on their own unordered lane
+
+Given a batch is only partly stored after it was paid for
+When reporting the chunks that were not stored
+Then fail them without retrying, so nothing is paid for twice (retried with the same proof since #288)

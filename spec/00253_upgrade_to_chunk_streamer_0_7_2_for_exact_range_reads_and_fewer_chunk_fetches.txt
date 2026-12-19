@@ -1,0 +1,45 @@
+As an AntTP user
+I want AntTP to use chunk-streamer 0.7.2
+So that range requests and files in archives return exactly the requested bytes, and downloads fetch each chunk once
+
+Background:
+chunk-streamer 0.7.1 has range bugs (traktion/chunk-streamer#7), which 0.7.2 fixes:
+- **Overshoot:** `ChunkStreamer::open(range_from, range_to)` returns extra bytes after `range_to` for any range spanning more than one 4 MiB window. AntTP streams response bodies without a fixed length, so:
+  - HTTP range responses (206) return more bytes than requested;
+  - files in an archive (served as a range of the tar) can return bytes from the following tar entries;
+  - `ArchiveCachingClient::read_range` has a workaround that trims the extra bytes (`bytes.slice(..expected)`).
+- **Wasted fetches:** windows were not chunk-aligned, so the chunk at each window boundary was fetched and decrypted twice. Each window also resolved the child data map again: 160 chunk fetches for a 33-chunk file, down to 36 in 0.7.2.
+- **Error handling:** after an error item, polling `ChunkReceiver` again panicked ("JoinHandle polled after completion"). In 0.7.2 the stream ends after the error.
+
+0.7.2 behaviour changes that AntTP needs to handle:
+- Stream items are now one chunk each (up to `MAX_CHUNK_SIZE`, 4,190,208 bytes), trimmed to the range at the first and last chunk, instead of 4 MiB windows.
+- `ChunkStreamer::open()` returns `Err` when a child data map cannot be resolved (e.g. a missing chunk), instead of failing later inside the stream.
+- Ranges past the end of the file are clamped. A range starting at or past the end returns an empty stream.
+
+Given a range request that spans more than one chunk and ends before the end of the file
+When it is served
+Then exactly `range_to - range_from + 1` bytes are returned
+
+Given a file in an archive that spans more than one chunk
+When it is downloaded
+Then exactly the file's bytes are returned, with no bytes from following tar entries
+
+Given AntTP is upgraded to chunk-streamer 0.7.2
+When downloading files with `download_threads` of 4, 8 and 16 and caching disabled
+Then throughput and time to first byte are no worse than with 0.7.1 (integrated performance tests, results added to this issue)
+
+Notes:
+- Integrate with a local path dependency on chunk-streamer first, run the integrated performance tests, then switch to the published 0.7.2 crate.
+- Remove the overshoot workaround in `ArchiveCachingClient::read_range` (keep the short read check).
+- Check callers of `ChunkStreamer::open()` handle the new early `Err`.
+- Related: traktion/chunk-streamer#7, #245.
+
+Amendments
+
+Given chunk-streamer 0.7.2 returns exactly the requested bytes
+When removing the overshoot workaround from read_range
+Then return an error if the length is not exactly as expected, whether too short or too long
+
+Given headers may be sent before the first chunk is ready
+When comparing performance
+Then compare throughput, request times and chunk fetches, but not time to first byte

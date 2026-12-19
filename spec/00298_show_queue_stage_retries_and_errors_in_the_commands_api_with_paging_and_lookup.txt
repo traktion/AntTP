@@ -1,0 +1,177 @@
+> [!NOTE]
+> **Spike, now closed.** This issue was used to plan the work, which is split into:
+>
+> 1. #312 List commands when accepted, keep unfinished ones, and return command IDs from writes
+> 2. #313 Show each command's queue, stage, retries, errors and progress
+> 3. #314 Page, filter and look up commands, and list the queues
+> 4. #315 Let clients send an idempotency key with writes, and find commands by it (follow-up)
+>
+> Decisions since this was written: `CommandContext` is passed to `execute`; `batch_ids` is a list; the proto is laid out afresh with no compatibility; repeated query keys for several filter values; #295 is ignored for now. The text below is kept as the original plan.
+
+As an AntTP user or app developer
+I want the commands API to show which queue each command is in, what it is doing and why it is held up, and to let me page through and look up commands
+So that I can follow network writes, from the 3D visualiser (traktion/anttp-visualiser#1) or from any other client
+
+Given a command is queued, running or finished
+When it is returned by the API
+Then it shows its queue, stage, attempts, error, dependencies and whether it was restored from disk
+
+Given a command ID
+When `GET /command/{id}` is called
+Then that command is returned, or `404` if it is not listed
+
+Given a long command history
+When `GET /command` is called with a limit, offset or filters
+Then only the matching commands are returned, with the total number that match
+
+Given a write is sent to the network
+When the response is returned
+Then it includes the IDs of the commands that were created
+
+Cancelling and retrying commands is split out to #299.
+
+## Where we are now
+
+`GET /command` returns every listed command in one array, up to 128 times `--command-buffer-size` (16,384 by default). Each has an `id`, `name`, `properties`, `state` and the times it started waiting, running and terminated.
+
+What it can't tell you:
+
+- **Queue:** the lane is not reported.
+- **Blocked:** a command waiting for another is `WAITING`, the same as one that is next in line.
+- **Retrying:** a command backing off between attempts is `RUNNING`, with no error until it finally fails.
+- **Progress:** quoting, paying, storing and following up an unclear payment (up to an hour) are all `RUNNING`.
+- **Kind of failure:** the error is only text in `properties`, so a write that may have been paid for looks like any other failure.
+- **Restored:** a write resumed after a restart looks like a new one.
+
+## Command state
+
+Keep the five values of `state` (`WAITING`, `RUNNING`, `COMPLETED`, `ABORTED`, `FAILED`), and add a `stage` with the detail:
+
+| `state` | `stage` | Meaning |
+|---|---|---|
+| `WAITING` | `OFFLINE` | Restored from disk and waiting for a network connection |
+| `WAITING` | `QUEUED` | Waiting for its turn in its queue |
+| `WAITING` | `BLOCKED` | At the front of its queue, waiting for the commands in `blocked_by` |
+| `RUNNING` | `EXECUTING` | Running, with no more detail (e.g. a pointer lookup) |
+| `RUNNING` | `BATCHING` | Chunks are waiting to join a payment batch |
+| `RUNNING` | `QUOTING` | Getting prices |
+| `RUNNING` | `PAYING` | Waiting for the wallet, or for the payment to confirm |
+| `RUNNING` | `STORING` | Paid for and being sent to the network |
+| `RUNNING` | `CHECKING_PAYMENT` | Following up a payment with an unclear outcome |
+| `RUNNING` | `RETRYING` | Waiting to try again after a recoverable error |
+| `COMPLETED` | - | Done |
+| `ABORTED` | `DUPLICATE` | Skipped, as it was identical to the last successful command on its lane |
+| `FAILED` | - | See `error` |
+
+We can review at the end whether any stages are surplus. #299 adds a `CANCELLED` stage to `ABORTED`.
+
+New fields:
+
+| Field | Contents |
+|---|---|
+| `stage` | As above |
+| `updated_at` | When anything about the command last changed |
+| `queue` | `type` (`BULK`, `KEYED` or `UNORDERED`) and `lane` number |
+| `blocked_by` | IDs of the commands it is waiting for |
+| `attempt`, `max_attempts`, `next_attempt_at` | Retry progress. There are up to 6 attempts, waiting 1, 4, 9, 16 then 25 seconds between them |
+| `error` | `kind` (`RECOVERABLE`, `UNRECOVERABLE` or `UNRESOLVED`), `message` and `at`. Also set while retrying |
+| `restored` | Whether it was resumed from disk after a restart |
+| `payload` | `address`, `target`, `size` and chunk count, where they apply |
+| `progress` | Chunks stored, out of the total |
+| `batch_id` | The payment batch, so that chunks paid for together can be grouped |
+
+For example, a restored upload that is retrying:
+
+```json
+{
+  "id": "2170...",
+  "name": "CreatePublicDataCommand",
+  "state": "RUNNING",
+  "stage": "RETRYING",
+  "waiting_at": 1765650000000,
+  "running_at": 1765650004000,
+  "terminated_at": null,
+  "updated_at": 1765650060000,
+  "queue": { "type": "BULK", "lane": 0 },
+  "blocked_by": [],
+  "attempt": 3,
+  "max_attempts": 6,
+  "next_attempt_at": 1765650069000,
+  "error": { "kind": "RECOVERABLE", "message": "12 chunks not stored yet", "at": 1765650060000 },
+  "restored": true,
+  "payload": { "address": "ab12...", "size": 209715200, "chunks": 53 },
+  "progress": { "stored": 41, "total": 53 }
+}
+```
+
+Remove `properties`, as `payload` and `error` replace it. The only known client is AntTP Monitor, over gRPC, which will be updated in traktion/anttp-monitor#12. So this doesn't need to stay compatible.
+
+## Endpoints
+
+All paths are on the REST API host, `v1.rest.api` (#251), e.g. `http://v1.rest.api/command`. gRPC and MCP get the same operations.
+
+### `GET /command`
+
+| Parameter | Use |
+|---|---|
+| `limit`, `offset` | Page through the results. `limit` is 100 by default and at most 1,000 |
+| `order` | `desc` (newest first, the default) or `asc` |
+| `state`, `stage`, `queue`, `name` | Only matching commands. Allow several values |
+| `address` | Commands that write to an address |
+| `from`, `to` | Commands queued between two times |
+| `updated_since` | Commands changed at or after a time |
+
+Return an object rather than a plain array:
+
+```json
+{
+  "items": [],
+  "total": 1234,
+  "limit": 100,
+  "offset": 0
+}
+```
+
+- `items` matches the archive listing (`ArchiveResponse`), and the other endpoints already return objects. The same shape works for gRPC and MCP, which have no response headers to put a total in, and leaves room for more fields.
+- `total` is the number of commands that match the filters, across all pages.
+- An invalid parameter returns `400`. A `limit` over the maximum is lowered to it, and the response shows the limit used.
+- `offset` suits browsing, but pages can shift as commands are added and dropped. Clients that poll should use `updated_since` and match by `id`. Those results are in `updated_at` order, oldest first, so a client that gets a full page can carry on from where it stopped.
+
+### `GET /command/{id}`
+
+Returns one command.
+
+### `GET /queue`
+
+Lists the queues in the same `items` object, with each one's type, lane, capacity, number waiting and current commands. This shows empty queues and blockages without fetching every command.
+
+## Usefulness beyond the visualiser
+
+- **Follow your own upload:** write responses don't currently say which command was created. Add a `command_ids` list to write responses, so an app can wait for its upload with `GET /command/{id}`. It is a list because some writes create several commands (e.g. registering a PNR name), and is empty when nothing is sent to the network (e.g. `x-store-type: disk`). This may be the most useful change for other clients.
+- **Failed writes:** `?state=FAILED` gives scripts and monitoring a simple check.
+- **MCP:** the default limit and filters stop the list filling an AI model's context.
+
+## Notes
+
+- **Dropped commands:** when the history is full, the oldest entry is removed even if it is unfinished. Only finished commands should be dropped.
+- **Unlisted commands:** a command is only listed once the dispatcher picks it up, so accepted commands can be missing while a lane is full. List them when they are accepted, so that a returned ID always works.
+- **Lanes may change:** #295 may replace the fixed lanes, so agree the `queue` fields with that in mind.
+- **Restored commands** depend on #297.
+- **AntTP Monitor:** until traktion/anttp-monitor#12 is done, the released monitor will show only the 100 newest commands, with no properties. In `proto/command.proto`, give new fields new numbers and reserve the number of `properties`, so that it doesn't misread them.
+- Put the same fields and filters in REST, gRPC (`proto/command.proto`) and MCP, and update the OpenAPI docs and `docs/`.
+
+## Suggested order
+
+1. State fields, returned command IDs and the history fixes
+2. Single command, limits and filters, and the queue list
+
+The visualiser can start against step 1.
+
+## Done when
+
+- Each command shows its queue, stage, attempts, error, dependencies and whether it was restored.
+- A single command can be fetched, and the list can be limited, paged and filtered.
+- The list returns at most 100 commands by default, with the total that match.
+- Write responses include the IDs of the commands they created.
+- Unfinished commands are always listed.
+- REST, gRPC and MCP match, with tests and docs.

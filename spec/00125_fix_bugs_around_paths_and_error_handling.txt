@@ -1,0 +1,13 @@
+As a public archive consumer
+I want to list files and handle errors gracefully
+So that it isn't a buggy user experience
+
+Amendments
+
+Given links in the HTML directory listing were missing their leading '/'
+When rendering the listing
+Then use '/' followed by the file path (later replaced by relative links in #180)
+
+Given public data cannot be created while a public archive is being built
+When the error is handled
+Then return it as a PublicArchiveError

@@ -54,6 +54,11 @@ mod tests {
 - MCP API endpoints in /src/tool/*_tool.rs files (and lib.rs), served only on the reserved host `v1.mcp.api`
 - gRPC API endpoints in /src/grpc/*_handler.rs files (and lib.rs) and protobuffers in /proto/*.proto
 
+#### Specs
+- Every pull request must include a spec file for its issue in `spec/`, named `NNNNN_<issue_title_in_snake_case>.txt` (issue number zero-padded to 5 digits), with the issue body as its content.
+- If the implementation differs significantly from the issue, add an `Amendments` section in the same Given/When/Then style (e.g. `spec/00219_*.txt`).
+- If an issue takes several pull requests, add the spec in the first and extend its `Amendments` in the later ones.
+
 #### Key Architectural Components
 - **CachingClient**: Wraps the Autonomi network client with a caching layer.
 - **AccessChecker**: Manages allow/deny lists for addresses.

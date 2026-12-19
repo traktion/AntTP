@@ -1,0 +1,44 @@
+As an AntTP maintainer
+I want a release to be able to wipe the immutable disk cache when it first starts
+So that fixes for bad cache entries (e.g. #274) roll out without asking every user to clear `--map-cache-directory` by hand
+
+Background:
+The foyer hybrid cache is built in `build_foyer_cache` (`src/lib.rs`), and the disk part is kept under `--map-cache-directory` across restarts (`RecoverMode::Quiet`). Entries are keyed by content address and treated as immutable, so a bug that writes wrong bytes under an address (as in #274) leaves bad entries that survive upgrades. Today the only fix is a manual cache clear, which is easy to miss in release notes.
+
+Suggested approach:
+- Add a cache generation number set at build time, e.g. a `CACHE_GENERATION` const (or a `[package.metadata.anttp] cache-generation` value in `Cargo.toml` exported by `build.rs` as `ANTTP_CACHE_GENERATION` and read with `env!`). Bump it in a release that must start from an empty cache.
+- Keep a small marker file in the cache directory (e.g. `.anttp-cache-generation`) holding the generation the cache was written with.
+- At startup, before `build_foyer_cache` opens the disk device: if the marker is missing or has a different generation, remove the cache files, then write the current generation to the marker. If it matches, do nothing.
+- Only remove files foyer owns (the device file or files `FsDeviceBuilder` creates), not the whole directory, because `--map-cache-directory` can be set by the user to a directory that holds other files.
+- Log at `info` when a wipe happens, with the old and new generation.
+- Skip all of this when `immutable_disk_cache_size` is 0 (no disk cache).
+
+Given the disk cache was written by a build with an older cache generation
+When AntTP starts
+Then the cache files are removed, the marker records the new generation, and AntTP starts with an empty disk cache
+
+Given the disk cache marker matches the build's cache generation
+When AntTP starts
+Then the cache is left as it is and recovered as normal
+
+Given the cache directory has no marker (new install, or a cache from before this change)
+When AntTP starts
+Then it is treated as an older generation: the cache files are wiped and the marker is written
+
+Given the cache directory contains files that foyer did not create
+When a wipe happens
+Then those files are left in place
+
+Notes:
+- Treating "no marker" as stale means the first release with this feature also wipes caches written before #274 was fixed. That covers the #274 rollout without a manual clear.
+- Unit test the marker check and wipe against a `tempfile::tempdir()`: missing marker, stale marker, current marker, and unrelated files kept.
+
+Amendments
+
+Given the cache generation cannot be checked or the wipe fails
+When AntTP starts
+Then log an error and run without the disk cache, rather than risk serving bad entries
+
+Given the marker cannot be read, other than being missing or corrupt
+When AntTP starts
+Then do not delete anything, as the cache may be current

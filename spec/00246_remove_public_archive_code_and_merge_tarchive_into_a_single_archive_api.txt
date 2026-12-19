@@ -1,0 +1,50 @@
+As an AntTP user
+I want a single `archive` API, backed by the indexed tar format
+So that there is one clearly named archive type, now that the network has no native archive type
+
+Background:
+The new network only stores chunks and pointers; ant-core has no archive type. AntTP's archives were always a client-side format:
+- **Public archives** came from the old `autonomi` crate's `PublicArchive`. That crate is gone, and all public archive code (`public_archive_*` controller, service, caching client, error, gRPC handler, MCP tool, `public_archive.proto`) is commented out.
+- **Tarchives** are AntTP's own format: a tar file uploaded as public (immutable) data, with an `archive.tar.idx` index as the last entry. This is the only working archive type.
+- **The common archive interface** (#144: `archive_controller`, `archive_service`, `archive_handler`, `archive_tool`, `archive.proto`) dispatches on `ArchiveType` to public archive or tarchive code. The public branch is dead.
+
+Since the #144 interface already uses the names we want (`/archive/*`, `CreateArchive`, archive-named MCP tools), the simplest route is to keep that interface, make it the only one, and implement it with the tarchive code.
+
+Given the public archive code is commented out and can't work on the new network
+When removing it
+Then delete `public_archive_controller.rs`, `public_archive_service.rs`, `public_archive_caching_client.rs`, `public_archive_error.rs`, `public_archive_handler.rs`, `public_archive_tool.rs` and `proto/public_archive.proto`, plus their module declarations, the commented wiring in `lib.rs` and `McpTool`, `build.rs` entries, and the `PUBLIC_ARCHIVE_CACHE_KEY` comment
+And remove `ArchiveType::Public`, `Archive::build_from_public_archive` and the commented public branches in `archive_caching_client` and `archive_service`
+
+Given the common interface and the tarchive interface overlap
+When merging them
+Then keep the `archive`-named REST endpoints, gRPC service and MCP tools, remove their archive type parameter and dispatch, and implement them with the tarchive service
+And move in the tarchive-only operations the common interface lacks: create (`POST /multipart/archive` and `/multipart/archive/{path}`), and list (gRPC `ListArchive`, MCP list tool)
+And delete the tarchive interface: `tarchive_controller.rs`, `tarchive_handler.rs`, `tarchive_tool.rs`, `proto/tarchive.proto`, and the `/tarchive/*` and `/multipart/tarchive/*` routes
+And remove `ArchiveType` if nothing needs it any more (manifest support may need a type again later; see #247)
+
+Given the remaining internals are named `tarchive`
+When renaming
+Then rename `tarchive_service` → `archive_service`, `TArchiveCachingClient` → merge into `ArchiveCachingClient`, `model/tarchive.rs` (`Tarchive`) → into `model/archive.rs`, `tarchive_error` → merge into `archive_error`, `TARCHIVE_CACHE_KEY` → archive cache key, and update function, type, log and test names to match
+And keep the on-network format unchanged (`archive.tar.idx` stays as is), so existing tarchives keep working
+
+Given docs and tests refer to public archives and tarchives
+When updating them
+Then rewrite `docs/archive.md` and `docs/data_types/archives.md` to describe the archive format: a standard tar file, uploaded as public data, with an `archive.tar.idx` index as the last entry (one line per file: `path offset size xorname signature`), and why (many small files in one upload, fewer chunks, and individual files can be fetched by range)
+And update `docs/rest.md`, `docs/grpc.md`, `docs/mcp.md`, `docs/roadmap.md` and the README
+And update the Postman collection (remove the Public Archive and Tarchive folders, make the Archive folder cover create, update, get, list, delete and push) and its README, and the k6 performance tests in `test/performance/src/`
+And update the unit tests (e.g. `archive_helper` and `html_directory_renderer` tests that build `ArchiveType::Public` archives)
+
+Notes:
+- **Breaking change:** `/tarchive/*` REST endpoints, `TarchiveService` gRPC and the `*_tarchive` MCP tools are removed. Archive endpoints no longer take an archive type.
+- Do this together with or after #245 (detection fix), which touches the same caching client.
+- Keep `spec/` as history (don't rename old spec files).
+
+Amendments
+
+Given create, truncate and push return only the archive address
+When an archive is updated with PUT /multipart/archive
+Then return {address} too, instead of empty items and content
+
+Given chunk errors from archive endpoints were reported as a 400 decode error
+When merging the errors
+Then keep the status code of the chunk error

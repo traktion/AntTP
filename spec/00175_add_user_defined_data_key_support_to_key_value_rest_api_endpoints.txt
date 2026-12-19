@@ -1,0 +1,24 @@
+As a key value API consumer
+I want to be able to set the data key for all key/value REST endpoints
+So that I can easily create or retrieve a key/value data based on a different/shared key
+
+Given pointer_controller.rs and pointer_service.rs already support data_key
+When adding data key support to key_value_controller.rs and key_value_service.rs
+Then user pointer_controller.rs and pointer_service.rs as an example
+
+Implementation Notes
+
+- Place any unit tests at the bottom of the same file as the associated production code
+- Increment patch version of anttp package in Cargo.toml
+- Create a copy of this issue description and save to /spec using the name of this issue as the filename (with lower underscore case, starting with the 5 char padded issue number, e.g. 00001_issue_title.txt)
+- Update unit tests to validate the changes
+
+Amendments
+
+Given this issue was closed without a linked pull request
+When this spec was backfilled (see #241)
+Then no data key support was found in key_value_controller.rs or key_value_service.rs, so treat this as not implemented
+
+Given key/value as a whole was commented out in the Autonomi 2.0 migration (#224), and has not been re-enabled since
+When it is re-enabled
+Then add data key support too, using a memorable namespace seed instead of a raw custom key (see #326)

@@ -1,0 +1,30 @@
+## Problem
+
+When the client has been idle for `--idle-disconnect` seconds, `ClientHarness::try_sleep` drops the `Client`, but the underlying saorsa-core `P2PNode` keeps running. Neither ant-core's `Network` nor `P2PNode` stops on drop. The node's background tasks (QUIC keep-alives every 10 s, DHT self-lookups and bucket refreshes) exit only when `P2PNode::stop()`/`shutdown()` is called, and nothing calls it. Those tasks also keep the node alive.
+
+The next request after an idle disconnect then connects a new client and a new node, so each idle/busy cycle leaves one more node running.
+
+## Evidence
+
+The test ran a release build with `--download-threads 8 --uploads-disabled`, traced with `strace` for UDP sends:
+
+| State | UDP sockets | Idle UDP sends | Peers kept alive |
+|---|---|---|---|
+| First download, then "idle timeout exceeded... disconnecting from network" | 2 | ~10/s, unchanged across the disconnect | ~100+ |
+| Second (uncached) download, then idle disconnect | 4 | ~31/s | ~246 distinct endpoints |
+
+The leaked nodes keep NAT mappings open on the router, send keep-alive traffic indefinitely, and all try to recover at once after a laptop resumes from suspend.
+
+## Fix
+
+Shut down the client's P2P node (`client.network().node().shutdown()`) when the harness disconnects for idleness, so its connections, sockets and background tasks are released.
+
+Amendments
+
+Given stopping the node takes about 5 seconds
+When disconnecting an idle client
+Then shut it down after releasing the harness lock, so requests are not held up
+
+Given something in saorsa-core still references the node after it stops
+When it has been shut down
+Then its UDP sockets stay open without traffic, which is a known limit of this fix

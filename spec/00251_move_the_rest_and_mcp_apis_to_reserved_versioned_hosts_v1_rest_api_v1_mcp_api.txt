@@ -1,0 +1,55 @@
+As a software engineer
+I want the REST and MCP APIs served from their own reserved, versioned hosts
+So that AntTP follows a standard naming format, and apps can't reach the API as their own origin
+
+## Background
+
+The API is served at `/anttp-0` (and MCP at `/mcp-0`) on every host AntTP serves. This causes three problems:
+
+- **No browser policy.** Every app is same-origin with the API, so CORS never applies.
+- **No caller identity on reads.** Browsers don't send `Origin` on same-origin GETs, so AntTP can't tell which app is reading.
+- **Path collisions.** The API path takes over the same path in every site's archive.
+
+Moving to a plain `/api/v1` path, as first proposed, would keep all of these and make collisions more likely, because `api/` is a common directory name.
+
+AntTP decides how every host resolves, and the browser (chromium-anttp, or any browser using AntTP as its proxy) sends **all** traffic through AntTP. A host reserved inside AntTP can't be squatted or reach the live web.
+
+## Proposal
+
+- **REST API:** `anttp://v1.rest.api/...` (`http://v1.rest.api/...` through the proxy)
+- **MCP:** `anttp://v1.mcp.api/...`
+- **Reserved TLDs:** `api` and `anttp`. Any `*.api` or `*.anttp` host is routed to AntTP's own services **before** bookmarks or PNR lookup. Unknown reserved hosts return `404` and never fall through to content. Refusing these names in PNR is #308.
+- **Remove `/anttp-0` and `/mcp-0` completely.** No aliases. This is a breaking change, made before the next release for long-term security and simpler routing.
+- **Only known hosts:** the API answers only on its reserved hosts, which blocks DNS rebinding. Tools that call AntTP directly use it as a proxy (e.g. `curl -x localhost:18888 http://v1.rest.api/chunk/...`).
+- **No content rendering:** API hosts return only JSON or `application/octet-stream`, always with `X-Content-Type-Options: nosniff`. Content does not get `nosniff`: its type is guessed from the file extension (`text/html` if there is none), and `nosniff` would stop sites loading scripts and stylesheets by address.
+- **One route table:** mount the API routes with a host guard (e.g. `guard::Host("v1.rest.api")`) and paths relative to the host, instead of `format!("{}...", API_BASE)`.
+- **Swagger UI:** served at `anttp://swagger.anttp`, not on an API host, because it is HTML and JavaScript and must not run with the API's origin. The spec stays on the API host at `v1.rest.api/api-docs/openapi.json`, and OpenAPI `servers` is the scheme-relative `//v1.rest.api`. "Try it out" is an ordinary cross-origin app: writes only work if `swagger.anttp` is in the allow list, which is not added automatically. Moving it later would not break apps.
+- **CORS** on API hosts (reads `*`, writes per allow list) goes in #302, as it uses the allow list.
+
+## CORS in chromium-anttp
+
+Tested with the chromium-anttp build and a fake proxy: no Chromium change is needed. `anttp://` is already a standard, secure, CORS-enabled scheme. Cross-origin calls from `anttp://appa` to `anttp://v1.rest.api` carry `Origin` (as `http://appa`, see #302), including on GETs. Preflights work.
+
+Given an app at `anttp://someapp`
+When it calls `anttp://v1.rest.api/...`
+Then the request is handled by the REST API, with the app's `Origin`
+
+Given a request for `/anttp-0/...` or `/mcp-0/...` on any host
+When it reaches AntTP
+Then it is not handled as an API call
+
+Given a host ending in `.api` or `.anttp` that isn't a known service
+When it is requested
+Then AntTP returns `404` without any bookmark or PNR lookup
+
+Given any API response
+When it is returned
+Then it is JSON or `application/octet-stream`, with `X-Content-Type-Options: nosniff`
+
+## Done when
+
+- REST is served at `v1.rest.api` and MCP at `v1.mcp.api`, and `/anttp-0` and `/mcp-0` are gone.
+- Swagger UI is served at `swagger.anttp` and no longer on every host.
+- OpenAPI `servers` and paths, Swagger, the `tests/http*` suites, controller tests, `docs/*`, `tests/README.md` and `.junie/guidelines.md` use the new hosts.
+- Tests cover reserved hosts (no lookup, `404` for unknown ones) and `nosniff`.
+- Release notes call out the breaking change.

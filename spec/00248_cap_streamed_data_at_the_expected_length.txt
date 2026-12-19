@@ -1,0 +1,21 @@
+As an AntTP user
+I want every response and internal read to contain exactly the requested bytes
+So that a chunk-streamer bug cannot leak neighbouring tar data or produce responses that don't match their Content-Range
+
+Background:
+chunk-streamer 0.7.1 can return extra bytes after `range_to` when a range spans more than one 4 MiB window and ends before the end of the file (traktion/chunk-streamer#7). AntTP passes streams through without trimming them:
+- `file_controller::get_data_archive` / `get_data_xor`: with a body, responses use chunked encoding, so the `Content-Length` AntTP sets is not sent and actix does not cap the stream. A file over 4 MiB inside a tarchive is sent with the following tar data on the end. A 206 response can be longer than its `Content-Range`.
+- `FileService::download_data_bytes` (tarchive/archive file downloads via API/MCP, `app-conf.json`): the result is not trimmed to the file size.
+- `StreamingClient::download_stream`: the result is not trimmed to the derived range.
+
+Given any stream opened for `range_from..=range_to`
+When it is read or sent in a response
+Then no more than `range_to - range_from + 1` bytes are returned (wrap the `ChunkReceiver` in a length-limiting stream; truncate buffers)
+
+Given a file over 4 MiB inside a tarchive
+When it is requested in full, by range, or via `download_data_bytes`
+Then exactly the file's bytes are returned
+
+Notes:
+- Defensive, so keep it even after chunk-streamer#7 is fixed.
+- Add tests with a mock stream that yields too many bytes.

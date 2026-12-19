@@ -1,0 +1,55 @@
+## Problem
+
+When the disk cache is enabled, every chunk read that is served from the hybrid cache writes that chunk to the disk cache again, even when it was found in memory. Repeated reads of a small, fully cached file keep writing about one chunk (up to 4 MB) per request, so disk writes grow with the number of requests rather than the amount of new data.
+
+## Cause
+
+`ChunkCachingClient::chunk_get_internal` (and the archive and archive index lookups) use `HybridCache::get_or_fetch`, and the cache is built with `HybridCachePolicy::WriteOnInsertion`. In foyer 0.22.6, `HybridGetOrFetch::poll` calls `store.enqueue(entry.piece(), false)` for any successful result whose location is not `InMem`:
+
+```rust
+if let Ok(entry) = res.as_ref()
+    && entry.properties().location() != Location::InMem
+    && *this.policy == HybridCachePolicy::WriteOnInsertion
+    && this.store.is_enabled()
+    && !this.ctx.throttled.load(Ordering::Relaxed)
+{
+    this.store.enqueue(entry.piece(), false);
+}
+```
+
+It does not check `entry.source()`, so memory hits (`Source::Memory`) and disk hits (`Source::Disk`) are written to disk again, not just entries fetched from the network (`Source::Outer`). The store's default admission filter admits everything. foyer's `main` branch has the same code, and 0.22.6 is the latest release.
+
+## Evidence
+
+Release 0.27.2 (`79229f1`), run with `--immutable-memory-cache-size 128 --immutable-disk-cache-size 10240`. The test requested one 13 KB image from archive `c9f7d82c…870b5b` repeatedly. The disk cache files are sparse, so `du` shows blocks actually written, and `write_bytes` comes from `/proc/<pid>/io`.
+
+| Point | Disk cache `du` | Process `write_bytes` | Network chunk fetches |
+|---|---|---|---|
+| Startup | 36 KB | 0 | 0 |
+| After the first request | 5 MB | 5.2 MB | 7 |
+| After 200 more (cached) requests | 810 MB | 849 MB | 7 |
+| After 30 s idle | 810 MB | 849 MB | 7 |
+
+That is about 4.2 MB written per cached request, with 1014 chunk reads served from the hybrid cache.
+
+The k6 runs in `test/performance/results/2026-12-11` show the same thing. In the small image test (8 network fetches, about 32 MB of distinct chunks), the disk cache wrote 1.1 GB in 66 s with a 1 GB disk cache, and 8.8 GB in 92 s with a 10 GB disk cache. The 10 GB run was also the slowest of the cached small image runs (10.9 iterations/s, against 16.2 with memory only).
+
+## Impact
+
+- Needless disk writes and SSD wear, proportional to request rate.
+- The block engine keeps cycling regions, which can evict other cached entries from disk even though the working set is small.
+- CPU and I/O overhead on hot paths that should be pure memory hits.
+
+## Possible fixes
+
+- Write to disk only for entries fetched from the network: build with a policy that does not enqueue on `get_or_fetch` hits, and enqueue only on `Source::Outer`. One way is to use `HybridCachePolicy::WriteOnEviction`, which also suits immutable chunks (writes happen once, on eviction from memory). Another is to keep `WriteOnInsertion` and replace `get_or_fetch` with `get`, then fetch and `insert` on a miss. That loses `get_or_fetch`'s request coalescing, which would need replacing.
+- Raise the issue upstream with foyer, so that `HybridGetOrFetch` skips the enqueue for `Source::Memory` and `Source::Disk` hits.
+
+Whatever the fix, add a check that repeated cached reads leave the process's disk `write_bytes` unchanged.
+
+Amendments
+
+Given the possible fixes
+When choosing one
+Then keep WriteOnInsertion and serve hits with get, and only call get_or_fetch on a miss, so concurrent misses still share one fetch
+And use this for chunks, archives, archive indexes and pointers

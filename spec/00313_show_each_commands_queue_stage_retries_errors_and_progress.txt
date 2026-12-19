@@ -1,0 +1,80 @@
+As an AntTP user or app developer
+I want each command to show its queue, stage, retries, error, dependencies, payload and progress
+So that I can see what a network write is doing and why it is held up, from the 3D visualiser (traktion/anttp-visualiser#1) or any other client
+
+Part 2 of the work planned in #298. Follows part 1 (#312).
+
+Given a command is queued, running or finished
+When it is returned by the API
+Then it shows its queue, stage, attempts, error, dependencies, payload, progress, payment batches and whether it was restored from disk
+
+## Command state
+
+Keep the five values of `state` (`WAITING`, `RUNNING`, `COMPLETED`, `ABORTED`, `FAILED`), and add a `stage` with the detail:
+
+| `state` | `stage` | Meaning | Set by |
+|---|---|---|---|
+| `WAITING` | `OFFLINE` | Restored from disk and waiting for a network connection | `start_with`, until `ready` completes |
+| `WAITING` | `QUEUED` | Waiting for its turn in its queue | The registry, when the command is accepted |
+| `WAITING` | `BLOCKED` | At the front of its queue, waiting for the commands in `blocked_by` | `run_lane`, before `wait_for_earlier` |
+| `RUNNING` | `EXECUTING` | Running, with no more detail (e.g. a pointer lookup) | The executor |
+| `RUNNING` | `BATCHING` | Chunks are waiting to join a payment batch | `ChunkBatcher` |
+| `RUNNING` | `QUOTING` | Getting prices | `ChunkUpload`, `PaidPointerWrite` |
+| `RUNNING` | `PAYING` | Waiting for the wallet, or for the payment to confirm | `ChunkUpload`, `PaidPointerWrite` |
+| `RUNNING` | `STORING` | Paid for and being sent to the network | `ChunkUpload`, `PaidPointerWrite` |
+| `RUNNING` | `CHECKING_PAYMENT` | Following up a payment with an unclear outcome | `ChunkUpload`, `PaidPointerWrite` |
+| `RUNNING` | `RETRYING` | Waiting to try again after a recoverable error | `execute_with_retries` |
+| `COMPLETED` | - | Done | |
+| `ABORTED` | `DUPLICATE` | Skipped, as it was identical to the last successful command on its lane | `run_lane` |
+| `FAILED` | - | See `error` | |
+
+We can review at the end whether any stages are surplus. #299 adds `CANCELLED` and #302 adds `NEEDS_APPROVAL`.
+
+## Fields
+
+| Field | Contents |
+|---|---|
+| `stage` | As above |
+| `updated_at` | When anything about the command last changed |
+| `queue` | `type` (`BULK`, `KEYED` or `UNORDERED`) and `lane` number |
+| `blocked_by` | IDs of the commands it is waiting for |
+| `attempt`, `max_attempts`, `next_attempt_at` | Retry progress. There are up to 6 attempts, waiting 1, 4, 9, 16 then 25 seconds between them |
+| `error` | `kind` (`RECOVERABLE`, `UNRECOVERABLE` or `UNRESOLVED`), `message` and `at`. Also set while retrying |
+| `restored` | Whether it was resumed from disk after a restart |
+| `payload` | `address`, `target`, `size` and chunk count, where they apply |
+| `progress` | Chunks stored, out of the total |
+| `batch_ids` | The payment batches its chunks were paid in, in the order they joined, so that chunks paid for together can be grouped |
+
+`batch_ids` is a list, as an upload is spread over many batches (up to 64 chunks each), and a single chunk can leave a batch that paid nothing and join another. A 10 GB upload has about 40.
+
+Remove `properties`, as `payload` and `error` replace it.
+
+## Proposal
+
+- **`CommandContext`:** change the trait to `execute(&self, ctx: &CommandContext)`. The context holds the registry and the command ID, with calls such as `ctx.stage(Stage::Quoting)`, `ctx.progress(stored, total)` and `ctx.batch(id)`. Pass it explicitly rather than as a task-local, as chunk stages change on the batch's own task.
+- **Batches:** `ChunkRequest` carries a copy of the context, so the batch task can update every command in it.
+- **Progress:** `CreatePublicDataCommand` counts each chunk as its `batcher.put` finishes, rather than only when `join_all` returns.
+- **`blocked_by`:** `PendingKeys` keeps sequence numbers only. Map each key to `BTreeMap<sequence, command_id>`, so the IDs of the commands being waited for can be reported.
+- **Errors:** pass the `CommandError` itself to the registry, not `error.to_string()`, so its kind is kept.
+- **Payload:** replace `Command::properties()` with `payload()`, returning a struct.
+- **Queue:** work out `{type, lane}` in `CommandQueue` when a command is accepted (`lane_index` gives the same answer every time for the same command), and store it with the command. Moved here from #312. Keep `{type, lane}` as the executor has them now. #295 may change the lanes later, but this doesn't wait for it.
+
+## Proto
+
+This is the first usable public release since the new ant-core, so `proto/command.proto` doesn't need to stay compatible. Lay the `Command` message out afresh, with no reserved numbers. AntTP Monitor is updated in traktion/anttp-monitor#12.
+
+## Done when
+
+- Each command shows the stages and fields above across REST, gRPC and MCP.
+- Tests cover each stage, `blocked_by`, retry progress, the kind of error, progress and `batch_ids`.
+- The OpenAPI docs and `docs/` are updated, and the patch version is bumped.
+
+Amendments
+
+Given the chunks of one command can be in different stages
+When showing the command's stage
+Then show the stage that is furthest along
+
+Given two commands share the same chunk
+When its batch changes stage
+Then update both commands, and list the batch in batch_ids for both

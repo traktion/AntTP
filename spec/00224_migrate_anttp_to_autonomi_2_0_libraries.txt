@@ -1,0 +1,15 @@
+As a software engineer
+I want to port AntTP from the Autonomi 1.0 libraries to Autonomi 2.0
+So that AntTP can interact with the latest version of the Autonomi Network
+
+Amendments
+
+Given Autonomi 2.0 did not yet support the mutable data types
+When migrating
+Then disable pointers, registers, graph entries and scratchpads, and the features built on them (PNR and key/value), mostly by commenting the code out
+And keep immutable types working, including tarchives and streaming
+
+Given the HTTPS server conflicts with the Autonomi 2.0 libraries
+When migrating
+Then disable HTTPS (re-enabled in #226)
+And temporarily disable the tests that no longer build

@@ -1,0 +1,12 @@
+Update `HtmlDirectoryRenderer` to use relative paths for file and directory links in HTML directory indexes.
+
+### Context
+HTML indexes currently use absolute paths (with a leading `/`), which fails when the archive name is included as part of the root directory in the URL.
+
+### Proposed Changes
+- Modify `src/service/html_directory_renderer.rs` to remove the leading `/` from links.
+- Use `path_detail.display` for relative links, correctly handling both files and subdirectories.
+- Ensure the parent directory link (`../`) remains functional.
+
+### Verification
+- Add a new unit test `test_render_relative_links` to verify that links are relative and `../` is correctly handled.

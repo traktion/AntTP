@@ -1,0 +1,12 @@
+Retrieving a PNR name whose record has a very large `ttl` (e.g. `u64::MAX`) panics the actix worker thread:
+
+```
+panicked at httpdate-1.0.3/src/date.rs:56:13:
+date must be before year 9999
+```
+
+`HeaderBuilder::build_expires_header` computes `SystemTime::now() + Duration::from_secs(ttl)` and converts it to `HttpDate`, which panics for dates beyond year 9999. The TTL comes from the resolved PNR record, so any published record can trigger it.
+
+Also, `build_cache_control_header` falls back to `max-age=0` when the TTL does not fit in `u32`, contradicting the far-future `Expires`.
+
+Fix: clamp the TTL to `u32::MAX` seconds (the same ceiling used for immutable content) for both `Expires` and `Cache-Control: max-age`.

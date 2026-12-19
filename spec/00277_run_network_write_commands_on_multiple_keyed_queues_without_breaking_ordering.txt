@@ -1,0 +1,46 @@
+## Problem
+
+The command executor (`src/client/command/executor.rs`) runs every network write on one queue, one at a time. That makes writes safe, but:
+
+- **Head-of-line blocking:** a large `CreatePublicDataCommand` (archive upload, can take minutes) or a retry backoff (up to 1+4+9+16+25s) holds up every command queued behind it, including small PNR and pointer updates.
+- **No parallelism:** each `chunk_put` collects quotes, pays on-chain, then stores to the close group. Only the payment step needs to run one at a time.
+- **Transient errors drop writes:** `CommandError::from(ant_core::Error)` maps every ant-core error to `Unrecoverable`. A transient failure before payment (quotes, connection, stale nonce) is logged and the write is dropped, while the local cache keeps serving the data as if it had been stored.
+
+## Ordering constraints
+
+| Dependency | How strict | Why |
+|---|---|---|
+| Same pointer address (create → update → finalize) | Must keep order | Update and finalize sign one past the counter the network serves; concurrent commands would sign the same counter. |
+| Finalize-as-transfer → recipient pointer (PNR mutable create) | Hard | `pointer_sign_transfer` requires the recipient to exist on the network. |
+| Pointer → target chunk | Soft | AntTP serves both from cache; other clients may briefly see a dangling pointer. |
+| Chunks among themselves | None | Content-addressed and idempotent. |
+| All paid writes → the one wallet | Payment step must be serialised | `pay_for_storage` / `batch_pay` call `wallet.pay_for_quotes()` without `wallet.lock()`; concurrent payments collide on the nonce. |
+
+## Plan
+
+1. Classify errors: failures before payment are `Recoverable`, failures once payment starts stay `Unrecoverable` (never pay twice).
+2. Keyed lanes: commands expose an ordering key (pointer/chunk address); route to lane `hash(key) % N` with a new `--command-threads` option (1 = current behaviour). Per-key order and duplicate detection are kept per lane. Public data uploads use their own lane.
+3. Transfer dependency: commands can declare keys they depend on; a command waits until no earlier command for those keys is pending.
+
+Follow-ups (separate work):
+
+4. Serialise only the payment step across lanes (ant-core split API: prepare → pay under `wallet.lock()` → store with proof).
+5. Batch queued chunk writes into one payment transaction (`batch_pay` / `batch_upload_chunks`).
+
+Amendments
+
+Given steps 4 and 5 of the plan are separate work
+When implementing this issue
+Then only include steps 1 to 3 (see #287 for the rest)
+And hold the wallet lock for the whole of each paid chunk or pointer write until then
+
+Given failed commands were listed as COMPLETED
+When a command fails
+Then list it as FAILED with its last error
+And allow the same write to be sent again
+
+Given the paid tests found further bugs
+When fixing them
+Then keep a cached pointer whose counter is ahead of the network, so a refresh does not drop a queued write
+And do not disconnect an idle client while a command still holds it
+And raise the limit of the whole archive upload form from 50 MiB to 1 GB

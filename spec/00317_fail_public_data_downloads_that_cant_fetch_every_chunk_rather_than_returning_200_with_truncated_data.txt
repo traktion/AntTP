@@ -1,0 +1,58 @@
+As an AntTP user or app developer
+I want a download that can't fetch all of its chunks to fail
+So that I never get, or pay to re-upload, data that is silently cut short
+
+## What happens
+
+`StreamingClient::download_stream` (`src/client/streaming_client.rs`) reads the data's chunks into a buffer. If a chunk can't be fetched, it logs `Error downloading stream from data address [...]`, stops reading and returns `Ok` with the bytes read so far. Callers can't tell the data is incomplete.
+
+Seen in the paid tests on #316 (`publish_types_on_their_own_lanes`, twice): a chunk of the blog couldn't be fetched from the network, `GET /binary/public_data/{address}` still returned `200`, and the downloads by name and by address had different bytes.
+
+## Where it matters
+
+| Caller | Effect |
+|---|---|
+| `GET /binary/public_data/{address}` (REST), `GetPublicData` (gRPC), `get_public_data` (MCP) | `200` with truncated data |
+| `POST /public_data/{address}` and `POST /archive/{address}` (push) | The truncated data is uploaded and **paid for**, at a new address |
+| `PUT /multipart/archive/...` and `DELETE /archive/...` (update and truncate) | The existing archive is read truncated, then rebuilt and uploaded from it |
+
+Not affected:
+
+- `FileService::download_data_bytes` returns an error when a chunk fails.
+- `ArchiveCachingClient::read_range` checks the length it gets back.
+- Streamed responses (`FileService::download_data_request`, e.g. files served by address) send headers before the data, so a failure there can only end the connection early. That is separate from this issue.
+
+Given data with a chunk that can't be fetched
+When it is downloaded through the public data API
+Then the request fails with an error status, not `200`
+
+Given data with a chunk that can't be fetched
+When it is pushed to the network, or an archive built from it is updated or truncated
+Then nothing is uploaded or paid for
+
+## Proposal
+
+- Return an error from `download_stream` when a chunk fails, as `download_data_bytes` does, rather than `Ok` with a partial buffer. A chunk that can't be found would then map to `404`, and network errors to `502`, as other reads do.
+- Also check that the length read matches the length expected, as `read_range` does, so a short read is caught however it happens.
+- Consider merging `download_stream` and `download_data_bytes`, which do the same thing (there is already a `todo` for it).
+
+## Done when
+
+- A failed chunk makes public data reads fail across REST, gRPC and MCP.
+- Push, archive update and archive truncate stop before uploading anything if the read is incomplete.
+- Unit tests cover a chunk that can't be fetched part way through, using a mock chunk getter.
+- The patch version is bumped.
+
+Amendments
+
+Given chunk-streamer returned a size of 0 when it could not find the size of a stream, which then read 1 byte as if it had succeeded
+When fixing downloads
+Then upgrade to chunk-streamer 0.8.0, which returns an error instead
+
+Given a read fails
+When returning its status
+Then use 404 for a missing chunk, 502 for a chunk that could not be fetched, and 500 for anything else
+
+Given the archive service tests were commented out in the Autonomi 2.0 migration (#224)
+When adding tests
+Then fix and re-enable them

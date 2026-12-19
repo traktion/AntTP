@@ -1,0 +1,40 @@
+## Problem
+
+Release binaries are static musl builds (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`), and AntTP doesn't set a `#[global_allocator]`, so they use musl's built-in allocator. That allocator is known to be slow under multi-threaded load and with repeated large allocations. AntTP's cache-hit path makes many large allocations. `ChunkCachingClient::chunk_get_internal` returns `Bytes::from(cache_entry.value().to_vec())`, a new copy of up to 4 MB for every chunk read, and streaming likely allocates more per chunk. musl's allocator probably serves requests over about 128 KB directly with `mmap`/`munmap`, which means a new mapping and page faults for every chunk. glibc raises its mmap threshold dynamically, and mimalloc and jemalloc cache large blocks.
+
+The #281 before/after runs (`test/performance/results/2026-12-11-281-before-after/`, default cache, the fix built both ways) hint at a gap:
+
+| Build | Large videos, throughput | Small images, throughput | Peak RSS, large | Peak RSS, small |
+|---|---|---|---|---|
+| musl (as released) | 451 MB/s | 59 MB/s | 1086 MB | 277 MB |
+| glibc | 523 MB/s | 55 MB/s | 2025 MB | 611 MB |
+
+That isn't conclusive: each build ran once, over flaky Wi-Fi, and the musl runs started under higher load (straight after a build). The memory difference is clear, though. glibc's per-thread memory pools about double peak RSS. Switching releases to glibc would also lose the portable static binary, which runs on Alpine, older distributions and minimal containers, and wouldn't run where the system glibc is older than CI's (`ubuntu-latest`).
+
+## Proposal
+
+Keep static musl builds, but use a faster allocator as `#[global_allocator]`. Try mimalloc (`mimalloc` crate) first, with jemalloc (`tikv-jemallocator`) as an alternative. Check that both musl targets build in CI, including the aarch64 cross-compile through zig.
+
+## Performance test
+
+Use a fully cached large file, so the test exercises the allocator-heavy cache-hit path directly with no network or Wi-Fi in the measurement:
+
+- **Builds to compare:** musl (current), musl with mimalloc, musl with jemalloc (optional), and glibc as a reference. Build the musl ones for `x86_64-unknown-linux-musl` the same way CI does, and confirm with `file` that they're `static-pie linked`.
+- **Cache:** memory only, large enough to hold the working set. For example, `--immutable-memory-cache-size 128 --immutable-disk-cache-size 0`. The large video set is about 150 MB, roughly 40 chunks. Avoid the disk tier, because it adds page-cache and file I/O noise.
+- **Warm-up:** run one pass of `src/localhost-archive-large-autonomi-http.js` first. In the measured run, the AntTP log must show 0 `from network - storing` lines.
+- **Load:** use a fixed duration, for example `k6 run -u 10 -d 60s`, rather than a fixed number of iterations.
+- **Metrics:** for each run, record throughput (k6 `data_received` rate), request median and p95, AntTP CPU time per GB served (`utime` + `stime` from `/proc/<pid>/stat`, divided by bytes received), peak RSS (`VmHWM`) and the load average. k6 runs on the same machine and uses a lot of CPU at hundreds of MB/s, so CPU per GB shows AntTP's own cost even when k6 limits throughput.
+- **Repeats:** 3 runs per build in alternating order, on a quiet machine (preflight: load, RAM, network, and no other AntTP instances).
+- **Second data point:** fully cached `src/localhost-archive-autonomi-http.js` (small images), which makes smaller allocations and more requests per second.
+- **Results:** store them in a new dated directory under `test/performance/results/`, with a `summary.md` and a chart, as in earlier runs. `run-archive-cache-bench.sh` and `chart.py` from `results/2026-12-11*` can be adapted. Redact the startup seed suggestion and home paths in the logs, as that runner does.
+
+## Done when
+
+- Results show whether mimalloc (or jemalloc) beats musl's allocator on throughput, CPU per GB and RSS, and how both compare with glibc.
+- If one wins, release builds use it, the version is bumped, and the PR includes the results.
+
+Amendments
+
+Given mimalloc and jemalloc were about equally fast, but jemalloc used about 30% less memory at its peak
+When choosing an allocator
+Then use jemalloc (tikv-jemallocator) for the musl builds, and leave other targets on their system allocator

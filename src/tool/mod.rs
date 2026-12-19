@@ -6,7 +6,6 @@ use crate::service::pointer_service::PointerService;
 use crate::service::pnr_service::PnrService;
 use crate::service::archive_service::ArchiveService;
 use crate::service::resolver_service::ResolverService;
-/*use crate::service::key_value_service::KeyValueService;*/
 use crate::service::crypto_service::CryptoService;
 use actix_web::web::Data;
 use rmcp::handler::server::tool::ToolRouter;
@@ -21,7 +20,6 @@ pub mod command_tool;
 pub mod public_data_tool;
 pub mod pointer_tool;
 pub mod resolver_tool;
-pub mod key_value_tool;
 pub mod crypto_tool;
 
 #[derive(Clone)]
@@ -33,7 +31,6 @@ pub struct McpTool {
     pointer_service: Data<PointerService>,
     archive_service: Data<ArchiveService>,
     resolver_service: Data<ResolverService>,
-    /*key_value_service: Data<KeyValueService>,*/
     crypto_service: Data<CryptoService>,
     tool_router: ToolRouter<Self>,
 }
@@ -47,7 +44,6 @@ impl McpTool {
         pointer_service: Data<PointerService>,
         archive_service: Data<ArchiveService>,
         resolver_service: Data<ResolverService>,
-        /*key_value_service: Data<KeyValueService>,*/
         crypto_service: Data<CryptoService>
     ) -> Self {
         Self {
@@ -58,7 +54,6 @@ impl McpTool {
             pointer_service,
             archive_service,
             resolver_service,
-            /*key_value_service,*/
             crypto_service,
             tool_router: Self::chunk_tool_router()
                 + Self::pnr_tool_router()
@@ -67,7 +62,6 @@ impl McpTool {
                 + Self::pointer_tool_router()
                 + Self::archive_tool_router()
                 + Self::resolver_tool_router()
-                /*+ Self::key_value_tool_router()*/
                 + Self::crypto_tool_router()
         }
     }

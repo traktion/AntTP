@@ -336,3 +336,158 @@ mod data_seed {
         assert!(body.contains(message), "expected [{}] in: {}", message, body);
     }
 }
+
+mod text_records {
+    use futures_util::future::join_all;
+    use super::*;
+
+    fn text_record(text: &str) -> Value {
+        json!({ "text": text, "record_type": "TXT", "ttl": 60 })
+    }
+
+    fn zone_url(name: &str) -> String {
+        format!("http://v1.rest.api/pnr/{}", name)
+    }
+
+    async fn create(api: &Api, kind: &str, name: &str, records: Value) -> Value {
+        send_json(api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&json!({ "name": name, "records": records })), 201).await
+    }
+
+    #[tokio::test]
+    async fn text_is_returned_as_it_was_stored() {
+        let api = api();
+        let home = create_chunk(&api, "text home").await;
+        for kind in ["mutable", "immutable"] {
+            let name = unique_name("pnr-text");
+            let records = json!({ "": record(&home), "note": text_record("a \"quoted\"\n\\ caf\u{e9} \u{1f408}"), "empty": text_record("") });
+            let created = create(&api, kind, &name, records.clone()).await;
+            assert_eq!(created["records"], records);
+            assert_eq!(send_json(api.get(&zone_url(&name)), 200).await["records"], records);
+
+            for key in ["note", "empty"] {
+                assert_eq!(send_json(api.get(&format!("{}/{}", zone_url(&name), key)), 200).await, records[key]);
+            }
+            send(api.get(&format!("{}/missing", zone_url(&name))), 404).await;
+        }
+        send(api.get(&format!("{}/note", zone_url(&unique_name("pnr-no-zone")))), 404).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_records_are_refused() {
+        let api = api();
+        let address = create_chunk(&api, "text invalid").await;
+        let name = unique_name("pnr-text-invalid");
+        let records = json!({ "note": text_record("kept") });
+        create(&api, "mutable", &name, records.clone()).await;
+
+        for invalid in [
+            json!({ "record_type": "TXT", "ttl": 60 }),
+            json!({ "record_type": "TXT", "ttl": 60, "text": null }),
+            json!({ "record_type": "TXT", "ttl": 60, "address": address }),
+            json!({ "record_type": "TXT", "ttl": 60, "address": address, "text": "hi" }),
+            json!({ "record_type": "A", "ttl": 60 }),
+            json!({ "record_type": "A", "ttl": 60, "address": "" }),
+            json!({ "record_type": "A", "ttl": 60, "text": "hi" }),
+            json!({ "record_type": "A", "ttl": 60, "address": address, "text": "hi" }),
+            json!({ "record_type": "X", "ttl": 60, "address": address }),
+            json!({ "ttl": 60, "address": address }),
+        ] {
+            let zone = |name: &str| json!({ "name": name, "records": { "bad": invalid } });
+            for kind in ["mutable", "immutable"] {
+                send(api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&zone(&unique_name("pnr-text-refused"))), 400).await;
+            }
+            send(api.put(&zone_url(&name)).json(&zone(&name)), 400).await;
+            send(api.patch(&zone_url(&name)).json(&zone(&name)), 400).await;
+            send(api.put(&format!("{}/bad", zone_url(&name))).json(&invalid), 400).await;
+        }
+        assert_eq!(send_json(api.get(&zone_url(&name)), 200).await["records"], records);
+    }
+
+    #[tokio::test]
+    async fn zone_is_limited_to_a_chunk() {
+        const MIB: usize = 1024 * 1024;
+        let api = api();
+        let name = unique_name("pnr-text-large");
+        // over the 2 MiB that JSON requests are limited to by default
+        create(&api, "mutable", &name, json!({ "large": text_record(&"a".repeat(3 * MIB)) })).await;
+
+        // too large with the record that is there already, and too large once escaped
+        send(api.put(&format!("{}/more", zone_url(&name))).json(&text_record(&"b".repeat(MIB))), 413).await;
+        send(api.put(&zone_url(&name)).json(&json!({ "name": name, "records": { "lines": text_record(&"\n".repeat(2 * MIB)) } })), 413).await;
+        send(api.post("http://v1.rest.api/pnr/mutable")
+            .json(&json!({ "name": unique_name("pnr-text-larger"), "records": { "": text_record(&"c".repeat(4 * MIB)) } })), 413).await;
+
+        let zone = send_json(api.get(&zone_url(&name)), 200).await;
+        assert_eq!(zone["records"].as_object().unwrap().len(), 1);
+        assert_eq!(zone["records"]["large"]["text"].as_str().unwrap().len(), 3 * MIB);
+    }
+
+    #[tokio::test]
+    async fn updates_at_the_same_time_are_all_kept() {
+        let api = api();
+        let name = unique_name("pnr-text-race");
+        create(&api, "mutable", &name, json!({})).await;
+        join_all((0..20).map(|i| {
+            let (key, record) = (format!("r{}", i), text_record(&i.to_string()));
+            let request = if i % 2 == 0 {
+                api.put(&format!("{}/{}", zone_url(&name), key)).json(&record)
+            } else {
+                api.patch(&zone_url(&name)).json(&json!({ "name": name, "records": { key: record } }))
+            };
+            send(request, 200)
+        })).await;
+        let zone = send_json(api.get(&zone_url(&name)), 200).await;
+        for i in 0..20 {
+            assert_eq!(zone["records"][format!("r{}", i)]["text"], i.to_string(), "{}", zone);
+        }
+    }
+
+    #[tokio::test]
+    async fn hosts_serve_the_text() {
+        let api = api();
+        for kind in ["mutable", "immutable"] {
+            let name = unique_name("pnr-text-host");
+            let html = "<script>alert('caf\u{e9}')</script>";
+            create(&api, kind, &name, json!({ "": text_record(html), "note": text_record("a note"), "empty": text_record("") })).await;
+
+            for (url, text) in [
+                (format!("http://{}/", name), html), (format!("http://note.{}/", name), "a note"),
+                (format!("http://empty.{}/", name), ""), (format!("/{}", name), html),
+            ] {
+                let response = send(api.get(&url), 200).await;
+                let headers = response.headers().clone();
+                assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+                assert_eq!(headers["x-content-type-options"], "nosniff");
+                assert_eq!(headers["cache-control"], "max-age=60, public");
+                assert_eq!(response.text().await.unwrap(), text, "{}", url);
+
+                let head = send(api.head(&url), 200).await;
+                assert_eq!(head.headers()["content-type"], headers["content-type"]);
+                assert_eq!(head.headers()["etag"], headers["etag"]);
+                assert_eq!(head.text().await.unwrap(), "");
+                send(api.get(&url).header("if-none-match", &headers["etag"]), 304).await;
+            }
+
+            send(api.get(&format!("http://{}/some/path", name)), 404).await;
+            // a text has no address
+            send(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 404).await;
+            send(api.get(&format!("http://v1.rest.api/resolve/note.{}", name)), 404).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn host_follows_a_change_of_type() {
+        let api = api();
+        let name = unique_name("pnr-text-change");
+        // the same content, so only its type differs
+        let address = create_chunk(&api, "same content").await;
+        create(&api, "mutable", &name, json!({ "www": record(&address) })).await;
+        let url = format!("http://www.{}/", name);
+        let chunk_etag = send(api.get(&url), 200).await.headers()["etag"].clone();
+
+        send_json(api.put(&format!("{}/www", zone_url(&name))).json(&text_record("same content")), 200).await;
+        let response = send(api.get(&url).header("if-none-match", chunk_etag), 200).await;
+        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(response.text().await.unwrap(), "same content");
+    }
+}

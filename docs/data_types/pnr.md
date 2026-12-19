@@ -61,7 +61,11 @@ sequenceDiagram
         AntTP->>Cache: Cache Pointers (record TTL)
     end
     AntTP->>AntTP: Look Up Record for Sub-name
-    AntTP->>AntTP: Serve Archive/File at Record Address
+    alt A Record
+        AntTP->>AntTP: Serve Archive/File at Record Address
+    else TXT Record
+        AntTP->>AntTP: Serve Text of Record
+    end
     AntTP-->>Client: Content
 ```
 
@@ -74,6 +78,9 @@ sequenceDiagram
 *   `PATCH v1.rest.api/pnr/{name}`: Add or replace records in a mutable zone.
 *   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
 *   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name.
+*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone.
+
+A record is either of the type `A`, with an `address`, or `TXT`, with a `text` that is stored in the zone. See [Records and Sub-names](../pnr.md#records-and-sub-names). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
 
 All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
 
@@ -86,12 +93,14 @@ All endpoints accept the `x-data-seed` header, which chooses the namespace of th
 *   `update_pnr_zone`: Replaces the default record of a zone.
 *   `update_pnr_record`: Adds or replaces a record in a zone.
 *   `get_pnr_zone`: Retrieves the zone for a name.
+*   `get_pnr_record`: Retrieves a single record of a zone.
 
 ### gRPC API
 *   `CreatePnr`: Register a name (mutable, or immutable with `is_immutable`).
 *   `UpdatePnr`: Replace the records of a mutable zone.
 *   `UpdatePnrRecord`: Add or replace a record in a mutable zone.
 *   `GetPnr`: Retrieve the zone for a name.
+*   `GetPnrRecord`: Retrieve a single record of a zone.
 
 ## Ownership and Chains
 PNR names can be transferred between owners. Each transfer adds a final pointer to the chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.

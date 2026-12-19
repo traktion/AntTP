@@ -47,12 +47,14 @@ struct UpdatePnrRecordRequest {
     name: String,
     #[schemars(description = "Name of the PNR record to add/update")]
     record: String,
-    #[schemars(description = "Target address of the PNR record")]
-    address: String,
+    #[schemars(description = "Target address of an A record. Leave it out for a TXT record")]
+    address: Option<String>,
+    #[schemars(description = "Text of a TXT record, which is stored in the zone. It is public, and can be empty. Leave it out for an A record")]
+    text: Option<String>,
     #[schemars(description = "Time To Live (TTL) for the PNR record (default: 60)")]
     ttl: u64,
-    #[schemars(description = "Type of the PNR record (A or X) (default: X)")]
-    record_type: Option<String>,
+    #[schemars(description = "Type of the PNR record: A for an address (default), or TXT for a text")]
+    record_type: Option<PnrRecordType>,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
@@ -63,6 +65,16 @@ struct UpdatePnrRecordRequest {
 struct GetPnrRequest {
     #[schemars(description = "Name of the PNR zone")]
     name: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetPnrRecordRequest {
+    #[schemars(description = "Name of the PNR zone")]
+    name: String,
+    #[schemars(description = "Name of the PNR record, or empty for the default one")]
+    record: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
 }
@@ -87,6 +99,12 @@ impl From<PnrZone> for CallToolResult {
     }
 }
 
+impl From<PnrRecord> for CallToolResult {
+    fn from(pnr_record: PnrRecord) -> CallToolResult {
+        CallToolResult::structured(json!(pnr_record))
+    }
+}
+
 #[tool_router(router = pnr_tool_router, vis = "pub")]
 impl McpTool {
 
@@ -98,7 +116,7 @@ impl McpTool {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let pnr_zone = PnrZone::new(
             name,
-            HashMap::from([("".to_string(), PnrRecord::new(address.clone(), PnrRecordType::X, ttl_or_default))]),
+            HashMap::from([("".to_string(), PnrRecord::a(address.clone(), ttl_or_default))]),
             None,
             None
         );
@@ -115,7 +133,7 @@ impl McpTool {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let pnr_zone = PnrZone::new(
             name.clone(),
-            HashMap::from([("".to_string(), PnrRecord::new(address.clone(), PnrRecordType::X, ttl_or_default))]),
+            HashMap::from([("".to_string(), PnrRecord::a(address.clone(), ttl_or_default))]),
             None,
             None
         );
@@ -127,14 +145,11 @@ impl McpTool {
     #[tool(description = "Update or add PNR record to an existing PNR zone")]
     async fn update_pnr_record(
         &self,
-        Parameters(UpdatePnrRecordRequest { name, record, address, ttl, record_type, store_type, data_seed }): Parameters<UpdatePnrRecordRequest>,
+        Parameters(UpdatePnrRecordRequest { name, record, address, text, ttl, record_type, store_type, data_seed }): Parameters<UpdatePnrRecordRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
-        let record_type = match record_type.as_deref() {
-            Some("A") => PnrRecordType::A,
-            _ => PnrRecordType::X,
-        };
-        let pnr_record = PnrRecord::new(address, record_type, ttl_or_default);
+        let record_type = record_type.unwrap_or(PnrRecordType::A);
+        let pnr_record = PnrRecord { address, text, record_type, ttl: ttl_or_default };
         Ok(self.pnr_service.update_pnr_record(
             name, record, pnr_record, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
@@ -146,6 +161,14 @@ impl McpTool {
         Parameters(GetPnrRequest { name, data_seed }): Parameters<GetPnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.pnr_service.get_pnr(name, DataSeed::for_pnr(data_seed).map_err(PointerError::from)?).await?.into())
+    }
+
+    #[tool(description = "Get one record of a PNR zone")]
+    async fn get_pnr_record(
+        &self,
+        Parameters(GetPnrRecordRequest { name, record, data_seed }): Parameters<GetPnrRecordRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.pnr_service.get_pnr_record(name, record, DataSeed::for_pnr(data_seed).map_err(PointerError::from)?).await?.into())
     }
 }
 
@@ -190,9 +213,9 @@ mod tests {
         let request: UpdatePnrRecordRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.name, "test_pnr");
         assert_eq!(request.record, "www");
-        assert_eq!(request.address, "0x123");
+        assert_eq!(request.address.as_deref(), Some("0x123"));
         assert_eq!(request.ttl, 60);
-        assert_eq!(request.record_type, Some("A".to_string()));
+        assert_eq!(request.record_type, Some(PnrRecordType::A));
         assert_eq!(request.store_type, "memory");
     }
 

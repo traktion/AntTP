@@ -7,13 +7,14 @@ use crate::error::{CreateError, GetError, UpdateError};
 use crate::model::pnr::{PnrRecord, PnrZone};
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pointer_service::{Pointer, PointerService};
-use crate::service::{validate_immutable_address, validate_immutable_addresses};
+use crate::service::{validate_immutable_record, validate_immutable_records};
 use actix_web::web::Data;
-use ant_core::data::{DataChunk, XorName};
+use ant_core::data::{DataChunk, XorName, MAX_CHUNK_SIZE};
 use bytes::Bytes;
 use hex::FromHex;
 use log::{info, warn};
 use mockall_double::double;
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
@@ -21,7 +22,7 @@ use tokio::sync::{Mutex, MutexGuard};
 /// Maximum pointer hops followed from the public resolver pointer to the zone chunk.
 const MAX_POINTER_HOPS: usize = 10;
 
-const CREATE_LOCKS: usize = 64;
+const ZONE_LOCKS: usize = 64;
 
 /// Where a PNR name currently resolves to.
 struct PnrChain {
@@ -49,24 +50,26 @@ pub struct PnrService {
     chunk_caching_client: ChunkCachingClient,
     pointer_service: Data<PointerService>,
     /// Held from checking that a name is free until its pointers are written, so that two requests can't
-    /// both claim it, in the same namespace or in different ones. Names share a lock by hash.
-    create_locks: Arc<Vec<Mutex<()>>>,
+    /// both claim it, in the same namespace or in different ones. Also held from reading a zone until its
+    /// change is written, so that two updates at once can't lose one of them. Names share a lock by hash.
+    zone_locks: Arc<Vec<Mutex<()>>>,
 }
 
 impl PnrService {
     pub fn new(chunk_caching_client: ChunkCachingClient, pointer_service: Data<PointerService>) -> Self {
-        Self { chunk_caching_client, pointer_service, create_locks: Arc::new((0..CREATE_LOCKS).map(|_| Mutex::new(())).collect()) }
+        Self { chunk_caching_client, pointer_service, zone_locks: Arc::new((0..ZONE_LOCKS).map(|_| Mutex::new(())).collect()) }
     }
 
-    async fn lock_create(&self, name: &str) -> MutexGuard<'_, ()> {
+    async fn lock_zone(&self, name: &str) -> MutexGuard<'_, ()> {
         let mut hasher = DefaultHasher::new();
         name.hash(&mut hasher);
-        self.create_locks[hasher.finish() as usize % CREATE_LOCKS].lock().await
+        self.zone_locks[hasher.finish() as usize % ZONE_LOCKS].lock().await
     }
 
     pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        let _create_lock = self.lock_create(&pnr_zone.name).await;
+        validate_records(&pnr_zone.records).map_err(CreateError::InvalidData)?;
+        let _zone_lock = self.lock_zone(&pnr_zone.name).await;
         self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
         if data_seed != DataSeed::Personal {
             self.ensure_personal_pointer_unused(&pnr_zone.name, &store_type).await?;
@@ -99,8 +102,9 @@ impl PnrService {
 
     pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        validate_immutable_addresses(&pnr_zone.records)?;
-        let _create_lock = self.lock_create(&pnr_zone.name).await;
+        validate_records(&pnr_zone.records).map_err(CreateError::InvalidData)?;
+        validate_immutable_records(&pnr_zone.records)?;
+        let _zone_lock = self.lock_zone(&pnr_zone.name).await;
         self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
 
         // 1. zone chunk, 2. public resolver pointer frozen on it
@@ -116,8 +120,15 @@ impl PnrService {
         Ok(PnrZone::new(pnr_zone.name, pnr_zone.records, resolver_pointer.address, None).with_command_ids(command_ids))
     }
 
-    pub async fn update_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
+    pub async fn update_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
+        validate_records(&pnr_zone.records).map_err(UpdateError::InvalidData)?;
+        let _zone_lock = self.lock_zone(&name).await;
+        self.write_update(name, pnr_zone, store_type, data_seed).await
+    }
+
+    /// Replaces the zone. The lock of the name must be held.
+    async fn write_update(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = pnr_zone.name.trim().to_string();
 
         let chain = self.resolve_chain(&name, data_seed.clone()).await?;
@@ -159,8 +170,8 @@ impl PnrService {
 
         if chain.personal_address.is_none() {
             pnr_zone.records.retain(|key, record| {
-                if let Err(e) = validate_immutable_address(&record.address) {
-                    warn!("Removing invalid immutable address for record '{}' in immutable PNR zone '{}': {}", key, name, e);
+                if let Err(e) = validate_immutable_record(record) {
+                    warn!("Removing invalid record '{}' in immutable PNR zone '{}': {}", key, name, e);
                     false
                 } else {
                     true
@@ -171,23 +182,30 @@ impl PnrService {
         Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), chain.personal_address))
     }
 
-    pub async fn append_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        let name = name.trim().to_string();
-        pnr_zone.name = pnr_zone.name.trim().to_string();
+    pub async fn get_pnr_record(&self, name: String, record_key: String, data_seed: DataSeed) -> Result<PnrRecord, PointerError> {
+        let record_key = record_key.trim();
+        self.get_pnr(name.clone(), data_seed).await?.records.remove(record_key)
+            .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", name.trim(), record_key)).into())
+    }
 
-        let mut existing_pnr_zone = self.get_pnr(name.clone(), data_seed.clone()).await?;
-        merge_records(&mut existing_pnr_zone, pnr_zone.records);
-
-        self.update_pnr(name, existing_pnr_zone, store_type, data_seed).await
+    pub async fn append_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
+        self.merge_into_pnr(name, pnr_zone.records, store_type, data_seed).await
     }
 
     pub async fn update_pnr_record(&self, name: String, record_key: String, record: PnrRecord, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
+        self.merge_into_pnr(name, [(record_key, record)].into(), store_type, data_seed).await
+    }
+
+    /// Adds the records to the zone, replacing the ones with the same names.
+    async fn merge_into_pnr(&self, name: String, records: HashMap<String, PnrRecord>, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
+        validate_records(&records).map_err(UpdateError::InvalidData)?;
+        let _zone_lock = self.lock_zone(&name).await;
 
         let mut existing_pnr_zone = self.get_pnr(name.clone(), data_seed.clone()).await?;
-        merge_records(&mut existing_pnr_zone, [(record_key, record)].into());
+        merge_records(&mut existing_pnr_zone, records);
 
-        self.update_pnr(name, existing_pnr_zone, store_type, data_seed).await
+        self.write_update(name, existing_pnr_zone, store_type, data_seed).await
     }
 
     async fn read_zone(&self, zone_address: &str) -> Result<PnrZone, PointerError> {
@@ -201,6 +219,10 @@ impl PnrService {
     async fn put_zone(&self, pnr_zone: &PnrZone, store_type: StoreType) -> Result<(String, Vec<String>), PointerError> {
         let zone_json = serde_json::to_vec(pnr_zone)
             .map_err(|e| CreateError::Serialization(e.to_string()))?;
+        if zone_json.len() > MAX_CHUNK_SIZE {
+            return Err(CreateError::TooLarge(format!(
+                "PNR zone [{}] would be [{}] bytes as JSON, but a zone can be [{}] at most", pnr_zone.name, zone_json.len(), MAX_CHUNK_SIZE)).into());
+        }
         let written = self.chunk_caching_client
             .chunk_put(&DataChunk::from_content(Bytes::from(zone_json)), store_type).await
             .map_err(zone_error)?;
@@ -286,7 +308,14 @@ fn validate_name(name: &str) -> Result<String, PointerError> {
     }
 }
 
-fn merge_records(pnr_zone: &mut PnrZone, records: std::collections::HashMap<String, PnrRecord>) {
+fn validate_records(records: &HashMap<String, PnrRecord>) -> Result<(), String> {
+    for (key, record) in records {
+        record.content().map_err(|e| format!("Invalid PNR record '{}': {}", key, e))?;
+    }
+    Ok(())
+}
+
+fn merge_records(pnr_zone: &mut PnrZone, records: HashMap<String, PnrRecord>) {
     for (key, record) in records {
         pnr_zone.records.insert(key.trim().to_string(), record);
     }
@@ -305,31 +334,30 @@ mod tests {
     use super::*;
     use crate::client::{MockChunkCachingClient, MockPointerCachingClient};
     use crate::config::anttp_config::AntTpConfig;
-    use crate::model::pnr::PnrRecordType;
     use crate::service::resolver_service::MockResolverService;
     use crate::service::{get_secret_key, pointer_key_from_name};
     use ant_core::data::{PointerTarget, PointerTargetKind, FINAL_COUNTER};
     use clap::Parser;
-    use std::collections::HashMap;
 
     #[test]
     fn test_merge_records_trims_and_replaces() {
         let mut zone = PnrZone::new("example".to_string(), HashMap::from([
-            ("old".to_string(), PnrRecord::new("addr1".to_string(), PnrRecordType::A, 60)),
-            ("keep".to_string(), PnrRecord::new("addr2".to_string(), PnrRecordType::A, 60)),
+            ("old".to_string(), PnrRecord::a("addr1".to_string(), 60)),
+            ("keep".to_string(), PnrRecord::a("addr2".to_string(), 60)),
         ]), None, None);
 
         merge_records(&mut zone, HashMap::from([
-            ("old".to_string(), PnrRecord::new("addr3".to_string(), PnrRecordType::X, 120)),
-            (" new ".to_string(), PnrRecord::new("addr4".to_string(), PnrRecordType::A, 60)),
+            ("old".to_string(), PnrRecord::a("addr3".to_string(), 120)),
+            ("text".to_string(), PnrRecord::txt("hello".to_string(), 60)),
+            (" new ".to_string(), PnrRecord::a("addr4".to_string(), 60)),
         ]));
 
-        assert_eq!(zone.records.len(), 3);
-        assert_eq!(zone.records.get("old").unwrap().address, "addr3");
+        assert_eq!(zone.records.len(), 4);
+        assert_eq!(zone.records.get("old").unwrap().address.as_deref(), Some("addr3"));
         assert_eq!(zone.records.get("old").unwrap().ttl, 120);
-        assert!(matches!(zone.records.get("old").unwrap().record_type, PnrRecordType::X));
-        assert_eq!(zone.records.get("keep").unwrap().address, "addr2");
-        assert_eq!(zone.records.get("new").unwrap().address, "addr4");
+        assert_eq!(zone.records.get("text").unwrap().text.as_deref(), Some("hello"));
+        assert_eq!(zone.records.get("keep").unwrap().address.as_deref(), Some("addr2"));
+        assert_eq!(zone.records.get("new").unwrap().address.as_deref(), Some("addr4"));
     }
 
     #[test]
@@ -349,13 +377,15 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_immutable_addresses() {
-        let valid = HashMap::from([("valid".to_string(), PnrRecord::new("a".repeat(64), PnrRecordType::A, 60))]);
-        assert!(validate_immutable_addresses(&valid).is_ok());
-        let too_short = HashMap::from([("invalid".to_string(), PnrRecord::new("a".repeat(63), PnrRecordType::A, 60))]);
-        assert!(validate_immutable_addresses(&too_short).is_err());
-        let non_hex = HashMap::from([("invalid".to_string(), PnrRecord::new("g".repeat(64), PnrRecordType::A, 60))]);
-        assert!(validate_immutable_addresses(&non_hex).is_err());
+    fn test_validate_immutable_records() {
+        let valid = HashMap::from([("valid".to_string(), PnrRecord::a("a".repeat(64), 60))]);
+        assert!(validate_immutable_records(&valid).is_ok());
+        let too_short = HashMap::from([("invalid".to_string(), PnrRecord::a("a".repeat(63), 60))]);
+        assert!(validate_immutable_records(&too_short).is_err());
+        let non_hex = HashMap::from([("invalid".to_string(), PnrRecord::a("g".repeat(64), 60))]);
+        assert!(validate_immutable_records(&non_hex).is_err());
+        let text = HashMap::from([("text".to_string(), PnrRecord::txt("hello".to_string(), 60))]);
+        assert!(validate_immutable_records(&text).is_ok());
     }
 
     const TARGET: [u8; 32] = [7; 32];
@@ -428,5 +458,36 @@ mod tests {
             let updated = service.update_pnr("mycat".to_string(), zone(), StoreType::Network, seed.clone()).await;
             assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::InvalidData(_)))), "{:?}", seed);
         }
+    }
+
+    #[tokio::test]
+    async fn test_invalid_records_are_refused_before_writing() {
+        let service = read_only_service(&config("the seed of the creator"), vec![]);
+        let invalid = PnrRecord { address: None, ..PnrRecord::a("ab".to_string(), 60) };
+        let zone = || PnrZone::new("mycat".to_string(), HashMap::from([("www".to_string(), invalid.clone())]), None, None);
+        let (name, store, seed) = (|| "mycat".to_string(), StoreType::Network, DataSeed::Resolver);
+        for result in [
+            service.create_mutable_pnr(zone(), store.clone(), seed.clone()).await,
+            service.create_immutable_pnr(zone(), store.clone(), seed.clone()).await,
+            service.update_pnr(name(), zone(), store.clone(), seed.clone()).await,
+            service.append_pnr(name(), zone(), store.clone(), seed.clone()).await,
+            service.update_pnr_record(name(), "www".to_string(), invalid.clone(), store, seed).await,
+        ] {
+            assert!(matches!(result, Err(PointerError::CreateError(CreateError::InvalidData(_)) | PointerError::UpdateError(UpdateError::InvalidData(_)))), "{:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_can_fill_a_chunk_but_not_more() {
+        let zone = |text: usize| PnrZone::new("mycat".to_string(), HashMap::from([("".to_string(), PnrRecord::txt("a".repeat(text), 60))]), None, None);
+        let room = MAX_CHUNK_SIZE - serde_json::to_vec(&zone(0)).unwrap().len();
+        let mut service = read_only_service(&config("the seed of the creator"), vec![]);
+        // the mocks panic on a write
+        let refused = service.create_mutable_pnr(zone(room + 1), StoreType::Network, DataSeed::Resolver).await;
+        assert!(matches!(refused, Err(PointerError::CreateError(CreateError::TooLarge(_)))), "{:?}", refused);
+
+        service.chunk_caching_client.expect_chunk_put().once()
+            .returning(|chunk, _| Ok(crate::client::Written::new(chunk.address, None)));
+        service.put_zone(&zone(room), StoreType::Network).await.unwrap();
     }
 }

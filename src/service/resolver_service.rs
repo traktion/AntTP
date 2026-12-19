@@ -17,6 +17,7 @@ use actix_web::web::Data;
 /*#[double]
 use crate::service::bookmark_resolver::BookmarkResolver;*/
 use mockall_double::double;
+use crate::service::pointer_name_resolver::{ResolvedContent, ResolvedRecord};
 
 #[derive(Clone)]
 pub struct ResolvedAddress {
@@ -28,11 +29,24 @@ pub struct ResolvedAddress {
     pub is_modified: bool,
     pub is_allowed: bool,
     pub ttl: u64,
+    /// Text of a PNR `TXT` record, which is served instead of data at an address. `xor_name` is then a
+    /// hash of the text, for the ETag.
+    pub text: Option<String>,
 }
+
+/// BLAKE3 derive-key context for the ETag of a text. It differs from the address of a chunk with the same
+/// content, as that is served with another content type.
+const TEXT_ETAG_CONTEXT: &str = "anttp.pnr.text.etag.v1";
 
 impl ResolvedAddress {
     pub fn new(is_found: bool, archive: Option<Archive>, xor_name: XorName, file_path: String, is_resolved_from_mutable: bool, is_modified: bool, is_allowed: bool, ttl: u64) -> Self {
-        ResolvedAddress { is_found, archive, xor_name, file_path, is_resolved_from_mutable, is_modified, is_allowed, ttl }
+        ResolvedAddress { is_found, archive, xor_name, file_path, is_resolved_from_mutable, is_modified, is_allowed, ttl, text: None }
+    }
+
+    fn from_text(text: String, is_allowed: bool, ttl: u64, is_modified: impl FnOnce(&String) -> bool) -> Self {
+        let hash = blake3::derive_key(TEXT_ETAG_CONTEXT, text.as_bytes());
+        let is_modified = is_modified(&hex::encode(hash));
+        ResolvedAddress { text: Some(text), ..Self::new(true, None, hash, "".to_string(), true, is_modified, is_allowed, ttl) }
     }
 }
 
@@ -173,14 +187,24 @@ impl ResolverService {
             debug!("found PNR record for [{}]", archive_directory);
 
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
-            Box::pin(self.resolve_archive_or_file(
-                &resolved_address.address, archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await
+            match resolved_address.content {
+                ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
+                    &address, archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
+                ResolvedContent::Text(text) if archive_file_path.is_empty() => Some(ResolvedAddress::from_text(
+                    text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag))),
+                // a text has no files in it
+                ResolvedContent::Text(_) => None,
+            }
         } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_file_name).await {
             debug!("found PNR record for [{}]", archive_file_name);
 
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
-            Box::pin(self.resolve_archive_or_file(
-                archive_directory, &resolved_address.address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await
+            match resolved_address.content {
+                ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
+                    archive_directory, &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
+                // only served by its own name, not as a file of something that wasn't found
+                ResolvedContent::Text(_) => None,
+            }
         } else {
             debug!("Failed to find archive or filename [{:?}]", archive_file_name);
             None
@@ -235,12 +259,13 @@ impl ResolverService {
         None
     }
 
+    /// The address that the name leads to. A name with a text has none.
     pub async fn resolve_name(&self, name: &String) -> Option<String> {
         match self.resolve_bookmark(name).await {
             Some(resolved_address) => Some(resolved_address.to_string()),
             None => match self.pointer_name_resolver.resolve(name).await {
-                Some(resolved_address) => Some(resolved_address.address.to_string()),
-                None => None
+                Some(ResolvedRecord { content: ResolvedContent::Address(address), .. }) => Some(address),
+                Some(ResolvedRecord { content: ResolvedContent::Text(_), .. }) | None => None
             }
         }
     }
@@ -306,7 +331,7 @@ impl ResolverService {
 mod tests {
     use super::*;
     use crate::client::MockArchiveCachingClient;
-    use crate::service::pointer_name_resolver::{MockPointerNameResolver, ResolvedRecord};
+    use crate::service::pointer_name_resolver::MockPointerNameResolver;
     use actix_http::header::HeaderMap;
 
     const TARGET_ADDRESS: &str = "a40e045a6fbed33b27039aa8383c9dbf286e19a7265141c2da3085e0c8571527";
@@ -323,7 +348,7 @@ mod tests {
         let mut mock_pnr = MockPointerNameResolver::default();
         mock_pnr.expect_is_resolved().returning(move |n| n == name);
         mock_pnr.expect_resolve().returning(move |n| {
-            if n == name { Some(ResolvedRecord::new(TARGET_ADDRESS.to_string(), ttl)) } else { None }
+            if n == name { Some(ResolvedRecord::address(TARGET_ADDRESS.to_string(), ttl)) } else { None }
         });
         mock_pnr
     }
@@ -362,5 +387,26 @@ mod tests {
     async fn test_resolve_unknown_name_not_found() {
         let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("my-site", 60));
         assert!(service.resolve("unknown", "", &HeaderMap::new()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_text() {
+        let mut mock_pnr = MockPointerNameResolver::default();
+        mock_pnr.expect_is_resolved().returning(|name| name == "note");
+        mock_pnr.expect_resolve().returning(|name| (name == "note").then(|| ResolvedRecord::text("hello".to_string(), 60)));
+        let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
+
+        // by host, and by path on AntTP's own address
+        for (host, path) in [("note", ""), ("", "note"), ("", "note/")] {
+            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap();
+            assert_eq!((resolved.text.as_deref(), resolved.ttl, resolved.is_modified), (Some("hello"), 60, true));
+
+            let mut headers = HeaderMap::new();
+            headers.insert(IF_NONE_MATCH, format!("\"{}\"", hex::encode(resolved.xor_name)).parse().unwrap());
+            assert!(!service.resolve(host, path, &headers).await.unwrap().is_modified);
+        }
+        assert!(service.resolve("note", "some/path", &HeaderMap::new()).await.is_none());
+        assert!(service.resolve("", "unknown/note", &HeaderMap::new()).await.is_none());
+        assert_eq!(service.resolve_name(&"note".to_string()).await, None);
     }
 }

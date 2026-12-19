@@ -112,3 +112,31 @@ async fn pnr_tools_take_an_optional_data_seed() {
 
     assert!(call_tool(&mcp, "get_pnr_zone", json!({ "name": "any", "data_seed": "personal " })).await.is_err());
 }
+
+#[tokio::test]
+async fn pnr_tools_take_text_records() {
+    let mcp = mcp_client(server()).await;
+    let name = unique_name("mcp-text");
+    let address = "ab".repeat(32);
+    call_tool(&mcp, "create_pnr_zone", json!({ "name": name, "address": address, "ttl": 60, "store_type": "memory" })).await.unwrap();
+    let update = |fields: Value| {
+        let mut arguments = json!({ "name": name, "record": "note", "ttl": 60, "store_type": "memory" });
+        arguments.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        call_tool(&mcp, "update_pnr_record", arguments)
+    };
+    update(json!({ "record_type": "TXT", "text": "hello" })).await.unwrap();
+    for (record, expected) in [
+        ("", json!({ "address": address, "record_type": "A", "ttl": 60 })),
+        ("note", json!({ "text": "hello", "record_type": "TXT", "ttl": 60 })),
+    ] {
+        assert_eq!(call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": record })).await.unwrap(), expected);
+    }
+    assert!(call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": "missing" })).await.is_err());
+
+    for invalid in [
+        json!({ "record_type": "X", "address": address }), json!({ "record_type": "TXT" }), json!({ "text": "hello" }),
+        json!({ "record_type": "TXT", "text": "hello", "address": address }), json!({}),
+    ] {
+        assert!(update(invalid.clone()).await.is_err(), "{}", invalid);
+    }
+}

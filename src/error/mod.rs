@@ -29,7 +29,7 @@ pub enum CreateError {
     TemporaryStorage(String),
     #[error("write queue is full: {0}")]
     QueueFull(String),
-    #[error("too large for the write queue: {0}")]
+    #[error("too large: {0}")]
     TooLarge(String),
     #[error("invalid data: {0}")]
     InvalidData(String),

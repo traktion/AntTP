@@ -1,9 +1,9 @@
-use actix_http::header::HeaderMap;
+use actix_http::header::{HeaderMap, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use actix_web::dev::ConnectionInfo;
 use actix_web::web::Data;
 use log::debug;
-use mime::{Mime, APPLICATION_JSON, TEXT_HTML};
+use mime::{Mime, APPLICATION_JSON, TEXT_HTML, TEXT_PLAIN_UTF_8};
 use mockall_double::double;
 #[double]
 use crate::client::ArchiveCachingClient;
@@ -91,6 +91,9 @@ async fn fetch_public_data(
                 Err(GetError::AccessNotAllowed(format!("Access forbidden: {}", hex::encode(resolved_address.xor_name))).into())
             } else if !resolved_address.is_modified {
                 Ok(build_not_modified_response(&resolved_address, &header_builder))
+            } else if let Some(text) = &resolved_address.text {
+                debug!("Serving the text of a PNR record");
+                Ok(build_text_response(text, &resolved_address, &header_builder))
             } else if resolved_address.archive.is_some() {
                 debug!("Retrieving file from archive [{}]", hex::encode(resolved_address.xor_name));
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
@@ -153,6 +156,18 @@ fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builde
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
         .insert_header(header_builder.build_server_header())
         .finish()
+}
+
+/// Always plain text, which a browser must not run as HTML. The body is left out for a HEAD request.
+fn build_text_response(text: &str, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder) -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
+        .insert_header(header_builder.build_server_header())
+        .insert_header(header_builder.build_content_type_header_from_mime(&TEXT_PLAIN_UTF_8))
+        .insert_header((X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .body(text.to_string())
 }
 
 fn build_moved_permanently_response(request_path: &str, header_builder: &HeaderBuilder) -> HttpResponse {

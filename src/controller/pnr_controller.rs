@@ -14,7 +14,8 @@ use crate::service::pnr_service::PnrService;
     ),
     responses(
         (status = CREATED, description = "PNR zone created successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -42,7 +43,8 @@ pub async fn post_mutable_pnr(
     ),
     responses(
         (status = CREATED, description = "Immutable PNR zone created successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -77,7 +79,8 @@ pub async fn post_immutable_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone updated successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
     ),
 )]
 pub async fn put_pnr(
@@ -109,7 +112,8 @@ pub async fn put_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone records appended/replaced successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
     ),
 )]
 pub async fn patch_pnr(
@@ -169,7 +173,8 @@ pub async fn get_pnr(
     ),
     responses(
         (status = OK, description = "PNR record added/updated successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR record body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "PNR record body or x-data-seed was invalid"),
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
     ),
 )]
 pub async fn put_pnr_record(
@@ -183,5 +188,33 @@ pub async fn put_pnr_record(
     debug!("Updating PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
         pnr_service.update_pnr_record(name, record_key, pnr_record.into_inner(), get_store_type(&request), pnr_data_seed(&request)?).await?
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/pnr/{name}/{record}",
+    params(
+        ("name", description = "PNR zone name"),
+        ("record", description = "PNR record key"),
+        ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
+        example = "resolver"),
+    ),
+    responses(
+        (status = OK, description = "PNR record retrieved successfully", body = PnrRecord),
+        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
+        (status = NOT_FOUND, description = "PNR zone or record not found")
+    ),
+)]
+pub async fn get_pnr_record(
+    path: web::Path<(String, String)>,
+    pnr_service: Data<PnrService>,
+    request: HttpRequest,
+) -> Result<HttpResponse, PointerError> {
+    let (name, record_key) = path.into_inner();
+
+    debug!("Getting PNR record {} in zone {}", record_key, name);
+    Ok(HttpResponse::Ok().json(
+        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?).await?
     ))
 }

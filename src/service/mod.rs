@@ -22,7 +22,7 @@ use ant_core::data::XorName;
 use hex::FromHex;
 use crate::error::chunk_error::ChunkError;
 use crate::error::pointer_error::PointerError;
-use crate::model::pnr::PnrRecord;
+use crate::model::pnr::{PnrRecord, PnrRecordContent};
 use std::collections::HashMap;
 use saorsa_pqc::api::sig::{ml_dsa_65, MlDsaPublicKey, MlDsaSecretKey};
 
@@ -63,11 +63,20 @@ pub fn validate_immutable_address(address: &str) -> Result<(), ChunkError> {
     Ok(())
 }
 
-pub fn validate_immutable_addresses(records: &HashMap<String, PnrRecord>) -> Result<(), PointerError> {
+/// An `A` record of an immutable zone needs an immutable address. A `TXT` record has no address.
+pub fn validate_immutable_record(record: &PnrRecord) -> Result<(), CreateError> {
+    match record.content() {
+        Ok(PnrRecordContent::Address(address)) => validate_immutable_address(address).map_err(|e| CreateError::InvalidData(e.to_string())),
+        Ok(PnrRecordContent::Text(_)) => Ok(()),
+        Err(e) => Err(CreateError::InvalidData(e.to_string())),
+    }
+}
+
+pub fn validate_immutable_records(records: &HashMap<String, PnrRecord>) -> Result<(), PointerError> {
     for (key, record) in records {
-        if let Err(e) = validate_immutable_address(&record.address) {
+        if let Err(e) = validate_immutable_record(record) {
             return Err(PointerError::CreateError(CreateError::InvalidData(format!(
-                "Invalid immutable address for record '{}': {}",
+                "Invalid record '{}' for an immutable zone: {}",
                 key, e
             ))));
         }

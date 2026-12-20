@@ -7,6 +7,7 @@ use crate::cors::parse_origin;
 use crate::error::CreateError;
 use saorsa_pqc::api::sig::{MlDsaPublicKey, MlDsaSecretKey};
 use saorsa_pqc::ml_dsa_65;
+use ant_core::data::XorName;
 
 /// Default public passphrase for the shared PNR resolver key. Changing it moves the public namespace.
 pub const DEFAULT_RESOLVER_SEED: &'static str = "anttp.resolver.v1";
@@ -41,6 +42,11 @@ pub struct AntTpConfig {
     /// Private passphrase used to derive your personal (app) key. Keep it secret and hard to guess
     #[arg(short, long, default_value = "")]
     pub app_private_seed: String,
+
+    /// Address of the identity document that holds the app key (see POST /identity), which
+    /// signed data can refer to. After a rotation, set it to the new document
+    #[arg(long, default_value = "", value_parser = parse_identity_address)]
+    pub app_identity: String,
 
     /// Public, well-known passphrase used to derive the shared PNR resolver key
     #[arg(short, long, default_value = DEFAULT_RESOLVER_SEED)]
@@ -141,6 +147,12 @@ impl AntTpConfig {
                 warn!("App/personal private seed is shorter than {} characters and may be guessed", MIN_APP_SEED_LENGTH);
             }
         }
+        if !ant_tp_config.app_identity.is_empty() {
+            info!("App identity: [{}]", ant_tp_config.app_identity);
+            if ant_tp_config.app_private_seed.is_empty() {
+                warn!("An app identity is set without an app private seed, so it can't be used");
+            }
+        }
         info!("Bookmarks address: {:?}", ant_tp_config.bookmarks_address);
         info!("Cached mutable TTL: {:?}", ant_tp_config.cached_mutable_ttl);
         info!("Map cache directory: {:?}", ant_tp_config.map_cache_directory);
@@ -212,6 +224,11 @@ impl AntTpConfig {
         blake3::derive_key(APP_SEED_CONTEXT, app_private_seed.as_bytes())
     }
 
+    /// Address of the identity document of the app key, if one is configured.
+    pub fn get_app_identity(&self) -> Option<XorName> {
+        crate::model::identity::parse_address(&self.app_identity).ok()
+    }
+
     /// Derives the shared resolver key from the public resolver seed passphrase.
     pub fn get_resolver_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
         if self.resolver_seed.is_empty() {
@@ -234,9 +251,29 @@ impl AntTpConfig {
     }
 }
 
+/// An identity document address is 64 hex characters, or empty for none.
+fn parse_identity_address(address: &str) -> Result<String, String> {
+    if address.is_empty() {
+        return Ok(String::new());
+    }
+    crate::model::identity::parse_address(address).map(hex::encode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_app_identity_is_an_address() {
+        let address = "ab".repeat(32);
+        let config = AntTpConfig::try_parse_from(["anttp", "--app-identity", &address.to_uppercase()]).unwrap();
+        assert_eq!(config.app_identity, address);
+        assert_eq!(config.get_app_identity(), Some([0xab; 32]));
+        assert_eq!(AntTpConfig::try_parse_from(["anttp"]).unwrap().get_app_identity(), None);
+        for invalid in ["ab", "not hex", &"ab".repeat(1952)] {
+            assert!(AntTpConfig::try_parse_from(["anttp", "--app-identity", invalid]).is_err(), "{}", invalid);
+        }
+    }
 
     #[test]
     fn test_resolver_seed_default_derives_stable_key() {

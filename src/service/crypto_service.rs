@@ -6,12 +6,99 @@ use saorsa_pqc::ml_dsa_65;
 use saorsa_pqc::api::{MlDsaPublicKey, MlDsaSignature};
 use crate::config::anttp_config::AntTpConfig;
 use crate::error::crypto_error::CryptoError;
+pub use crate::service::identity_service::KeyStatus;
 
-#[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Default)]
 pub struct Crypto {
     pub signature: Option<String>,
-    pub verified: Option<bool>,
+    /// `true` or `false`, or `pending` when the signature and the chain of an identity are valid,
+    /// but the status of its key could not be found. Only set in responses
+    pub verified: Option<Verified>,
+    /// Status of the key of the identity document that was given instead of a public key:
+    /// current, superseded, compromised or unresolved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub key_status: Option<KeyStatus>,
+    /// Address of the first document of the identity that was given instead of a public key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub identity: Option<String>,
+    /// Address of the newest document of the identity, as far as it could be followed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(read_only)]
+    pub head: Option<String>,
 }
+
+impl Crypto {
+    pub fn new(signature: Option<String>) -> Self {
+        Crypto { signature, ..Default::default() }
+    }
+}
+
+/// Whether a signature is verified. It is `true` or `false` in JSON, or `"pending"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verified {
+    True,
+    False,
+    /// The signature and the chain of the identity are valid, but the key status is unresolved
+    Pending,
+}
+
+impl From<bool> for Verified {
+    fn from(verified: bool) -> Self {
+        if verified { Verified::True } else { Verified::False }
+    }
+}
+
+impl std::fmt::Display for Verified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Verified::True => "true",
+            Verified::False => "false",
+            Verified::Pending => "pending",
+        })
+    }
+}
+
+impl Serialize for Verified {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Verified::True => serializer.serialize_bool(true),
+            Verified::False => serializer.serialize_bool(false),
+            Verified::Pending => serializer.serialize_str("pending"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Verified {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value { Bool(bool), Text(String) }
+        match Value::deserialize(deserializer)? {
+            Value::Bool(verified) => Ok(Verified::from(verified)),
+            Value::Text(text) => match text.as_str() {
+                "true" => Ok(Verified::True),
+                "false" => Ok(Verified::False),
+                "pending" => Ok(Verified::Pending),
+                other => Err(serde::de::Error::custom(format!("verified must be true, false or pending, not [{}]", other))),
+            },
+        }
+    }
+}
+
+impl utoipa::PartialSchema for Verified {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, Type};
+        Schema::OneOf(OneOfBuilder::new()
+            .item(ObjectBuilder::new().schema_type(Type::Boolean))
+            .item(ObjectBuilder::new().schema_type(Type::String).enum_values(Some(["pending"])))
+            .description(Some("true or false, or pending when the signature and the chain of an identity are valid, but the status of its key could not be found"))
+            .build()).into()
+    }
+}
+
+impl ToSchema for Verified {}
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
 pub struct CryptoContent {
@@ -47,10 +134,10 @@ impl CryptoService {
             match self.sign(data_hex) {
                 Some(signature_hex) => {
                     crypto_struct.signature = Some(signature_hex);
-                    crypto_struct.verified = Some(true);
+                    crypto_struct.verified = Some(Verified::True);
                 }
                 None => {
-                    crypto_struct.verified = Some(false);
+                    crypto_struct.verified = Some(Verified::False);
                 }
             }
         }
@@ -77,7 +164,7 @@ impl CryptoService {
         for (data_hex, crypto_struct) in data_map.iter_mut() {
             let signature = crypto_struct.signature.clone().unwrap_or_default();
             let is_verified = self.verify(&public_key, &signature, data_hex);
-            crypto_struct.verified = Some(is_verified);
+            crypto_struct.verified = Some(Verified::from(is_verified));
         }
         data_map
     }
@@ -202,7 +289,7 @@ mod tests {
     }
 
     fn data_map(data_hex: &str, signature: Option<String>) -> HashMap<String, Crypto> {
-        HashMap::from([(data_hex.to_string(), Crypto { signature, verified: None })])
+        HashMap::from([(data_hex.to_string(), Crypto::new(signature))])
     }
 
     #[test]
@@ -212,7 +299,7 @@ mod tests {
 
         let result = create_service().verify_map(public_key, data_map(&data_hex, Some(signature)));
 
-        assert_eq!(result[&data_hex].verified, Some(true));
+        assert_eq!(result[&data_hex].verified, Some(Verified::True));
     }
 
     #[test]
@@ -222,7 +309,7 @@ mod tests {
 
         let result = create_service().verify_map(public_key, data_map(&data_hex, Some(signature)));
 
-        assert_eq!(result[&data_hex].verified, Some(false));
+        assert_eq!(result[&data_hex].verified, Some(Verified::False));
     }
 
     #[test]
@@ -253,7 +340,7 @@ mod tests {
         }
         assert!(!service.verify(&public_key, &signature, "not hex"));
         // no signature given
-        assert_eq!(service.verify_map(public_key, data_map(&data_hex, None))[&data_hex].verified, Some(false));
+        assert_eq!(service.verify_map(public_key, data_map(&data_hex, None))[&data_hex].verified, Some(Verified::False));
     }
 
     #[test]
@@ -273,7 +360,7 @@ mod tests {
 
         let result = service.sign_map(data_map(&data_hex, None));
 
-        assert_eq!(result[&data_hex].verified, Some(true));
+        assert_eq!(result[&data_hex].verified, Some(Verified::True));
         let signature = result[&data_hex].signature.as_ref().unwrap();
         assert!(service.verify(&service.get_public_key().unwrap().public_key, signature, &data_hex));
     }
@@ -284,7 +371,7 @@ mod tests {
 
         let result = create_service().sign_map(data_map(&data_hex, None));
 
-        assert_eq!(result[&data_hex].verified, Some(false));
+        assert_eq!(result[&data_hex].verified, Some(Verified::False));
         assert!(result[&data_hex].signature.is_none());
     }
 

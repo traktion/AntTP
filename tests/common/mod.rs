@@ -25,6 +25,8 @@ use anttp::grpc::command_handler::command_proto::command_service_client::Command
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::crypto_handler::crypto_proto::crypto_service_client::CryptoServiceClient;
 #[cfg(not(grpc_disabled))]
+use anttp::grpc::identity_handler::identity_proto::identity_service_client::IdentityServiceClient;
+#[cfg(not(grpc_disabled))]
 use anttp::grpc::pointer_handler::pointer_proto::pointer_service_client::PointerServiceClient;
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::pnr_handler::pnr_proto::pnr_service_client::PnrServiceClient;
@@ -160,6 +162,12 @@ pub async fn grpc_command_client(server: &TestServer) -> CommandServiceClient<to
 #[cfg(not(grpc_disabled))]
 pub async fn grpc_crypto_client(server: &TestServer) -> CryptoServiceClient<tonic::transport::Channel> {
     CryptoServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
+}
+
+/// gRPC client for the identity service.
+#[cfg(not(grpc_disabled))]
+pub async fn grpc_identity_client(server: &TestServer) -> IdentityServiceClient<tonic::transport::Channel> {
+    IdentityServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
 }
 
 /// gRPC client for the pointer service.

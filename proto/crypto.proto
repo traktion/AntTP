@@ -13,12 +13,25 @@ service CryptoService {
 message Crypto {
   string data = 1;
   optional string signature = 2;
+  // the signature is valid, and so is the chain of the identity, if one was given, and its key is
+  // current or superseded
   bool verified = 3;
+  // the signature and the chain of the identity are valid, but the status of its key is unresolved
+  bool pending = 4;
+  // when an identity was given: current, superseded, compromised or unresolved
+  optional string key_status = 5;
+  // when an identity was given: the address of its first document
+  optional string identity = 6;
+  // when an identity was given: the address of its newest document, as far as it was followed
+  optional string head = 7;
 }
 
 message CryptoRequest {
+  // an ML-DSA-65 public key as hex, or the address of an identity document, to verify with
   optional string public_key = 1;
   repeated Crypto crypto = 2;
+  // memory or disk only looks up the pointers of an identity in the local cache (default: network)
+  optional string store_type = 3;
 }
 
 message CryptoResponse {

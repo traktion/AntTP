@@ -13,6 +13,7 @@ AntTP can be configured using command-line arguments.
 | `-w, --wallet-private-key` | Hex-encoded secret key for network uploads. | (empty) |
 | `-d, --download-threads` | Parallel threads for chunk downloads. | `8` |
 | `-a, --app-private-seed` | Private passphrase used to derive your personal (app) key for mutable data. Keep it secret and hard to guess (16+ characters; a random 64-character hex string is suggested at startup if empty). See [Pointers](data_types/pointers.md#seeds-x-data-seed). | (none) |
+| `--app-identity` | Address of the [identity document](data_types/identity.md) that holds the app key, which signed data can refer to. It is refused if the document doesn't hold the app key. After a rotation, set it to the new document. | (none) |
 | `-r, --resolver-seed` | Public passphrase for the shared PNR resolver namespace. See [PNR](pnr.md#resolver-seed). | `anttp.resolver.v1` |
 | `-b, --bookmarks-address` | XOR address of the bookmarks archive. | (predefined address) |
 | `-u, --uploads-disabled` | Disable all upload functionality. | `false` |

@@ -179,7 +179,7 @@ impl PointerCachingClient {
 
     fn cache_pointer(&self, pointer: &Pointer, store_type: &StoreType) {
         let address_hex = hex::encode(pointer.address());
-        let ttl = if *store_type != StoreType::Network { u64::MAX } else { self.caching_client.get_ant_tp_config().cached_mutable_ttl };
+        let ttl = if *store_type != StoreType::Network { u64::MAX } else { Self::ttl_of(pointer, self.caching_client.get_ant_tp_config().cached_mutable_ttl) };
         let cache_item = CacheItem::new(Some(pointer.to_bytes()), ttl);
         match rmp_serde::to_vec(&cache_item) {
             Ok(serialised_cache_item) => {
@@ -257,6 +257,11 @@ impl PointerCachingClient {
         Ok(pointer)
     }
 
+    /// A final pointer can never change, so it is cached for good.
+    fn ttl_of(pointer: &Pointer, mutable_ttl: u64) -> u64 {
+        if pointer.is_terminal() { u64::MAX } else { mutable_ttl }
+    }
+
     fn cache_key(address: &XorName) -> String {
         format!("{}{}", POINTER_CACHE_KEY, hex::encode(address))
     }
@@ -272,7 +277,7 @@ impl PointerCachingClient {
                 if let Some(pointer) = queue_store.pointer(&local_address) {
                     // newer than what the network holds, or about to be refreshed from it
                     debug!("found queued pointer for address [{}] with counter [{}]", hex::encode(local_address), pointer.counter());
-                    return Ok(rmp_serde::to_vec(&CacheItem::new(Some(pointer.to_bytes()), local_ttl))?);
+                    return Ok(rmp_serde::to_vec(&CacheItem::new(Some(pointer.to_bytes()), Self::ttl_of(&pointer, local_ttl)))?);
                 }
                 let client = client_harness.get_ref().lock().await.get_client().await?;
                 let address_hex = hex::encode(local_address);
@@ -280,7 +285,7 @@ impl PointerCachingClient {
                     Ok(Some(pointer)) => {
                         debug!("found pointer for address [{}] with target [{}] and counter [{}]",
                             address_hex, hex::encode(pointer.target().address), pointer.counter());
-                        CacheItem::new(Some(pointer.to_bytes()), local_ttl)
+                        CacheItem::new(Some(pointer.to_bytes()), Self::ttl_of(&pointer, local_ttl))
                     }
                     Ok(None) => {
                         // store negative cache to avoid repeated lookups
@@ -296,7 +301,9 @@ impl PointerCachingClient {
                 rmp_serde::to_vec(&cache_item)
                     .map_err(|e| anyhow::anyhow!(format!("Failed to serialize pointer for [{}]: {}", address_hex, e)))
             }
-        }).await?;
+        }).await
+            // a pointer that is not found is cached as such, so this failed to look it up
+            .map_err(|e| PointerError::GetError(GetError::NetworkOffline(e.to_string())))?;
         Ok(rmp_serde::from_slice(cache_entry.value())?)
     }
 }
@@ -398,6 +405,15 @@ mod tests {
         assert_eq!(signed, expected, "each write must follow on from the one queued before it");
         let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
         assert_eq!(cached.counter(), 8);
+    }
+
+    #[test]
+    fn test_final_pointers_are_cached_for_good() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let pointer = Pointer::create(&secret_key, &owner, target(0)).unwrap();
+        let final_pointer = Pointer::sign(&secret_key, &owner, FINAL_COUNTER, target(0)).unwrap();
+        assert_eq!(PointerCachingClient::ttl_of(&pointer, 5), 5);
+        assert_eq!(PointerCachingClient::ttl_of(&final_pointer, 5), u64::MAX);
     }
 
     #[tokio::test]

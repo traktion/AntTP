@@ -10,6 +10,7 @@ mod cors;
 mod crypto;
 mod file;
 mod grpc;
+mod identity;
 mod mcp;
 mod pnr;
 mod pointer;

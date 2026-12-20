@@ -18,9 +18,9 @@ use crate::reserved_host::ReservedHost;
 /// As above, while a local directory is hosted there. Otherwise, it is a name like any other.
 const STATIC_PATH: &str = "/static";
 /// Response headers that cross-origin apps may read, besides those that browsers always allow.
-const EXPOSED_HEADERS: [&str; 7] = [
+const EXPOSED_HEADERS: [&str; 9] = [
     "accept-ranges", "content-length", "content-range", "etag", "mcp-session-id",
-    "x-data-signature", "x-data-signature-verified",
+    "x-data-signature", "x-data-signature-verified", "x-signer-identity", "x-signer-key-status",
 ];
 /// How long browsers may remember a preflight response, in seconds.
 const PREFLIGHT_MAX_AGE: usize = 3600;

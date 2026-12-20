@@ -198,11 +198,58 @@ mod crypto {
         let mut client = grpc_crypto_client(server()).await;
         let public_key = client.get_public_key(GetPublicKeyRequest {}).await.unwrap().into_inner().public_key;
 
-        let data = Crypto { data: "68656c6c6f20776f726c64".to_string(), signature: None, verified: false };
-        let signed = client.sign(CryptoRequest { public_key: None, crypto: vec![data] }).await.unwrap().into_inner().crypto;
+        let data = Crypto { data: "68656c6c6f20776f726c64".to_string(), ..Default::default() };
+        let signed = client.sign(CryptoRequest { public_key: None, crypto: vec![data], store_type: None }).await.unwrap().into_inner().crypto;
         let unverified = Crypto { verified: false, ..signed[0].clone() };
-        let request = CryptoRequest { public_key: Some(public_key), crypto: vec![unverified] };
+        let request = CryptoRequest { public_key: Some(public_key), crypto: vec![unverified], store_type: None };
         let verified = client.verify(request).await.unwrap().into_inner().crypto;
         assert!(verified[0].verified);
+        assert_eq!(verified[0].key_status, None);
+    }
+}
+
+#[cfg(not(grpc_disabled))]
+mod identity {
+    use anttp::grpc::crypto_handler::crypto_proto::{Crypto, CryptoRequest};
+    use anttp::grpc::identity_handler::identity_proto::{CreateIdentityRequest, GetAppIdentityRequest, ResolveIdentityRequest, RotateIdentityRequest};
+    use tonic::Code;
+    use crate::common::{grpc_crypto_client, grpc_identity_client, unique_name};
+    use crate::server;
+
+    fn memory() -> Option<String> {
+        Some("memory".to_string())
+    }
+
+    #[tokio::test]
+    async fn create_resolve_and_verify() {
+        let mut client = grpc_identity_client(server()).await;
+        let request = CreateIdentityRequest { next_seed: Some(unique_name("next-seed")), store_type: memory(), ..Default::default() };
+        let created = client.create_identity(request).await.unwrap().into_inner();
+        assert_eq!(created.identity.as_ref(), Some(&created.document));
+
+        let request = ResolveIdentityRequest { address: created.document.clone(), store_type: memory() };
+        let resolved = client.resolve_identity(request).await.unwrap().into_inner();
+        assert_eq!((resolved.key_status.as_str(), resolved.valid), ("current", true));
+
+        let mut crypto = grpc_crypto_client(server()).await;
+        let data = Crypto { data: "68656c6c6f20776f726c64".to_string(), ..Default::default() };
+        let signed = crypto.sign(CryptoRequest { public_key: None, crypto: vec![data], store_type: None }).await.unwrap().into_inner().crypto;
+        let request = CryptoRequest { public_key: Some(created.document.clone()), crypto: vec![Crypto { verified: false, ..signed[0].clone() }], store_type: memory() };
+        let verified = crypto.verify(request).await.unwrap().into_inner().crypto;
+        assert!(verified[0].verified && !verified[0].pending);
+        assert_eq!((verified[0].key_status.as_deref(), verified[0].identity.as_ref()), (Some("current"), Some(&created.document)));
+
+        // the app key is not the next key of the identity it created
+        let request = RotateIdentityRequest { address: created.document, next_seed: Some(unique_name("next-seed")), store_type: memory(), ..Default::default() };
+        assert_eq!(client.rotate_identity(request).await.unwrap_err().code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn refused_requests() {
+        let mut client = grpc_identity_client(server()).await;
+        assert_eq!(client.create_identity(CreateIdentityRequest::default()).await.unwrap_err().code(), Code::InvalidArgument);
+        let request = ResolveIdentityRequest { address: "not an address".to_string(), store_type: None };
+        assert_eq!(client.resolve_identity(request).await.unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(client.get_app_identity(GetAppIdentityRequest::default()).await.unwrap_err().code(), Code::NotFound);
     }
 }

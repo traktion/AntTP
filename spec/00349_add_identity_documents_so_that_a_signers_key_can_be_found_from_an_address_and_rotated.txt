@@ -1,0 +1,160 @@
+As a signer of data on AntTP
+I want an identity document that holds my public key and can be rotated to a new key
+So that anyone can find the key behind a signature from a short address, and check whether it is still trusted
+
+## Background
+
+A signature is only useful if the reader can find the signer's public key, and know that it is still trusted:
+
+| Signed data | How the key is found | Limitation |
+|---|---|---|
+| Archive files (#261) | The reader sends it as `x-signer-public-key` | The reader must find 3,904 hex characters somewhere else |
+| PNR zones (#333, planned) | Embedded in the zone | 1,952 bytes per zone, and it can't be rotated if the seed leaks |
+
+Content-addressed data can solve the first problem. An address is 32 bytes, and fetching it proves the content matches, so an address is as trustworthy as the key itself. Pre-rotation solves the second problem: each document commits to the next key before that key is used.
+
+## Identity documents
+
+An identity document is an immutable chunk holding:
+
+- `public_key`: the ML-DSA-65 public key of this document.
+- `next_key_digest`: the pointer address of the next public key (`pointer_address(next_public_key)`). It is where the next document will be linked from.
+- `previous`: the address of the previous document, or none for the first one.
+- `compromised`: the addresses of earlier documents in the chain whose keys must no longer be trusted. Empty by default.
+- `claims`: optional text the signer wants to share, e.g. a nickname.
+
+It is signed by its own `public_key`, with an ML-DSA context of its own (e.g. `anttp.identity.document.v1`). Without this, anyone could publish a document holding someone else's key, with their own claims.
+
+The address of the first document (D0) is the **identity**. It never changes.
+
+```
+D0 --next_key_digest--> pointer owned by K1 (final) --> D1 --next_key_digest--> pointer owned by K2 (final) --> D2 ...
+D0 <--previous-- D1 <--previous-- D2 ...
+```
+
+## Creating an identity
+
+Given an app seed is configured
+When an identity is created with the public key, or seed, of the next key
+Then a document is stored with the app key as `public_key`, and the digest of the next key
+And its address is returned as the identity
+
+Given a next seed is sent
+When the identity is created
+Then only its public key is used, and the seed is not stored or logged
+
+Given no app seed is configured, or no next key is sent
+When an identity is created
+Then it is refused
+
+## Rotating
+
+The next key can only be used by its holder, so a stolen current key can't rotate the identity, or hide a rotation.
+
+Given AntTP runs with the next seed as its app seed
+When the identity is rotated, with the public key or seed of the key after that
+Then a document is stored with the app key, the new digest, and `previous` set to the head of the chain
+And a final pointer owned by the app key, at the `next_key_digest` of the head, is created to point to it
+
+Given the app key does not match the `next_key_digest` of the head
+When the identity is rotated
+Then it is refused, before anything is paid for
+
+Given the head already has a pointer at its `next_key_digest`
+When the identity is rotated
+Then it is refused, as the identity was already rotated
+
+Given earlier documents are marked as compromised when rotating
+When the new document is stored
+Then it lists them in `compromised`
+And addresses that aren't in the chain are refused
+
+## Resolving
+
+Given an identity, or any document in its chain
+When it is resolved
+Then the chain is followed back to D0 through `previous`, and forward to the head through the pointers at `next_key_digest`
+And every link is checked: the document is signed by its own key, and the pointer address of its key is the `next_key_digest` of the document before it
+And the response has the identity, the requested document, the head, and the `key_status` of the requested document
+
+`key_status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `current` | The pointer at its `next_key_digest` was not found |
+| `superseded` | A later document follows it, and no document marks it as compromised |
+| `compromised` | A later document lists it in `compromised` |
+| `unresolved` | A pointer could not be looked up, so the status isn't known |
+
+Given a link in the chain is invalid
+When it is resolved
+Then it is reported as invalid, and is not followed past the broken link
+
+Given a pointer lookup fails, e.g. a timeout
+When it is resolved
+Then `key_status` is `unresolved`, not `current`
+
+`superseded` and `compromised` can be cached for good, as the pointers are final. Only cache `current` for a short time.
+
+## Verifying signatures
+
+Given `POST /crypto/verify/{public_key}` is sent an identity document address instead of a public key
+When the signature is checked
+Then it is checked with the `public_key` of that document
+And the response has `verified` and `key_status`, plus the identity and the head
+
+Given the same for `x-signer-public-key` on files
+When the signature is checked
+Then `x-data-signature-verified` is set the same way, and the identity and `key_status` are returned in headers
+
+`verified` is:
+
+| Value | When |
+|---|---|
+| `true` | The signature is valid, the chain is valid back to D0, and the key is `current` or `superseded` |
+| `false` | The signature is invalid, the chain is broken, or the key is `compromised` |
+| `pending` | The signature and chain are valid, but the key is `unresolved` |
+
+An address is 64 hex characters and a public key is 3,904, so the length tells them apart.
+
+## What a signature doesn't prove
+
+Document these:
+
+- A valid signature shows that the holder of the key signed the data, not who they are. The identity address must be published somewhere that readers already trust, e.g. the signer's website.
+- The network has no trusted time. Once a key is compromised, the attacker can sign data that looks older, so every signature made with that key is suspect.
+- A `superseded` key still verifies old signatures. If its seed leaks later, new signatures made with it verify too, until a later document marks it as compromised. Destroy old seeds after rotating.
+- If the next seed leaks, the attacker can rotate the identity. Keep it offline until it is needed.
+- A pointer that isn't found doesn't prove there is none. `current` means "as far as could be seen".
+- Documents and claims can never be deleted. Don't put personal details in claims unless they are meant to be public for good.
+
+## Design notes
+
+- **No PNR in the chain.** A mutable PNR owned by the app seed could be redirected by whoever stole it. The chain only uses documents and final pointers owned by the next key.
+- **Pointers owned by raw keys:** the pointers at `next_key_digest` are owned by the app key itself, not by a key derived from a name, so the pointer service needs a way to create one.
+- **Exact bytes:** store the signed content as the exact bytes that were signed, as planned for #333, so that no canonical JSON is needed.
+- **Size:** a document is about 5.3 KB, plus its claims, so it fits in one chunk.
+- **Configured identity:** add a config option for the address of the app key's identity document, for #333 and #351 to refer to when signing. Refuse it if the document doesn't hold the app key.
+- Support it over REST, gRPC and MCP, with a new `proto/identity.proto`.
+
+## Notes
+
+- Depends on #332, for ML-DSA-65 verification and the app public key.
+- #333 refers to the signer's document from signed PNR zones, and #351 from signed archive files.
+- A later issue can add a PNR record that names an identity, in an immutable zone, and resolves to the head of its chain.
+- Add HTTP integration tests in `tests/http`, and docs in `docs/data_types/identity.md`.
+- Include the spec file for this issue, and bump the patch version.
+
+## Amendments
+
+- Moved storing the signer's document address in archives to #351, to keep this issue to identity documents. The configured identity stays here, as #333 and #351 both need it.
+- Stored each document as JSON holding the exact text that was signed, as `content`, and its signature as hex, so it can be read without a binary decoder and needs no canonical JSON. It is about 11 KB rather than 5.3 KB, which still fits in one chunk.
+- Resolving follows `previous` back to D0, then the pointers forward from D0, so only documents linked from the identity are trusted. Otherwise, a seed leaked after a rotation could make a fork that claims an earlier document as `previous`. A document that is not linked from its `previous` is `unresolved` while that document has no pointer, as the link may not be published yet, and invalid if the pointer leads elsewhere. Link pointers must be final, and a key used twice in a chain is invalid.
+- Refused a next key that is the app key when creating, or that was already used in the chain when rotating, as whoever has the current key could then rotate the identity.
+- A `superseded` key can still become `compromised` when a later rotation marks it, so resolutions aren't cached for good. Final pointers are cached for good instead, and pointers that aren't found only briefly, so `current` is checked again soon.
+- With `x-store-type: memory` or `disk` (or `store_type` over gRPC and MCP), pointers are only looked up in the local cache, as for local PNR zones.
+- A failure to look up a pointer was reported as not found, which would make a key `current` instead of `unresolved`. It is now a network error, so `GET /pointer` returns `502` instead of `404` for it, and PNR refuses a write when it can't check a name, instead of treating it as free.
+- In JSON, `verified` is `true` or `false` as before, or the string `pending`. Over gRPC, `verified` stays a boolean, and `pending` is a field of its own. `key_status`, `identity` and `head` are returned with each item.
+- Files return `x-signer-identity` and `x-signer-key-status`, which cross-origin apps can read.
+- `GET /identity` returns the configured identity (`--app-identity`), and AntTP logs at startup whether its document holds the app key.
+- The HTTP integration tests are in `tests/integration`, as `tests/http` was renamed in #340.

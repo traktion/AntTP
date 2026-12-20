@@ -14,6 +14,7 @@ pub mod header_builder;
 pub mod pointer_name_resolver;
 pub mod pnr_service;
 pub mod crypto_service;
+pub mod identity_service;
 
 use crate::config::anttp_config::AntTpConfig;
 use crate::controller::DataSeed;

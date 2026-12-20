@@ -70,7 +70,8 @@ use crate::service::bookmark_resolver::BookmarkResolver;*/
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
-use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey};
+use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
+use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
@@ -99,6 +100,8 @@ use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
 use crate::grpc::resolver_handler::{ResolverHandler, ResolverServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
+#[cfg(not(grpc_disabled))]
+use crate::grpc::identity_handler::{IdentityHandler, IdentityServiceServer};
 
 static ACTIX_SERVER_HANDLE: Lazy<Mutex<Option<ServerHandle>>> = Lazy::new(|| Mutex::new(None));
 #[cfg(not(grpc_disabled))]
@@ -146,11 +149,16 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         crypto_controller::get_public_key,
         crypto_controller::post_verify,
         crypto_controller::post_sign,
+        identity_controller::post_identity,
+        identity_controller::put_identity,
+        identity_controller::get_identity,
+        identity_controller::get_app_identity,
         /*crypto_controller::post_encrypt,
         crypto_controller::post_decrypt*/
     ),
     components(
-        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey,
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey, Verified,
+            Identity, IdentityRequest, KeyStatus,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
@@ -179,6 +187,8 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/crypto/public_key", web::get().to(crypto_controller::get_public_key))
         .route("/crypto/verify/{public_key}", web::post().to(crypto_controller::post_verify))
         .route("/crypto/sign", web::post().to(crypto_controller::post_sign))
+        .route("/identity", web::get().to(identity_controller::get_app_identity))
+        .route("/identity/{address}", web::get().to(identity_controller::get_identity))
         //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
@@ -190,6 +200,8 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/binary/chunk", web::post().to(chunk_controller::post_chunk_binary))
         .route("/pointer", web::post().to(pointer_controller::post_pointer))
         .route("/pointer/{address}", web::put().to(pointer_controller::put_pointer))
+        .route("/identity", web::post().to(identity_controller::post_identity))
+        .route("/identity/{address}", web::put().to(identity_controller::put_identity))
         .route("/multipart/archive", web::post().to(archive_controller::post_archive_root))
         .route("/multipart/archive/{path:.*}", web::post().to(archive_controller::post_archive))
         .route("/multipart/archive/{address}", web::put().to(archive_controller::put_archive_root))
@@ -325,6 +337,17 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     ));
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
+    let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    if ant_tp_config.get_app_identity().is_some() {
+        // signing with it is refused until it is fixed, so say so early
+        let identity_service = identity_service_data.clone();
+        tokio::spawn(async move {
+            match identity_service.get_app_identity(controller::StoreType::Network).await {
+                Ok(identity) => info!("App identity [{}] holds the app key, with key status [{}]", identity.document, identity.key_status),
+                Err(e) => error!("Cannot use the app identity: {}", e),
+            }
+        });
+    }
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -335,7 +358,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         pointer_service_data.clone(),
         archive_service_data.clone(),
         resolver_service_data.clone(),
-        crypto_service_data.clone()
+        crypto_service_data.clone(),
+        identity_service_data.clone(),
     );
     let mcp_tool_service = StreamableHttpService::builder()
         .service_factory(Arc::new(move || { Ok(mcp_tool.clone()) }))
@@ -354,7 +378,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
         let resolver_handler = ResolverHandler::new(resolver_service_data.clone());
-        let crypto_handler = CryptoHandler::new(crypto_service_data.clone());
+        let crypto_handler = CryptoHandler::new(crypto_service_data.clone(), identity_service_data.clone());
+        let identity_handler = IdentityHandler::new(identity_service_data.clone());
 
         let (tx, rx) = oneshot::channel::<()>();
         {
@@ -373,6 +398,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(ArchiveServiceServer::new(archive_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
+                .add_service(IdentityServiceServer::new(identity_handler))
                 .serve_with_shutdown(grpc_listen_address, async {
                     rx.await.ok();
                 })
@@ -448,6 +474,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(chunk_service_data.clone())
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
+            .app_data(identity_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())
             .app_data(resolver_service_data.clone())

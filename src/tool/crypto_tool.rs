@@ -10,14 +10,17 @@ use serde_json::json;
 use std::collections::HashMap;
 use crate::error::crypto_error::CryptoError;
 use crate::service::crypto_service::{Crypto as ServiceCrypto/*, CryptoContent as ServiceCryptoContent*/};
+use crate::controller::StoreType;
 use crate::tool::McpTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CryptoVerifyRequest {
-    #[schemars(description = "Public key as hex string")]
+    #[schemars(description = "ML-DSA-65 public key as hex string, or the address of an identity document, whose key and chain are checked as well")]
     public_key: String,
     #[schemars(description = "Map of data hex to signature hex")]
     crypto_map: HashMap<String, String>,
+    #[schemars(description = "memory or disk only looks up the pointers of an identity in the local cache (default: network)")]
+    store_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -57,20 +60,17 @@ impl McpTool {
         Ok(CallToolResult::structured(json!(self.crypto_service.get_public_key()?)))
     }
 
-    #[tool(description = "Verify signatures of data using a public key")]
+    #[tool(description = "Verify signatures of data using a public key, or the address of an identity document. verified is true, false, or pending when the key status of the identity is unresolved")]
     async fn verify_signatures(
         &self,
-        Parameters(CryptoVerifyRequest { public_key, crypto_map }): Parameters<CryptoVerifyRequest>,
+        Parameters(CryptoVerifyRequest { public_key, crypto_map, store_type }): Parameters<CryptoVerifyRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let mut data_map = HashMap::new();
         for (data_hex, signature_hex) in crypto_map {
-            data_map.insert(data_hex, ServiceCrypto {
-                signature: Some(signature_hex),
-                verified: None,
-            });
+            data_map.insert(data_hex, ServiceCrypto::new(Some(signature_hex)));
         }
 
-        let result = self.crypto_service.verify_map(public_key, data_map);
+        let result = self.identity_service.verify_map(public_key, data_map, StoreType::from(store_type.unwrap_or_default())).await;
         Ok(CallToolResult::structured(json!(result)))
     }
 
@@ -81,10 +81,7 @@ impl McpTool {
     ) -> Result<CallToolResult, ErrorData> {
         let mut data_map = HashMap::new();
         for data_hex in data {
-            data_map.insert(data_hex, ServiceCrypto {
-                signature: None,
-                verified: None,
-            });
+            data_map.insert(data_hex, ServiceCrypto::new(None));
         }
 
         let result = self.crypto_service.sign_map(data_map);

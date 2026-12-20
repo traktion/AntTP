@@ -169,6 +169,32 @@ async fn public_data_signature_is_verified() {
 }
 
 #[tokio::test]
+async fn archive_file_signature_is_verified() {
+    let api = api();
+    let address = create_archive(&api, &[("index.html", "<html>home</html>"), ("data.txt", CONTENT)]).await;
+    let public_key = public_key(&api).await;
+    let other_public_key = hex::encode(saorsa_pqc::ml_dsa_65().generate_keypair().unwrap().0.to_bytes());
+
+    // the last one is served as the default file of the directory
+    for path in ["data.txt", "index.html", ""] {
+        let url = format!("/{}/{}", address, path);
+        for (key, verified) in [(&public_key, "true"), (&other_public_key, "false")] {
+            for request in [api.get(&url), api.head(&url)] {
+                let response = send(request.header("x-signer-public-key", key), 200).await;
+                assert_eq!(response.headers()["x-data-signature-verified"], verified, "{}", path);
+                assert_eq!(response.headers()["x-data-signature"].len(), 6618, "{}", path);
+            }
+        }
+    }
+
+    // the signature of another file is not valid for this one
+    let response = send(api.head(&format!("/{}/index.html", address)), 200).await;
+    let other_signature = response.headers()["x-data-signature"].clone();
+    let request = api.get(&format!("/{}/data.txt", address)).header("x-signer-public-key", &public_key).header("x-data-signature", other_signature);
+    assert_eq!(send(request, 200).await.headers()["x-data-signature-verified"], "false");
+}
+
+#[tokio::test]
 async fn missing_file_in_archive_is_not_found() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", CONTENT)]).await;

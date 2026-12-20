@@ -2,6 +2,7 @@ use actix_http::header::{HeaderMap, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use actix_web::dev::ConnectionInfo;
 use actix_web::web::Data;
+use ant_core::data::XorName;
 use log::debug;
 use mime::{Mime, APPLICATION_JSON, TEXT_HTML, TEXT_PLAIN_UTF_8};
 use mockall_double::double;
@@ -108,8 +109,8 @@ async fn fetch_public_data(
 
                 match archive_info.action {
                     ArchiveAction::Data => {
-                        let signature_verified = verify_signature(&request, &resolved_address, &crypto_service);
-                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature_verified).await
+                        let signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &crypto_service);
+                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
                     ArchiveAction::Listing  => Ok(build_list_files_response(&request, &resolved_address, &header_builder, has_body)),
@@ -119,33 +120,38 @@ async fn fetch_public_data(
                 debug!("Retrieving file from XOR [{}]", hex::encode(resolved_address.xor_name));
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
-                let signature_verified = verify_signature(&request, &resolved_address, &crypto_service);
-                get_data_xor(&request, &resolved_address, &header_builder, file_service, signature_verified).await
+                let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, &crypto_service);
+                get_data_xor(&request, &resolved_address, &header_builder, file_service, signature).await
             }
         },
         None => Err(GetError::RecordNotFound(format!("File not found: {}", request.full_url())).into())
     }
 }
 
-fn verify_signature(request: &HttpRequest, resolved_address: &ResolvedAddress, crypto_service: &CryptoService) -> Option<bool> {
-    let signature_hex = if let Some(data_signature_header) = request.headers().get("x-data-signature") {
-        data_signature_header.to_str().ok().map(|s| s.to_string())
-    } else if let Some(archive) = &resolved_address.archive {
-        archive.map().get(&resolved_address.file_path).and_then(|data_address_offset| data_address_offset.signature.clone())
-    } else {
-        None
-    };
+/// Signature of the data served, for the response headers.
+struct DataSignature {
+    /// Signature from the index of the archive
+    indexed: Option<String>,
+    /// `None` if there was nothing to verify
+    verified: Option<bool>,
+}
 
-    if let (Some(signer_public_key_header), Some(signature_hex)) = (request.headers().get("x-signer-public-key"), signature_hex) {
-        if let Ok(signer_public_key_hex) = signer_public_key_header.to_str() {
-            return Some(crypto_service.verify(
-                signer_public_key_hex,
-                &signature_hex,
-                hex::encode(resolved_address.xor_name).as_str()
-            ));
-        }
+impl DataSignature {
+    /// Verifies the signature in the request, or else the one in the index of the archive. The signed
+    /// address is that of the content: for a file in an archive, it is not the address of the archive.
+    fn verify(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<String>, crypto_service: &CryptoService) -> Self {
+        let signature_hex = match request.headers().get("x-data-signature") {
+            Some(data_signature_header) => data_signature_header.to_str().ok(),
+            None => indexed.as_deref(),
+        };
+        let public_key_hex = request.headers().get("x-signer-public-key").and_then(|header| header.to_str().ok());
+        let verified = match (public_key_hex, signature_hex, signed_address) {
+            (Some(public_key_hex), Some(signature_hex), Some(signed_address)) =>
+                Some(crypto_service.verify(public_key_hex, signature_hex, &hex::encode(signed_address))),
+            _ => None,
+        };
+        DataSignature { indexed, verified }
     }
-    None
 }
 
 
@@ -201,7 +207,7 @@ fn build_list_files_response(request: &HttpRequest, resolved_address: &ResolvedA
     }
 }
 
-fn update_partial_content_response(builder: &mut HttpResponseBuilder, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, range_props: &RangeProps, modified_time: Option<u64>, signature_verified: Option<bool>) {
+fn update_partial_content_response(builder: &mut HttpResponseBuilder, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, range_props: &RangeProps, modified_time: Option<u64>) {
     builder
         .insert_header(header_builder.build_content_range_header(range_props.range_from().unwrap(), range_props.range_to().unwrap(), range_props.content_length()))
         .insert_header(header_builder.build_accept_ranges_header())
@@ -213,19 +219,9 @@ fn update_partial_content_response(builder: &mut HttpResponseBuilder, resolved_a
     if let Some(modified_time) = modified_time {
         builder.insert_header(header_builder.build_last_modified_header(modified_time));
     }
-    if let Some(verified) = signature_verified {
-        builder.insert_header(("x-data-signature-verified", verified.to_string()));
-    }
-    if let Some(archive) = &resolved_address.archive {
-        if let Some(data_address_offset) = archive.map().get(&resolved_address.file_path) {
-            if let Some(signature) = &data_address_offset.signature {
-                builder.insert_header(("x-data-signature", signature.clone()));
-            }
-        }
-    }
 }
 
-fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, range_props: &RangeProps, modified_time: Option<u64>, signature_verified: Option<bool>) {
+fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, range_props: &RangeProps, modified_time: Option<u64>) {
     builder
         .insert_header(header_builder.build_content_length_header(range_props.content_length()))
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
@@ -236,35 +232,31 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
     if let Some(modified_time) = modified_time {
         builder.insert_header(header_builder.build_last_modified_header(modified_time));
     }
-    if let Some(verified) = signature_verified {
-        builder.insert_header(("x-data-signature-verified", verified.to_string()));
-    }
-    if let Some(archive) = &resolved_address.archive {
-        if let Some(data_address_offset) = archive.map().get(&resolved_address.file_path) {
-            if let Some(signature) = &data_address_offset.signature {
-                builder.insert_header(("x-data-signature", signature.clone()));
-            }
-        }
-    }
 }
 
-async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo, signature_verified: Option<bool>) -> Result<HttpResponse, ChunkError> {
+async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo, signature: DataSignature) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.download_data_request(request, archive_info.path_string, archive_info.resolved_xor_addr, archive_info.offset, archive_info.size).await?;
-    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature_verified))
+    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature))
 }
 
 /// Builds a 206 response for a range request, or a 200 response otherwise, with Content-Length set to
 /// the length of the body (the range length for a 206). A HEAD request gets the same headers as GET.
-fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature_verified: Option<bool>) -> HttpResponse {
+fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature: DataSignature) -> HttpResponse {
     let mut builder = if range_props.is_range() {
         let mut builder = HttpResponse::PartialContent();
-        update_partial_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time, signature_verified);
+        update_partial_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time);
         builder
     } else {
         let mut builder = HttpResponse::Ok();
-        update_full_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time, signature_verified);
+        update_full_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time);
         builder
     };
+    if let Some(verified) = signature.verified {
+        builder.insert_header(("x-data-signature-verified", verified.to_string()));
+    }
+    if let Some(indexed) = signature.indexed {
+        builder.insert_header(("x-data-signature", indexed));
+    }
     // Content-Length is known for both GET and HEAD; the stream is capped at the same length.
     builder.no_chunking(range_props.response_length()).streaming(chunk_receiver)
 }
@@ -278,9 +270,9 @@ fn get_accept_header_value(header_map: &HeaderMap) -> Mime {
     }
 }
 
-async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, signature_verified: Option<bool>) -> Result<HttpResponse, ChunkError> {
+async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, signature: DataSignature) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.get_data(&request, &resolved_address).await?;
-    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, None, signature_verified))
+    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, None, signature))
 }
 
 #[cfg(test)]
@@ -300,41 +292,52 @@ mod tests {
         (hex::encode(public_key.to_bytes()), hex::encode(signature.to_bytes()))
     }
 
-    fn verify_non_archive(request: TestRequest) -> Option<bool> {
-        let resolved_address = ResolvedAddress {
-            is_found: true,
-            xor_name: ADDRESS,
-            file_path: "".to_string(),
-            ttl: 0,
-            is_allowed: true,
-            is_modified: true,
-            is_resolved_from_mutable: false,
-            archive: None,
-            text: None,
-        };
+    fn signed_request(public_key: &str, signature: Option<&str>) -> HttpRequest {
+        let request = TestRequest::get().insert_header(("x-signer-public-key", public_key));
+        match signature {
+            Some(signature) => request.insert_header(("x-data-signature", signature)),
+            None => request,
+        }.to_http_request()
+    }
+
+    fn verify(request: HttpRequest, signed_address: Option<&XorName>, indexed: Option<&str>) -> Option<bool> {
         let crypto_service = CryptoService::new(AntTpConfig::parse_from(&["anttp"]));
-        verify_signature(&request.to_http_request(), &resolved_address, &crypto_service)
+        DataSignature::verify(&request, signed_address, indexed.map(|signature| signature.to_string()), &crypto_service).verified
     }
 
     #[test]
     fn test_verify_signature_non_archive() {
         let (public_key, signature) = sign_with_new_key(&ADDRESS);
-        let request = TestRequest::get()
-            .insert_header(("x-signer-public-key", public_key))
-            .insert_header(("x-data-signature", signature));
 
-        assert_eq!(verify_non_archive(request), Some(true));
-        assert_eq!(verify_non_archive(TestRequest::get()), None);
+        assert_eq!(verify(signed_request(&public_key, Some(&signature)), Some(&ADDRESS), None), Some(true));
+        assert_eq!(verify(signed_request(&public_key, None), Some(&ADDRESS), None), None);
+        assert_eq!(verify(TestRequest::get().to_http_request(), Some(&ADDRESS), None), None);
     }
 
     #[test]
-    fn test_verify_signature_non_archive_with_different_key() {
+    fn test_verify_signature_with_different_key() {
         let (public_key, _) = sign_with_new_key(&ADDRESS);
         let (_, other_signature) = sign_with_new_key(&ADDRESS);
-        let request = TestRequest::get()
-            .insert_header(("x-signer-public-key", public_key))
-            .insert_header(("x-data-signature", other_signature));
 
-        assert_eq!(verify_non_archive(request), Some(false));
+        assert_eq!(verify(signed_request(&public_key, Some(&other_signature)), Some(&ADDRESS), None), Some(false));
+        assert_eq!(verify(signed_request(&public_key, None), Some(&ADDRESS), Some(&other_signature)), Some(false));
+    }
+
+    #[test]
+    fn test_verify_signature_from_index() {
+        let (public_key, signature) = sign_with_new_key(&ADDRESS);
+        let (_, other_signature) = sign_with_new_key(&ADDRESS);
+
+        assert_eq!(verify(signed_request(&public_key, None), Some(&ADDRESS), Some(&signature)), Some(true));
+        // a signature in the request is used instead of the one in the index
+        assert_eq!(verify(signed_request(&public_key, Some(&other_signature)), Some(&ADDRESS), Some(&signature)), Some(false));
+        assert_eq!(verify(signed_request(&public_key, Some(&signature)), Some(&ADDRESS), Some(&other_signature)), Some(true));
+    }
+
+    #[test]
+    fn test_verify_signature_without_content_address() {
+        let (public_key, signature) = sign_with_new_key(&ADDRESS);
+
+        assert_eq!(verify(signed_request(&public_key, Some(&signature)), None, Some(&signature)), None);
     }
 }

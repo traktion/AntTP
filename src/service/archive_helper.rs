@@ -3,7 +3,7 @@ use actix_web::{HttpRequest};
 use ant_core::data::XorName;
 use chrono::DateTime;
 use log::{debug, info};
-use crate::model::archive::Archive;
+use crate::model::archive::{Archive, DataAddressOffset};
 use crate::service::html_directory_renderer::HtmlDirectoryRenderer;
 use crate::service::resolver_service::ResolvedAddress;
 
@@ -22,6 +22,9 @@ pub struct ArchiveInfo {
     pub size: u64,
     pub limit: u64,
     pub modified_time: u64,
+    /// Address of the file content, which `signature` signs (both from the index, if it has them).
+    pub content_address: Option<XorName>,
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -34,7 +37,16 @@ impl ArchiveInfo {
         // note: offset is 0 indexed, size is 1 indexed
         //       offset is never 0 in an archive, due to header
         let limit = if size > 0 { size - 1 } else { 0 };
-        ArchiveInfo { path_string, resolved_xor_addr, action, is_modified, offset, size, limit, modified_time }
+        ArchiveInfo { path_string, resolved_xor_addr, action, is_modified, offset, size, limit, modified_time, content_address: None, signature: None }
+    }
+
+    /// Data of a file in the archive.
+    pub fn from_file(path_string: String, file: &DataAddressOffset, is_modified: bool) -> ArchiveInfo {
+        ArchiveInfo {
+            content_address: file.content_address,
+            signature: file.signature.clone(),
+            ..ArchiveInfo::new(path_string, file.data_address, ArchiveAction::Data, is_modified, file.offset, file.size, file.modified)
+        }
     }
 }
 
@@ -95,15 +107,7 @@ impl ArchiveHelper {
             match self.archive.find_file(resolved_route_path) {
                 Some(data_address_offset) => {
                     info!("Resolved path [{}] to xor address [{}]", resolved_route_path, hex::encode(data_address_offset.data_address));
-                    ArchiveInfo::new(
-                        data_address_offset.path.clone(),
-                        data_address_offset.data_address,
-                        ArchiveAction::Data,
-                        resolved_address.is_modified,
-                        data_address_offset.offset,
-                        data_address_offset.size,
-                        data_address_offset.modified
-                    )
+                    ArchiveInfo::from_file(data_address_offset.path.clone(), data_address_offset, resolved_address.is_modified)
                 }
                 None => ArchiveInfo::new(resolved_route_path.clone(), XorName::default(), ArchiveAction::NotFound, true, 0, 0, 0)
             }
@@ -112,15 +116,7 @@ impl ArchiveHelper {
             match self.archive.find_file(&resolved_address.file_path) {
                 Some(data_address_offset) => {
                     info!("Resolved path [{}] to xor address [{}]", resolved_route_path, hex::encode(data_address_offset.data_address));
-                    ArchiveInfo::new(
-                        resolved_route_path.clone(),
-                        data_address_offset.data_address,
-                        ArchiveAction::Data,
-                        resolved_address.is_modified,
-                        data_address_offset.offset,
-                        data_address_offset.size,
-                        data_address_offset.modified
-                    )
+                    ArchiveInfo::from_file(resolved_route_path.clone(), data_address_offset, resolved_address.is_modified)
                 }
                 None => if !self.archive.list_dir(resolved_address.file_path.clone()).is_empty() {
                     if resolved_address.file_path.to_string().chars().last() != Some('/') {
@@ -131,15 +127,7 @@ impl ArchiveHelper {
                         match self.archive.find_file(&default_index) {
                             Some(data_address_offset) => {
                                 info!("Resolved path [{}] to xor address [{}] to default [{}]", resolved_route_path, hex::encode(data_address_offset.data_address), default_index);
-                                ArchiveInfo::new(
-                                    resolved_route_path.clone(),
-                                    data_address_offset.data_address,
-                                    ArchiveAction::Data,
-                                    resolved_address.is_modified,
-                                    data_address_offset.offset,
-                                    data_address_offset.size,
-                                    data_address_offset.modified
-                                )
+                                ArchiveInfo::from_file(resolved_route_path.clone(), data_address_offset, resolved_address.is_modified)
                             }
                             None => {
                                 debug!("default index not found, retrieve file listing");
@@ -157,15 +145,7 @@ impl ArchiveHelper {
             match self.archive.find_file(&default_index) {
                 Some(data_address_offset) => {
                     info!("Resolved path [{}] to xor address [{}] to default [{}]", resolved_route_path, hex::encode(data_address_offset.data_address), default_index);
-                    ArchiveInfo::new(
-                        resolved_route_path.clone(),
-                        data_address_offset.data_address,
-                        ArchiveAction::Data,
-                        resolved_address.is_modified,
-                        data_address_offset.offset,
-                        data_address_offset.size,
-                        data_address_offset.modified
-                    )
+                    ArchiveInfo::from_file(resolved_route_path.clone(), data_address_offset, resolved_address.is_modified)
                 }
                 None => {
                     debug!("default index not found, retrieve file listing");
@@ -185,7 +165,6 @@ mod tests {
     use super::*;
     use actix_web::test::TestRequest;
     use std::collections::HashMap;
-    use crate::model::archive::DataAddressOffset;
     use actix_http::header::HeaderName;
     use hex::FromHex;
 

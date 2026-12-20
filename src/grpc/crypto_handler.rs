@@ -1,6 +1,7 @@
 use tonic::{Request, Response, Status};
 use actix_web::web::Data;
 use std::collections::HashMap;
+use crate::error::crypto_error::CryptoError;
 use crate::service::crypto_service::{CryptoService, Crypto as ServiceCrypto/*, CryptoContent as ServiceCryptoContent*/};
 
 pub mod crypto_proto {
@@ -9,7 +10,7 @@ pub mod crypto_proto {
 
 pub use crypto_proto::crypto_service_server::CryptoServiceServer;
 use crypto_proto::crypto_service_server::CryptoService as CryptoServiceTrait;
-use crypto_proto::{Crypto, CryptoRequest, CryptoResponse/*, CryptoContent, CryptoContentRequest, CryptoContentResponse*/};
+use crypto_proto::{Crypto, CryptoRequest, CryptoResponse, GetPublicKeyRequest, PublicKeyResponse/*, CryptoContent, CryptoContentRequest, CryptoContentResponse*/};
 
 pub struct CryptoHandler {
     crypto_service: Data<CryptoService>,
@@ -40,6 +41,14 @@ impl CryptoHandler {
         }
         data_map
     }*/
+}
+
+impl From<CryptoError> for Status {
+    fn from(error: CryptoError) -> Self {
+        match error {
+            CryptoError::PublicKeyNotFound(_) => Status::not_found(error.to_string()),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -93,6 +102,14 @@ impl CryptoServiceTrait for CryptoHandler {
         }))
     }
 
+    async fn get_public_key(
+        &self,
+        _request: Request<GetPublicKeyRequest>,
+    ) -> Result<Response<PublicKeyResponse>, Status> {
+        let public_key = self.crypto_service.get_public_key()?.public_key;
+        Ok(Response::new(PublicKeyResponse { public_key }))
+    }
+
     /*async fn encrypt(
         &self,
         request: Request<CryptoContentRequest>,
@@ -141,70 +158,50 @@ impl CryptoServiceTrait for CryptoHandler {
     }*/
 }
 
-/*#[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
-    use blsttc::SecretKey;
-    use base64::Engine;
+    use crate::config::anttp_config::AntTpConfig;
 
-    #[tokio::test]
-    async fn test_verify_grpc() {
-        let secret_key = SecretKey::random();
-        let public_key = hex::encode(secret_key.public_key().to_bytes());
-        let data = b"test data";
-        let data_hex = hex::encode(data);
-        let signature = hex::encode(secret_key.sign(data).to_bytes());
-
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp"]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-        let handler = CryptoHandler::new(crypto_service);
-
-        let request = Request::new(CryptoRequest {
-            public_key: Some(public_key.clone()),
-            crypto: vec![Crypto {
-                data: data_hex.clone(),
-                signature: Some(signature),
-                verified: false,
-            }],
-        });
-
-        let response = handler.verify(request).await.unwrap();
-        let inner = response.into_inner();
-
-        assert_eq!(inner.public_key, Some(public_key));
-        assert_eq!(inner.crypto.len(), 1);
-        assert!(inner.crypto[0].verified);
-        assert_eq!(inner.crypto[0].data, data_hex);
+    fn create_handler(args: &[&str]) -> CryptoHandler {
+        CryptoHandler::new(Data::new(CryptoService::new(AntTpConfig::parse_from([&["anttp"], args].concat()))))
     }
 
     #[tokio::test]
-    async fn test_sign_grpc() {
-        let secret_key = SecretKey::random();
-        let app_private_key_hex = secret_key.to_hex();
+    async fn test_sign_then_verify_grpc() {
+        let handler = create_handler(&["--app-private-seed", "my long private app seed"]);
         let data_hex = hex::encode(b"hello world");
+        let public_key = handler.get_public_key(Request::new(GetPublicKeyRequest {})).await.unwrap().into_inner().public_key;
 
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-        let handler = CryptoHandler::new(crypto_service);
-
-        let request = Request::new(CryptoRequest {
+        let signed = handler.sign(Request::new(CryptoRequest {
             public_key: None,
-            crypto: vec![Crypto {
-                data: data_hex.clone(),
-                signature: None,
-                verified: false,
-            }],
-        });
+            crypto: vec![Crypto { data: data_hex.clone(), signature: None, verified: false }],
+        })).await.unwrap().into_inner();
+        assert_eq!(signed.crypto.len(), 1);
+        assert!(signed.crypto[0].verified);
+        assert!(signed.crypto[0].signature.is_some());
 
-        let response = handler.sign(request).await.unwrap();
-        let inner = response.into_inner();
-
-        assert_eq!(inner.crypto.len(), 1);
-        assert!(inner.crypto[0].verified);
-        assert!(inner.crypto[0].signature.is_some());
-        assert_eq!(inner.crypto[0].data, data_hex);
+        let verified = handler.verify(Request::new(CryptoRequest {
+            public_key: Some(public_key.clone()),
+            crypto: vec![Crypto { verified: false, ..signed.crypto[0].clone() }],
+        })).await.unwrap().into_inner();
+        assert_eq!(verified.public_key, Some(public_key));
+        assert_eq!(verified.crypto.len(), 1);
+        assert!(verified.crypto[0].verified);
+        assert_eq!(verified.crypto[0].data, data_hex);
     }
+
+    #[tokio::test]
+    async fn test_get_public_key_without_app_seed_grpc() {
+        let status = create_handler(&[]).get_public_key(Request::new(GetPublicKeyRequest {})).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "public key not found: no app private seed is configured");
+    }
+}
+
+/* Encryption is not supported now, and these tests use the BLS keys it had.
 
     #[tokio::test]
     async fn test_encrypt_grpc() {
@@ -264,5 +261,4 @@ mod tests {
         let decrypted_bytes = base64::engine::general_purpose::STANDARD.decode(decrypted_base64).unwrap();
         assert_eq!(decrypted_bytes, data);
     }
-}
 */

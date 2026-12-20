@@ -3,11 +3,12 @@
 use rmcp::{handler::server::{
     wrapper::Parameters,
 }, schemars, tool, tool_router, ErrorData};
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResult, ErrorCode};
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use crate::error::crypto_error::CryptoError;
 use crate::service::crypto_service::{Crypto as ServiceCrypto/*, CryptoContent as ServiceCryptoContent*/};
 use crate::tool::McpTool;
 
@@ -39,8 +40,22 @@ struct CryptoDecryptRequest {
     data: Vec<String>,
 }
 
+impl From<CryptoError> for ErrorData {
+    fn from(error: CryptoError) -> Self {
+        let code = match error {
+            CryptoError::PublicKeyNotFound(_) => ErrorCode::RESOURCE_NOT_FOUND,
+        };
+        ErrorData::new(code, error.to_string(), None)
+    }
+}
+
 #[tool_router(router = crypto_tool_router, vis = "pub")]
 impl McpTool {
+
+    #[tool(description = "Get the public key of the application's secret key, to verify the signatures it creates")]
+    async fn get_public_key(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(CallToolResult::structured(json!(self.crypto_service.get_public_key()?)))
+    }
 
     #[tool(description = "Verify signatures of data using a public key")]
     async fn verify_signatures(
@@ -109,59 +124,21 @@ impl McpTool {
     }*/
 }
 
-/*#[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
-    use crate::service::crypto_service::CryptoService;
-    use actix_web::web::Data;
-    use blsttc::SecretKey;
-    use base64::Engine;
 
-    #[tokio::test]
-    async fn test_verify_signatures_tool() {
-        let secret_key = SecretKey::random();
-        let public_key = hex::encode(secret_key.public_key().to_bytes());
-        let data = b"test data";
-        let data_hex = hex::encode(data);
-        let signature = hex::encode(secret_key.sign(data).to_bytes());
+    // the tools are called over MCP in tests/integration/crypto.rs, where an app seed is always set
+    #[test]
+    fn test_public_key_not_found_error() {
+        let error = ErrorData::from(CryptoError::PublicKeyNotFound("no app private seed is configured".to_string()));
 
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp"]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-        
-        let result = crypto_service.verify_map(public_key, {
-            let mut data_map = HashMap::new();
-            data_map.insert(data_hex.clone(), ServiceCrypto {
-                signature: Some(signature.clone()),
-                verified: None,
-            });
-            data_map
-        });
-
-        assert!(result.get(&data_hex).unwrap().verified.unwrap());
+        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(error.message, "public key not found: no app private seed is configured");
     }
+}
 
-    #[tokio::test]
-    async fn test_create_signatures_tool() {
-        let secret_key = SecretKey::random();
-        let app_private_key_hex = secret_key.to_hex();
-        let data_hex = hex::encode(b"hello world");
-
-        let ant_tp_config = crate::config::anttp_config::AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-        
-        let result = crypto_service.sign_map({
-            let mut data_map = HashMap::new();
-            data_map.insert(data_hex.clone(), ServiceCrypto {
-                signature: None,
-                verified: None,
-            });
-            data_map
-        });
-
-        assert!(result.get(&data_hex).unwrap().verified.unwrap());
-        assert!(result.get(&data_hex).unwrap().signature.is_some());
-    }
+/* Encryption is not supported now, and these tests use the BLS keys it had.
 
     #[tokio::test]
     async fn test_encrypt_tool() {
@@ -209,5 +186,4 @@ mod tests {
         let decrypted_bytes = base64::engine::general_purpose::STANDARD.decode(decrypted_base64).unwrap();
         assert_eq!(decrypted_bytes, data);
     }
-}
 */

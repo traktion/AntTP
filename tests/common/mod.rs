@@ -23,6 +23,8 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::command_handler::command_proto::command_service_client::CommandServiceClient;
 #[cfg(not(grpc_disabled))]
+use anttp::grpc::crypto_handler::crypto_proto::crypto_service_client::CryptoServiceClient;
+#[cfg(not(grpc_disabled))]
 use anttp::grpc::pointer_handler::pointer_proto::pointer_service_client::PointerServiceClient;
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::pnr_handler::pnr_proto::pnr_service_client::PnrServiceClient;
@@ -152,6 +154,12 @@ pub async fn call_tool(mcp: &RunningService<RoleClient, ()>, name: &'static str,
 #[cfg(not(grpc_disabled))]
 pub async fn grpc_command_client(server: &TestServer) -> CommandServiceClient<tonic::transport::Channel> {
     CommandServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
+}
+
+/// gRPC client for the crypto service.
+#[cfg(not(grpc_disabled))]
+pub async fn grpc_crypto_client(server: &TestServer) -> CryptoServiceClient<tonic::transport::Channel> {
+    CryptoServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
 }
 
 /// gRPC client for the pointer service.

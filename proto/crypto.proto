@@ -5,6 +5,7 @@ package crypto;
 service CryptoService {
   rpc Verify(CryptoRequest) returns (CryptoResponse);
   rpc Sign(CryptoRequest) returns (CryptoResponse);
+  rpc GetPublicKey(GetPublicKeyRequest) returns (PublicKeyResponse);
   /*rpc Encrypt(CryptoContentRequest) returns (CryptoContentResponse);*/
   /*rpc Decrypt(CryptoContentRequest) returns (CryptoContentResponse);*/
 }
@@ -23,6 +24,12 @@ message CryptoRequest {
 message CryptoResponse {
   optional string public_key = 1;
   repeated Crypto crypto = 2;
+}
+
+message GetPublicKeyRequest {}
+
+message PublicKeyResponse {
+  string public_key = 1;
 }
 
 message CryptoContent {

@@ -1,6 +1,7 @@
 use crate::api;
 use crate::archive::create_archive;
 use crate::common::{send, send_json, str_field};
+use crate::crypto::{public_key, sign};
 
 const CONTENT: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -145,10 +146,33 @@ async fn head_public_data_range_directly() {
 }
 
 #[tokio::test]
+async fn public_data_signature_is_verified() {
+    let api = api();
+    let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(CONTENT), 201).await;
+    let address = str_field(&created, "address");
+    let public_key = public_key(&api).await;
+
+    for (signed_address, verified) in [(address, "true"), (&"00".repeat(32), "false")] {
+        let signature = sign(&api, signed_address).await;
+        for (request, status) in [
+            (api.get(&format!("/{}", address)), 200),
+            (api.head(&format!("/{}", address)), 200),
+            (api.get(&format!("/{}", address)).header("range", "bytes=10-19"), 206),
+        ] {
+            let response = send(request.header("x-signer-public-key", &public_key).header("x-data-signature", &signature), status).await;
+            assert_eq!(response.headers()["x-data-signature-verified"], verified);
+        }
+    }
+
+    let response = send(api.get(&format!("/{}", address)), 200).await;
+    assert!(!response.headers().contains_key("x-data-signature-verified"));
+}
+
+#[tokio::test]
 async fn missing_file_in_archive_is_not_found() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
 
-    let response = api.get(&format!("/{}/missing.txt", address)).send().await.unwrap();
-    assert_eq!(response.status().as_u16(), 404);
+    send(api.get(&format!("/{}/missing.txt", address)), 404).await;
+    send(api.head(&format!("/{}/missing.txt", address)), 404).await;
 }

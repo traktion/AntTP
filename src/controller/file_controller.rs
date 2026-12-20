@@ -283,189 +283,58 @@ async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress,
     Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, None, signature_verified))
 }
 
-/*#[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::test::{TestRequest};
-    use crate::client::client_harness::ClientHarness;
-    use ant_evm::EvmNetwork;
-    use foyer::HybridCacheBuilder;
-    use tokio::sync::mpsc;
-    use crate::client::command::Command;
-    use crate::service::pointer_name_resolver::PointerNameResolver;
-    use crate::client::MockPointerCachingClient;
-    use crate::client::MockChunkCachingClient;
-    use crate::client::MockStreamingClient;
-    use crate::client::MockCachingClient;
-    use autonomi::SecretKey;
+    use actix_web::test::TestRequest;
     use clap::Parser;
+    use saorsa_pqc::ml_dsa_65;
 
-    use crate::error::pointer_error::PointerError;
-    use crate::error::GetError;
-    use crate::service::resolver_service::MockResolverService;
+    const ADDRESS: [u8; 32] = [1; 32];
 
-    async fn create_test_data() -> (Data<ResolverService>, Data<CachingClient>, Data<MockStreamingClient>, Data<AntTpConfig>) {
-        let config = AntTpConfig::parse_from(vec!["anttp"]);
-        let evm_network = EvmNetwork::ArbitrumOne;
-        let client_harness = Data::new(tokio::sync::Mutex::new(ClientHarness::new(evm_network, config.clone())));
-        let hybrid_cache = Data::new(HybridCacheBuilder::new().memory(10).storage().build().await.unwrap());
-        let (tx, _rx) = mpsc::channel::<Box<dyn Command>>(100);
-        let command_executor = Data::new(tx);
-        let mut mock_caching_client = MockCachingClient::default();
-        mock_caching_client.expect_clone().returning(MockCachingClient::default);
-
-        let hc = hybrid_cache.clone();
-        let ctx = MockCachingClient::new_context();
-        ctx.expect()
-            .returning(move |_client_harness, _config, _hybrid_cache, _command_executor| {
-                let mut mock = MockCachingClient::default();
-                mock.expect_get_hybrid_cache().return_const(hc.clone());
-                let hc_for_clone = hc.clone();
-                mock.expect_clone().returning(move || {
-                    let mut m = MockCachingClient::default();
-                    m.expect_get_hybrid_cache().return_const(hc_for_clone.clone());
-                    m.expect_clone().returning(MockCachingClient::default);
-                    m
-                });
-                mock
-            });
-
-        let caching_client = Data::new(CachingClient::new(client_harness, config.clone(), hybrid_cache, command_executor));
-
-        let mut mock_pointer_caching_client = MockPointerCachingClient::default();
-        mock_pointer_caching_client
-            .expect_clone()
-            .returning(|| {
-                let mut m = MockPointerCachingClient::default();
-                m.expect_pointer_get()
-                    .returning(|_| Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string()))));
-                m
-            });
-        mock_pointer_caching_client
-            .expect_pointer_get()
-            .returning(|_| Err(PointerError::GetError(GetError::RecordNotFound("Not found".to_string()))));
-
-        let mock_chunk_caching_client = MockChunkCachingClient::default();
-
-        let _pointer_name_resolver = Data::new(PointerNameResolver::new(
-            mock_pointer_caching_client.clone(),
-            mock_chunk_caching_client,
-            SecretKey::default(),
-            1,
-        ));
-
-        let mut mock_streaming_client = MockStreamingClient::default();
-        mock_streaming_client.expect_clone().returning(MockStreamingClient::default);
-
-        let mut mock_resolver = MockResolverService::default();
-        mock_resolver.expect_resolve().returning(|_, _, _| None);
-
-        (Data::new(mock_resolver), caching_client, Data::new(mock_streaming_client), Data::new(config))
+    /// A public key, and its signature of the data.
+    fn sign_with_new_key(data: &[u8]) -> (String, String) {
+        let dsa = ml_dsa_65();
+        let (public_key, secret_key) = dsa.generate_keypair().unwrap();
+        let signature = dsa.sign(&secret_key, data).unwrap();
+        (hex::encode(public_key.to_bytes()), hex::encode(signature.to_bytes()))
     }
 
-    #[actix_web::test]
-    async fn test_get_public_data_not_found() {
-        let (resolver_service, caching_client, streaming_client, config) = create_test_data().await;
-        let req = TestRequest::get().uri("/nonexistent").to_http_request();
-        let path = web::Path::from("nonexistent".to_string());
-        let conn = req.connection_info().clone();
-        let crypto_service = Data::new(CryptoService::new(config.get_ref().clone()));
-        
-        let result = get_public_data(req, path, resolver_service, caching_client, streaming_client, conn, config, crypto_service).await;
-        assert!(result.is_err());
-    }
-
-    #[actix_web::test]
-    async fn test_head_public_data_not_found() {
-        let (resolver_service, caching_client, streaming_client, config) = create_test_data().await;
-        let req = TestRequest::default().method(actix_web::http::Method::HEAD).uri("/nonexistent").to_http_request();
-        let path = web::Path::from("nonexistent".to_string());
-        let conn = req.connection_info().clone();
-        let crypto_service = Data::new(CryptoService::new(config.get_ref().clone()));
-        
-        let result = head_public_data(req, path, resolver_service, caching_client, streaming_client, conn, config, crypto_service).await;
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_signature_verification_logic() {
-        use blsttc::SecretKey;
-        use xor_name::XorName;
-        use crate::service::crypto_service::CryptoService;
-        use clap::Parser;
-
-        let xor_name = XorName([1; 32]);
-        let data_hex = format!("{:x}", xor_name);
-        let data_bytes = hex::decode(&data_hex).unwrap();
-        let secret_key = SecretKey::random();
-        let public_key = secret_key.public_key();
-        let signature = secret_key.sign(&data_bytes);
-
-        let public_key_hex = hex::encode(public_key.to_bytes());
-        let signature_hex = hex::encode(signature.to_bytes());
-
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp"]);
-        let crypto_service = CryptoService::new(ant_tp_config);
-        let verified = crypto_service.verify(
-            &public_key_hex,
-            &signature_hex,
-            &data_hex
-        );
-        assert!(verified);
-
-        let other_secret_key = SecretKey::random();
-        let other_signature = other_secret_key.sign(&data_bytes);
-        let other_signature_hex = hex::encode(other_signature.to_bytes());
-        let verified_wrong = crypto_service.verify(
-            &public_key_hex,
-            &other_signature_hex,
-            &data_hex
-        );
-        assert!(!verified_wrong);
-    }
-
-    #[test]
-    fn test_verify_signature_non_archive() {
-        use actix_web::test::TestRequest;
-        use blsttc::SecretKey;
-        use xor_name::XorName;
-        use crate::service::resolver_service::ResolvedAddress;
-        use clap::Parser;
-
-        let xor_name = XorName([1; 32]);
-        let data_hex = format!("{:x}", xor_name);
-        let data_bytes = hex::decode(&data_hex).unwrap();
-        let secret_key = SecretKey::random();
-        let public_key = secret_key.public_key();
-        let signature = secret_key.sign(&data_bytes);
-
-        let public_key_hex = hex::encode(public_key.to_bytes());
-        let signature_hex = hex::encode(signature.to_bytes());
-
+    fn verify_non_archive(request: TestRequest) -> Option<bool> {
         let resolved_address = ResolvedAddress {
             is_found: true,
-            xor_name,
+            xor_name: ADDRESS,
             file_path: "".to_string(),
             ttl: 0,
             is_allowed: true,
             is_modified: true,
             is_resolved_from_mutable: false,
             archive: None,
+            text: None,
         };
+        let crypto_service = CryptoService::new(AntTpConfig::parse_from(&["anttp"]));
+        verify_signature(&request.to_http_request(), &resolved_address, &crypto_service)
+    }
 
-        let req = TestRequest::get()
-            .insert_header(("x-signer-public-key", public_key_hex))
-            .insert_header(("x-data-signature", signature_hex))
-            .to_http_request();
+    #[test]
+    fn test_verify_signature_non_archive() {
+        let (public_key, signature) = sign_with_new_key(&ADDRESS);
+        let request = TestRequest::get()
+            .insert_header(("x-signer-public-key", public_key))
+            .insert_header(("x-data-signature", signature));
 
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp"]);
-        let crypto_service = CryptoService::new(ant_tp_config);
-        let verified = verify_signature(&req, &resolved_address, &crypto_service);
-        assert_eq!(verified, Some(true));
+        assert_eq!(verify_non_archive(request), Some(true));
+        assert_eq!(verify_non_archive(TestRequest::get()), None);
+    }
 
-        let req_no_headers = TestRequest::get().to_http_request();
-        let verified_none = verify_signature(&req_no_headers, &resolved_address, &crypto_service);
-        assert_eq!(verified_none, None);
+    #[test]
+    fn test_verify_signature_non_archive_with_different_key() {
+        let (public_key, _) = sign_with_new_key(&ADDRESS);
+        let (_, other_signature) = sign_with_new_key(&ADDRESS);
+        let request = TestRequest::get()
+            .insert_header(("x-signer-public-key", public_key))
+            .insert_header(("x-data-signature", other_signature));
+
+        assert_eq!(verify_non_archive(request), Some(false));
     }
 }
-*/

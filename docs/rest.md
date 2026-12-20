@@ -154,6 +154,15 @@ Until saved writes can be resumed, e.g. while AntTP is offline, new ones wait be
 
 The queue has a size limit (`--queue-size`). A write that does not fit is refused with `503`, or with `413` if it is larger than the whole queue.
 
+### Signatures
+Data can be signed with the app key (derived from `--app-private-seed`), so that others can check who signed it. Keys and signatures are ML-DSA-65, as hex:
+
+*   `GET http://v1.rest.api/crypto/public_key` returns the public key of the app key, to publish for others to verify with. It returns `404` if no app private seed is configured.
+*   `POST http://v1.rest.api/crypto/sign` signs each data item (hex) with the app key.
+*   `POST http://v1.rest.api/crypto/verify/{public_key}` checks a signature of each data item. `verified` is `false` if the key or signature is not valid.
+
+To check a signature while getting a public data file, send the signer's public key as `x-signer-public-key` and the signature of the file's address as `x-data-signature`. The response then has `x-data-signature-verified`, which is `true` or `false`.
+
 ### Cross-Origin Requests (CORS)
 Browsers limit what a page can do with data from another origin (scheme, host and port):
 

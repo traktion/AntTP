@@ -163,6 +163,8 @@ Data can be signed with the app key (derived from `--app-private-seed`), so that
 
 To check a signature while getting a public data file, send the signer's public key as `x-signer-public-key` and the signature of the file's address as `x-data-signature`. The response then has `x-data-signature-verified`, which is `true` or `false`.
 
+Files in an [archive](archive.md#the-index) are signed when AntTP creates it, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`. AntTP does not check that the file's content matches its `xorname`, so `true` shows that the signer signed that `xorname`, not that the archive can be trusted. To be sure of the content, compare its hash with the `xorname` too.
+
 ### Cross-Origin Requests (CORS)
 Browsers limit what a page can do with data from another origin (scheme, host and port):
 

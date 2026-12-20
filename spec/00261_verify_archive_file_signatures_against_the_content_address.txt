@@ -1,0 +1,36 @@
+As an AntTP user
+I want `x-data-signature` verification of archive files to check the signature against the file's content address
+So that a valid signature from the archive index (or the request header) is reported as verified
+
+Background:
+Each line of an archive's `archive.tar.idx` is `path offset size xorname signature`, where `signature` signs the `xorname` (the XOR name of the file content). Since #259, the parsed index keeps this as `DataAddressOffset::content_address`, while `data_address` is the tar the file is read from.
+
+`file_controller::verify_signature` verifies against `hex::encode(resolved_address.xor_name)`. For archive files that is the archive address, not the file's content address, so `x-data-signature-verified` can never be `true` for a correctly signed archive file.
+
+Given a GET or HEAD for a file in an archive whose index has a `xorname` and `signature` for it
+And an `x-signer-public-key` header with the public key of the app key that signed the index
+When the signature is verified
+Then it is verified against the file's `content_address`
+And `x-data-signature-verified` is `true`
+
+Given the same request with the public key of a different key
+Then `x-data-signature-verified` is `false`
+
+Given a file in an archive whose index has no `xorname` for it
+Then the signature is not verified against the archive address (no `x-data-signature-verified` header, or `false`)
+
+Notes:
+- Found while working on #259.
+- Non-archive (XOR address) requests keep verifying against the requested address.
+- Add controller tests, and an HTTP integration test in `tests/http/file.rs` (the app public key can be derived from the test server's app private seed).
+
+
+## Amendments
+
+Given a GET or HEAD for a directory in an archive, which serves its `index.html`
+When the signature is verified
+Then the signature and `content_address` of the `index.html` are used
+And `x-data-signature` is returned for it, as for other files
+
+Given a file in an archive whose index has no `xorname` for it
+Then there is no `x-data-signature-verified` header

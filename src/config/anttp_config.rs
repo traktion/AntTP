@@ -5,7 +5,7 @@ use log::{info, warn};
 use clap::Parser;
 use crate::cors::parse_origin;
 use crate::error::CreateError;
-use saorsa_pqc::api::sig::MlDsaSecretKey;
+use saorsa_pqc::api::sig::{MlDsaPublicKey, MlDsaSecretKey};
 use saorsa_pqc::ml_dsa_65;
 
 /// Default public passphrase for the shared PNR resolver key. Changing it moves the public namespace.
@@ -192,11 +192,19 @@ impl AntTpConfig {
 
     /// Derives the personal (app) key from the private app seed passphrase.
     pub fn get_app_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
+        self.get_app_keypair().map(|(_, app_secret_key)| app_secret_key)
+    }
+
+    /// The public key of the personal (app) key, which others need to verify what it signs.
+    pub fn get_app_public_key(&self) -> Result<MlDsaPublicKey, CreateError> {
+        self.get_app_keypair().map(|(app_public_key, _)| app_public_key)
+    }
+
+    fn get_app_keypair(&self) -> Result<(MlDsaPublicKey, MlDsaSecretKey), CreateError> {
         if self.app_private_seed.is_empty() {
             return Err(CreateError::DataKeyMissing("app private seed is empty".to_string()));
         }
-        let (_, app_secret_key) = ml_dsa_65().generate_keypair_from_seed(&Self::derive_app_seed(&self.app_private_seed));
-        Ok(app_secret_key)
+        Ok(ml_dsa_65().generate_keypair_from_seed(&Self::derive_app_seed(&self.app_private_seed)))
     }
 
     /// The 32-byte ML-DSA-65 seed (FIPS 204 xi) derived from an app seed passphrase.
@@ -279,6 +287,7 @@ mod tests {
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
         assert!(config.app_private_seed.is_empty());
         assert!(config.get_app_private_key().is_err());
+        assert!(config.get_app_public_key().is_err());
     }
 
     #[test]

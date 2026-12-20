@@ -1,20 +1,33 @@
 use actix_web::{web, HttpResponse};
 use actix_web::web::Data;
 use std::collections::HashMap;
-use crate::service::crypto_service::{CryptoService, Crypto};
+use crate::error::crypto_error::CryptoError;
+use crate::service::crypto_service::{CryptoService, Crypto, PublicKey};
+
+#[utoipa::path(
+    get,
+    path = "/crypto/public_key",
+    responses(
+        (status = OK, description = "Public key of the app key, to verify what it signs", body = PublicKey),
+        (status = NOT_FOUND, description = "No app private seed is configured"),
+    )
+)]
+pub async fn get_public_key(crypto_service: Data<CryptoService>) -> Result<HttpResponse, CryptoError> {
+    Ok(HttpResponse::Ok().json(crypto_service.get_public_key()?))
+}
 
 #[utoipa::path(
     post,
     path = "/crypto/verify/{public_key}",
     params(
-        ("public_key" = String, Path, description = "Public key as hex string"),
+        ("public_key" = String, Path, description = "ML-DSA-65 public key as hex string (3,904 characters)"),
     ),
     request_body(
         content = HashMap<String, Crypto>,
         description = "Map of data hex to Crypto struct",
         example = json!({
             "68656c6c6f20776f726c64": {
-                "signature": "81216b208c697818836511110058e1c64e0db658092a403429399e52f0855219e273574c30c3453b6f27b9c6a7a503e9114f8263f3392f440532289659b87642630718d78f44f9449f87c53d9154497676767676767676767676767676767676"
+                "signature": "ML-DSA-65 signature as hex string (6,618 characters)"
             }
         })
     ),
@@ -106,14 +119,64 @@ pub async fn post_decrypt(
     HttpResponse::Ok().json(result)
 }*/
 
-/*#[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use actix_web::{test, App};
-    use blsttc::SecretKey;
-    use base64::{engine::general_purpose, Engine as _};
+    use actix_web::http::StatusCode;
     use crate::config::anttp_config::AntTpConfig;
     use clap::Parser;
+
+    fn create_crypto_service(args: &[&str]) -> Data<CryptoService> {
+        Data::new(CryptoService::new(AntTpConfig::parse_from([&["anttp"], args].concat())))
+    }
+
+    #[actix_web::test]
+    async fn test_post_sign_then_post_verify_success() {
+        let data_hex = hex::encode(b"hello world");
+        let app = test::init_service(
+            App::new()
+                .app_data(create_crypto_service(&["--app-private-seed", "my long private app seed"]))
+                .route("/crypto/public_key", web::get().to(get_public_key))
+                .route("/crypto/sign", web::post().to(post_sign))
+                .route("/crypto/verify/{public_key}", web::post().to(post_verify))
+        ).await;
+
+        let req = test::TestRequest::get().uri("/crypto/public_key").to_request();
+        let public_key: PublicKey = test::call_and_read_body_json(&app, req).await;
+
+        let data_map = HashMap::from([(data_hex.clone(), Crypto { signature: None, verified: None })]);
+        let req = test::TestRequest::post().uri("/crypto/sign").set_json(&data_map).to_request();
+        let mut signed: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(signed[&data_hex].verified, Some(true));
+        assert!(signed[&data_hex].signature.is_some());
+
+        signed.get_mut(&data_hex).unwrap().verified = None;
+        let req = test::TestRequest::post()
+            .uri(&format!("/crypto/verify/{}", public_key.public_key))
+            .set_json(&signed)
+            .to_request();
+        let verified: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(verified[&data_hex].verified, Some(true));
+    }
+
+    #[actix_web::test]
+    async fn test_get_public_key_without_app_seed() {
+        let app = test::init_service(
+            App::new()
+                .app_data(create_crypto_service(&[]))
+                .route("/crypto/public_key", web::get().to(get_public_key))
+        ).await;
+
+        let resp = test::call_service(&app, test::TestRequest::get().uri("/crypto/public_key").to_request()).await;
+
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["PublicKeyNotFound"], "no app private seed is configured");
+    }
+}
+
+/* Encryption is not supported now, and these tests use the BLS keys it had.
 
     #[actix_web::test]
     async fn test_post_encrypt_success() {
@@ -194,73 +257,4 @@ mod tests {
         
         assert_eq!(decrypted_bytes, data);
     }
-
-    #[actix_web::test]
-    async fn test_post_sign_success() {
-        let secret_key = SecretKey::random();
-        let app_private_key_hex = secret_key.to_hex();
-        let data_hex = hex::encode(b"hello world");
-
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp", "--app-private-seed", &app_private_key_hex]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-
-        let app = test::init_service(
-            App::new()
-                .app_data(crypto_service.clone())
-                .route("/crypto/sign", web::post().to(post_sign))
-        ).await;
-
-        let mut data_map = HashMap::new();
-        data_map.insert(data_hex.clone(), Crypto {
-            signature: None,
-            verified: None,
-        });
-
-        let req = test::TestRequest::post()
-            .uri("/crypto/sign")
-            .set_json(&data_map)
-            .to_request();
-
-        let resp: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
-
-        assert!(resp.contains_key(&data_hex));
-        let crypto_struct = resp.get(&data_hex).unwrap();
-        assert!(crypto_struct.verified.unwrap());
-        assert!(crypto_struct.signature.is_some());
-    }
-
-    #[actix_web::test]
-    async fn test_post_verify_success() {
-        let secret_key = SecretKey::random();
-        let public_key = hex::encode(secret_key.public_key().to_bytes());
-        let data = b"hello world";
-        let data_hex = hex::encode(data);
-        let signature = hex::encode(secret_key.sign(data).to_bytes());
-
-        let ant_tp_config = AntTpConfig::parse_from(&["anttp"]);
-        let crypto_service = Data::new(CryptoService::new(ant_tp_config));
-
-        let app = test::init_service(
-            App::new()
-                .app_data(crypto_service.clone())
-                .route("/crypto/verify/{public_key}", web::post().to(post_verify))
-        ).await;
-
-        let mut data_map = HashMap::new();
-        data_map.insert(data_hex.clone(), Crypto {
-            signature: Some(signature),
-            verified: None,
-        });
-
-        let req = test::TestRequest::post()
-            .uri(&format!("/crypto/verify/{}", public_key))
-            .set_json(&data_map)
-            .to_request();
-
-        let resp: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
-
-        assert!(resp.contains_key(&data_hex));
-        assert!(resp.get(&data_hex).unwrap().verified.unwrap());
-    }
-}
 */

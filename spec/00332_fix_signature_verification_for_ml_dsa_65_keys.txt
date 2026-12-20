@@ -1,0 +1,59 @@
+As an AntTP user
+I want signatures made with ML-DSA-65 keys to be verified
+So that I can check who signed some data
+
+## Background
+
+`CryptoService::verify` refuses any public key that is not 48 bytes, and any signature that is not 96 bytes. Those are the sizes of the BLS keys used before the Autonomi 2.0 migration (#225). It then reads them as ML-DSA-65, which has 1,952 byte public keys and 3,309 byte signatures. So every valid signature is rejected.
+
+This affects `POST /crypto/verify/{public_key}`, its gRPC and MCP equivalents, and `x-data-signature-verified` on files.
+
+It was not noticed because the unit tests that check a valid signature were commented out in the migration, as they use BLS keys. The HTTP tests only check that signing returns a signature, and that an invalid signature is not verified.
+
+Given some data was signed with `POST /crypto/sign`
+When it is verified with the public key of the app key
+Then `verified` is `true`
+
+Given some data was signed with a different key, or the data was changed
+When it is verified
+Then `verified` is `false`
+
+Given a public key or signature has the wrong length or is not hex
+When it is verified
+Then `verified` is `false`, without a panic
+
+Given a GET or HEAD for a public data file, with `x-data-signature` and `x-signer-public-key` headers
+When the signature is valid for its address
+Then `x-data-signature-verified` is `true`
+
+## Public key of the app key
+
+No endpoint returns the public key of the app key, so the owner can't publish it, and nobody else can verify what they sign.
+
+Given an app seed is configured
+When `GET /crypto/public_key` is requested
+Then the public key of the app key is returned as hex
+And gRPC and MCP can do the same
+
+## Notes
+
+- Use the sizes of the ML-DSA-65 variant, or let `from_bytes` check them, instead of fixed numbers.
+- `verify` also calls `unwrap()` on the result of `dsa.verify`. Treat an error as not verified.
+- Port the commented out tests in `crypto_service.rs`, `crypto_controller.rs`, `crypto_tool.rs`, `crypto_handler.rs` and `file_controller.rs` to ML-DSA-65, except those for encryption, which is not supported now.
+- Add an HTTP integration test in `tests/http/crypto.rs` that signs, then verifies.
+- A public key is 3,904 hex characters and a signature is 6,618. Check that they fit in the path of `/crypto/verify/{public_key}` and in the file headers.
+- #261 is a separate fault: files in an archive are verified against the wrong address. Both need to be fixed before those can be verified.
+- Found by reading the code, not by running it.
+- Include the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+Given no app seed is configured
+When the public key of the app key is requested
+Then REST returns `404`, gRPC returns `NOT_FOUND` and MCP returns a resource not found error
+And each says that no app private seed is configured
+
+Given #340 renamed the test suites
+When the integration tests are added
+Then they are in `tests/integration/crypto.rs`, `file.rs` and `grpc.rs`

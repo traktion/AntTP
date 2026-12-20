@@ -186,3 +186,23 @@ mod pnr {
         }
     }
 }
+
+#[cfg(not(grpc_disabled))]
+mod crypto {
+    use anttp::grpc::crypto_handler::crypto_proto::{Crypto, CryptoRequest, GetPublicKeyRequest};
+    use crate::common::grpc_crypto_client;
+    use crate::server;
+
+    #[tokio::test]
+    async fn sign_then_verify() {
+        let mut client = grpc_crypto_client(server()).await;
+        let public_key = client.get_public_key(GetPublicKeyRequest {}).await.unwrap().into_inner().public_key;
+
+        let data = Crypto { data: "68656c6c6f20776f726c64".to_string(), signature: None, verified: false };
+        let signed = client.sign(CryptoRequest { public_key: None, crypto: vec![data] }).await.unwrap().into_inner().crypto;
+        let unverified = Crypto { verified: false, ..signed[0].clone() };
+        let request = CryptoRequest { public_key: Some(public_key), crypto: vec![unverified] };
+        let verified = client.verify(request).await.unwrap().into_inner().crypto;
+        assert!(verified[0].verified);
+    }
+}

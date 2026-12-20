@@ -70,7 +70,7 @@ use crate::service::bookmark_resolver::BookmarkResolver;*/
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
-use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent};
+use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
@@ -143,13 +143,14 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         pnr_controller::get_pnr_record,
         pnr_controller::patch_pnr,
         resolver_controller::resolve,
+        crypto_controller::get_public_key,
         crypto_controller::post_verify,
         crypto_controller::post_sign,
         /*crypto_controller::post_encrypt,
         crypto_controller::post_decrypt*/
     ),
     components(
-        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent,
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
@@ -175,6 +176,7 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/archive/{address}", web::get().to(archive_controller::get_archive_root))
         .route("/archive/{address}/{path:.*}", web::get().to(archive_controller::get_archive))
         .route("/resolve/{name}", web::get().to(resolver_controller::resolve))
+        .route("/crypto/public_key", web::get().to(crypto_controller::get_public_key))
         .route("/crypto/verify/{public_key}", web::post().to(crypto_controller::post_verify))
         .route("/crypto/sign", web::post().to(crypto_controller::post_sign))
         //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))

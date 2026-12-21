@@ -103,9 +103,12 @@ use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::identity_handler::{IdentityHandler, IdentityServiceServer};
 
-static ACTIX_SERVER_HANDLE: Lazy<Mutex<Option<ServerHandle>>> = Lazy::new(|| Mutex::new(None));
+/// Handles of the servers started in this process, for `stop_server`. A list, as a process can run
+/// more than one server, e.g. in tests.
+static ACTIX_SERVER_HANDLES: Lazy<Mutex<Vec<ServerHandle>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// Dropping a sender stops its gRPC server, so each is kept until `stop_server`.
 #[cfg(not(grpc_disabled))]
-static TONIC_SERVER_SHUTDOWN_TX: Lazy<Mutex<Option<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(None));
+static TONIC_SERVER_SHUTDOWN_TXS: Lazy<Mutex<Vec<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
@@ -338,16 +341,6 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
-    if ant_tp_config.get_app_identity().is_some() {
-        // signing with it is refused until it is fixed, so say so early
-        let identity_service = identity_service_data.clone();
-        tokio::spawn(async move {
-            match identity_service.get_app_identity(controller::StoreType::Network).await {
-                Ok(identity) => info!("App identity [{}] holds the app key, with key status [{}]", identity.document, identity.key_status),
-                Err(e) => error!("Cannot use the app identity: {}", e),
-            }
-        });
-    }
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -382,10 +375,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let identity_handler = IdentityHandler::new(identity_service_data.clone());
 
         let (tx, rx) = oneshot::channel::<()>();
-        {
-            let mut guard = TONIC_SERVER_SHUTDOWN_TX.lock().await;
-            *guard = Some(tx);
-        }
+        TONIC_SERVER_SHUTDOWN_TXS.lock().await.push(tx);
 
         info!("Starting Tonic (gRPC) listener on port {}", grpc_listen_address);
         tokio::task::spawn(async move {
@@ -496,8 +486,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         .bind_rustls_0_23(https_listen_address, rustls_config())?
         .run();
 
-    let mut guard = ACTIX_SERVER_HANDLE.lock().await;
-    *guard = Some(actix_server.handle());
+    // not held while the server runs, or stop_server could never take it
+    ACTIX_SERVER_HANDLES.lock().await.push(actix_server.handle());
 
     info!("Starting Actix (HTTP) listener");
     actix_server.await
@@ -617,29 +607,25 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     }
 }
 
+/// Stops every server started in this process.
 pub async fn stop_server() -> Result<(), String> {
-    let actix_handle_opt = {
-        let mut guard = ACTIX_SERVER_HANDLE.lock().await;
-        guard.take()
-    };
+    let actix_handles: Vec<ServerHandle> = ACTIX_SERVER_HANDLES.lock().await.drain(..).collect();
 
     #[cfg(not(grpc_disabled))]
-    {
-        let mut guard = TONIC_SERVER_SHUTDOWN_TX.lock().await;
-        if let Some(tx) = guard.take() {
-            info!("Stopping gRPC server...");
-            let _ = tx.send(());
-        }
+    for tx in TONIC_SERVER_SHUTDOWN_TXS.lock().await.drain(..) {
+        info!("Stopping gRPC server...");
+        let _ = tx.send(());
     }
 
-    if let Some(handle) = actix_handle_opt {
+    if actix_handles.is_empty() {
+        return Err("Actix server handle not found or already stopped".to_string());
+    }
+    for handle in actix_handles {
         info!("Stopping Actix server gracefully...");
         handle.stop(true).await;
         info!("Actix server stopped");
-        Ok(())
-    } else {
-        Err("Actix server handle not found or already stopped".to_string())
     }
+    Ok(())
 }
 
 fn rustls_config() -> rustls::ServerConfig {

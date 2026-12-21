@@ -58,6 +58,14 @@ fn server() -> &'static TestServer {
     })
 }
 
+/// A server of its own on the network, with the app key of `seed`, as AntTP is run with each key
+/// of an identity in turn. Cached pointers expire at once, so a stale "not found" would be seen.
+fn server_with_seed(name: &'static str, seed: &str) -> TestServer {
+    let mut extra_args = network_args();
+    extra_args.extend(["--app-private-seed".to_string(), seed.to_string(), "--cached-mutable-ttl".to_string(), "0".to_string()]);
+    common::start_server(ServerOptions { name, extra_args })
+}
+
 /// Content that is never already stored, and does not compress.
 fn random_bytes(size: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; size];
@@ -623,4 +631,89 @@ async fn resume_public_data_after_kill() {
     assert!(others.is_empty(), "paid again: {:?}", others);
     assert_eq!((queued("commands"), queued("chunks"), queued("batches")), (0, 0, 0));
     assert_eq!(download_from_network(&address).await, content.as_bytes());
+}
+
+const DATA_HEX: &str = "68656c6c6f20776f726c64"; // "hello world"
+
+async fn sign(api: &Api) -> String {
+    let signed = send_json(api.post("http://v1.rest.api/crypto/sign").json(&json!({ DATA_HEX: {} })), 200).await;
+    str_field(&signed[DATA_HEX], "signature").to_string()
+}
+
+async fn verify(api: &Api, signer: &str, signature: &str) -> Value {
+    let verified = send_json(api.post(&format!("http://v1.rest.api/crypto/verify/{}", signer))
+        .json(&json!({ DATA_HEX: { "signature": signature } })), 200).await;
+    verified[DATA_HEX].clone()
+}
+
+async fn resolve(api: &Api, address: &str) -> Value {
+    send_json(api.get(&format!("http://v1.rest.api/identity/{}", address)), 200).await
+}
+
+/// An identity is rotated twice, by servers with each next key in turn, and every server follows
+/// the same chain from the network. Final pointers are checked by the nodes, and by the client
+/// reading them, so this is the rotation as readers see it.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn rotate_identity_through_each_key() {
+    let seeds: Vec<String> = ["a", "b", "c", "d"].iter().map(|key| unique_name(&format!("identity-seed-{}", key))).collect();
+    let (server_a, server_b, server_c) = (server_with_seed("identity-a", &seeds[0]), server_with_seed("identity-b", &seeds[1]), server_with_seed("identity-c", &seeds[2]));
+    let (a, b, c) = (Api::new(&server_a, "network"), Api::new(&server_b, "network"), Api::new(&server_c, "network"));
+
+    let claims = json!({ "nickname": "alice" });
+    let created = send_json(a.post("http://v1.rest.api/identity").json(&json!({ "next_seed": seeds[1], "claims": claims })), 201).await;
+    let d0 = str_field(&created, "document").to_string();
+    // the document, and the pointer at a's key that leads to it
+    assert_commands_listed(&a, &created, 2).await;
+    wait_for_commands(&a).await;
+    send(b.get("http://v1.rest.api/identity"), 404).await;
+    assert_eq!(send_json(a.get("http://v1.rest.api/identity"), 200).await["document"], json!(d0));
+    // a key has one identity
+    send(a.post("http://v1.rest.api/identity").json(&json!({ "next_seed": seeds[3] })), 409).await;
+    let signed_by_a = sign(&a).await;
+    // a caches that there is no pointer at the next key yet
+    assert_eq!(resolve(&a, &d0).await["key_status"], "current");
+    assert_eq!(verify(&a, &d0, &signed_by_a).await["verified"], true);
+
+    // only the next key can rotate it
+    send(c.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 403).await;
+
+    let rotated = send_json(b.put(&format!("http://v1.rest.api/identity/{}", d0))
+        .json(&json!({ "next_seed": seeds[2], "compromised": [d0] })), 200).await;
+    let d1 = str_field(&rotated, "document").to_string();
+    // the document and its final pointer
+    assert_commands_listed(&b, &rotated, 2).await;
+    wait_for_commands(&b).await;
+    // and only once
+    send(b.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 409).await;
+
+    // a's "not found" has expired, and is looked up again before it is used
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let resolved = resolve(&a, &d0).await;
+    assert_eq!((&resolved["key_status"], &resolved["head"]), (&json!("compromised"), &json!(d1)), "{}", resolved);
+    let verified = verify(&a, &d0, &signed_by_a).await;
+    assert_eq!((&verified["verified"], &verified["key_status"]), (&json!(false), &json!("compromised")), "{}", verified);
+
+    let claims = json!({ "nickname": "alice", "website": "anttp://alice" });
+    let rotated = send_json(c.put(&format!("http://v1.rest.api/identity/{}", d1)).json(&json!({ "next_seed": seeds[3], "claims": claims })), 200).await;
+    let d2 = str_field(&rotated, "document").to_string();
+    wait_for_commands(&c).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let signed_by_c = sign(&c).await;
+    for (api, document) in [(&a, &d0), (&b, &d1), (&c, &d2)] {
+        // each server finds its key's document from its key
+        let app_identity = send_json(api.get("http://v1.rest.api/identity"), 200).await;
+        assert_eq!((&app_identity["document"], &app_identity["identity"]), (&json!(document), &json!(d0)), "{}", app_identity);
+    }
+    for api in [&a, &b, &c] {
+        for (document, status) in [(&d0, "compromised"), (&d1, "superseded"), (&d2, "current")] {
+            let resolved = resolve(api, document).await;
+            assert_eq!((&resolved["identity"], &resolved["head"], &resolved["chain"]), (&json!(d0), &json!(d2), &json!([d0, d1, d2])), "{}", resolved);
+            assert_eq!((&resolved["key_status"], &resolved["valid"]), (&json!(status), &json!(true)), "{}", resolved);
+        }
+        assert_eq!(resolve(api, &d2).await["claims"], claims);
+        assert_eq!(verify(api, &d2, &signed_by_c).await["verified"], true);
+        assert_eq!(verify(api, &d0, &signed_by_a).await["verified"], false);
+    }
 }

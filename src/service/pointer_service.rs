@@ -152,6 +152,13 @@ impl PointerService {
         Ok(pointer)
     }
 
+    /// Gets the pointer at an address, refreshing it from the network first if its cache entry has
+    /// expired, so the answer is never older than the cache TTL.
+    pub async fn get_fresh_pointer_at(&self, pointer_address: &XorName) -> Result<Pointer, PointerError> {
+        let record = self.pointer_caching_client.pointer_get_fresh(pointer_address).await?;
+        Ok(Pointer::from_record(None, &record))
+    }
+
     /// Gets a pointer from the cache only, without looking it up on the network.
     pub async fn get_cached_pointer(&self, address: String, data_seed: DataSeed) -> Result<Option<Pointer>, PointerError> {
         let pointer_address = self.resolve_address(address, data_seed).await?;

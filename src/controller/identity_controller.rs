@@ -4,13 +4,16 @@ use crate::controller::get_store_type;
 use crate::error::identity_error::IdentityError;
 use crate::service::identity_service::{Identity, IdentityRequest, IdentityService};
 
+/// Creates an identity, with the app key as its first key. Only use a fresh app seed: never the
+/// next seed of an existing identity, which is rotated to with `PUT /identity/{address}`. Creating
+/// with it would take the pointer the rotation needs, and break that identity's chain for good.
 #[utoipa::path(
     post,
     path = "/identity",
     request_body(
         content = IdentityRequest,
         description = "The next key, as its public key or seed. Only the public key of a seed is used: the seed is not stored",
-        example = json!({ "next_seed": "my long next app seed, kept offline", "claims": "nickname: alice" })
+        example = json!({ "next_seed": "my long next app seed, kept offline", "claims": { "nickname": "alice", "website": "anttp://alice" } })
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -20,6 +23,7 @@ use crate::service::identity_service::{Identity, IdentityRequest, IdentityServic
         (status = CREATED, description = "First document of the identity, holding the app key. Its address is the identity", body = Identity),
         (status = BAD_REQUEST, description = "No next key, or an invalid one, was sent"),
         (status = PRECONDITION_FAILED, description = "No app private seed is configured"),
+        (status = CONFLICT, description = "The app key already has an identity document: rotate its identity instead"),
     )
 )]
 pub async fn post_identity(
@@ -89,9 +93,10 @@ pub async fn get_identity(
         ("x-store-type", Header, description = "memory or disk only looks up pointers in the local cache (default: network)", example = "network"),
     ),
     responses(
-        (status = OK, description = "The configured identity document of the app key (--app-identity)", body = Identity),
-        (status = NOT_FOUND, description = "No app identity is configured, or its document was not found"),
-        (status = PRECONDITION_FAILED, description = "The app identity does not hold the app key, or no app private seed is configured"),
+        (status = OK, description = "The identity document of the app key: the one the final pointer at the app key's own address leads to", body = Identity),
+        (status = NOT_FOUND, description = "The app key has no identity document: create an identity, or rotate one to the app key"),
+        (status = PRECONDITION_FAILED, description = "No app private seed is configured"),
+        (status = CONFLICT, description = "The pointer at the app key's address doesn't lead to a document that holds it"),
     )
 )]
 pub async fn get_app_identity(

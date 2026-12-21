@@ -5,12 +5,15 @@ package identity;
 // Identity documents hold a signer's public key at an address, and can be rotated to a new key.
 service IdentityService {
   // Creates an identity: a first document holding the app key, which commits to the next key.
+  // Only use a fresh app seed: never the next seed of an existing identity, which is rotated to
+  // with RotateIdentity. Creating with it would take the pointer the rotation needs, and break
+  // that identity's chain for good.
   rpc CreateIdentity(CreateIdentityRequest) returns (IdentityResponse);
   // Rotates an identity to the app key, which must be the next key of its head.
   rpc RotateIdentity(RotateIdentityRequest) returns (IdentityResponse);
   // Follows the chain of a document to its identity and head, and checks every link.
   rpc ResolveIdentity(ResolveIdentityRequest) returns (IdentityResponse);
-  // The configured identity document of the app key (--app-identity).
+  // The identity document of the app key, found from the pointer at its own address.
   rpc GetAppIdentity(GetAppIdentityRequest) returns (IdentityResponse);
 }
 
@@ -19,8 +22,9 @@ message CreateIdentityRequest {
   optional string next_public_key = 1;
   // only its public key is used: it is not stored
   optional string next_seed = 2;
-  // text to share, e.g. a nickname. It is public and can never be deleted
-  optional string claims = 3;
+  // what to share, by key, e.g. nickname = alice, email = alice@example.com or website = anttp://alice.
+  // It is public and can never be deleted
+  map<string, string> claims = 3;
   // memory, disk or network (default)
   optional string store_type = 4;
 }
@@ -30,7 +34,7 @@ message RotateIdentityRequest {
   string address = 1;
   optional string next_public_key = 2;
   optional string next_seed = 3;
-  optional string claims = 4;
+  map<string, string> claims = 4;
   // earlier documents of the chain whose keys must no longer be trusted
   repeated string compromised = 5;
   optional string store_type = 6;
@@ -66,7 +70,7 @@ message IdentityResponse {
   string next_key_digest = 9;
   optional string previous = 10;
   repeated string compromised = 11;
-  optional string claims = 12;
+  map<string, string> claims = 12;
   // the commands queued to write it to the network
   repeated string command_ids = 13;
 }

@@ -55,6 +55,7 @@ mock! {
             store_type: StoreType,
         ) -> Result<Written<Pointer>, PointerError>;
         pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError>;
+        pub async fn pointer_get_fresh(&self, address: &XorName) -> Result<Pointer, PointerError>;
         pub async fn pointer_get_cached(&self, address: &XorName) -> Result<Option<Pointer>, PointerError>;
         pub async fn pointer_update_ttl(&self, address: &XorName, ttl_override: u64) -> Result<Pointer, PointerError>;
     }
@@ -197,9 +198,31 @@ impl PointerCachingClient {
     }
 
     pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError> {
+        self.pointer_get_from_cache(address, false).await
+    }
+
+    /// As [`Self::pointer_get`], but an expired entry is refreshed from the network before it is
+    /// returned, rather than served while it is refreshed in the background. For answers that must
+    /// not be stale, e.g. whether a key has been rotated: an hour-old "not found" would say not.
+    pub async fn pointer_get_fresh(&self, address: &XorName) -> Result<Pointer, PointerError> {
+        self.pointer_get_from_cache(address, true).await
+    }
+
+    async fn pointer_get_from_cache(&self, address: &XorName, fresh: bool) -> Result<Pointer, PointerError> {
         let address_hex = hex::encode(address);
-        let cache_item = self.get_cache_item(address).await?;
-        if cache_item.has_expired() {
+        let mut cache_item = self.get_cache_item(address).await?;
+        if cache_item.has_expired() && fresh {
+            debug!("cached pointer [{}] expired - refreshing from network before it is used", address_hex);
+            GetPointerCommand::new(
+                self.caching_client.get_client_harness().clone(),
+                self.caching_client.get_hybrid_cache().clone(),
+                address.clone(),
+                self.caching_client.get_ant_tp_config().cached_mutable_ttl,
+                self.caching_client.get_queue_store().clone()
+            ).execute(&crate::client::command::CommandContext::detached()).await
+                .map_err(|e| PointerError::GetError(GetError::NetworkOffline(format!("Failed to refresh pointer for [{}]: {}", address_hex, e))))?;
+            cache_item = self.get_cache_item(address).await?;
+        } else if cache_item.has_expired() {
             // serve the cached (positive or negative) entry and refresh it in the background
             debug!("cached pointer [{}] expired - refreshing from network", address_hex);
             let command = GetPointerCommand::new(

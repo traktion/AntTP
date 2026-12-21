@@ -11,7 +11,7 @@
 //! D0 <--previous-- D1 <--previous-- D2 ...
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use actix_web::web::Data;
 use ant_core::data::{DataChunk, MlDsaPublicKey, MlDsaSecretKey, XorName};
 use log::{info, warn};
@@ -26,7 +26,9 @@ use crate::error::GetError;
 use crate::error::chunk_error::ChunkError;
 use crate::error::identity_error::IdentityError;
 use crate::error::pointer_error::PointerError;
-use crate::model::identity::{parse_address, parse_public_key, IdentityDocument, MAX_CLAIMS_LENGTH, MAX_COMPROMISED};
+use crate::model::identity::{check_claims, parse_address, parse_public_key, IdentityDocument, MAX_COMPROMISED};
+pub use crate::model::identity::Claims;
+use crate::model::identity::unique_claims;
 use crate::service::crypto_service::{Crypto, CryptoService, Verified};
 use crate::service::pointer_service::PointerService;
 
@@ -70,9 +72,11 @@ pub struct IdentityRequest {
     /// is used. Keep it offline until it is needed, as whoever has it can rotate the identity
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seed: Option<String>,
-    /// Text to share, e.g. a nickname. It can never be deleted (at most 64 KiB)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claims: Option<String>,
+    /// What to share, by key, e.g. `{"nickname": "alice", "website": "anttp://alice"}`. Keys are
+    /// unique. They are public and can never be deleted (at most 256 claims, of 64 KiB in all)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_claims")]
+    #[schema(value_type = HashMap<String, String>, example = json!({ "nickname": "alice", "website": "anttp://alice" }))]
+    pub claims: Claims,
     /// When rotating: addresses of earlier documents in the chain whose keys must no longer be trusted
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compromised: Vec<String>,
@@ -105,8 +109,9 @@ pub struct Identity {
     pub previous: Option<String>,
     /// Addresses of earlier documents that the requested one marks as compromised
     pub compromised: Vec<String>,
-    /// Text the signer shares in the requested document
-    pub claims: Option<String>,
+    /// What the signer shares in the requested document, by key
+    #[schema(value_type = HashMap<String, String>)]
+    pub claims: Claims,
     /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
     /// Not set when reading.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -222,9 +227,20 @@ impl IdentityService {
             return Err(IdentityError::InvalidRequest("the next key must not be the app key, or whoever has the app key could rotate the identity".to_string()));
         }
         let claims = checked_claims(request.claims)?;
+        // each key has one document, at the pointer of its own address, so the key's identity can
+        // be found from the key alone
+        match self.fetch_pointer(&ant_core::data::pointer_address(&app_public_key), Lookup::from(&store_type)).await {
+            Fetched::NotFound => {}
+            Fetched::Found(pointer) => return Err(IdentityError::KeyInUse(format!(
+                "the app key already has an identity document [{}]. Rotate its identity to a new key instead", pointer.content))),
+            Fetched::Failed(e) => return Err(IdentityError::Unresolved(format!(
+                "cannot check whether the app key already has an identity document: {}. Try again later", e))),
+        }
 
         let content = IdentityDocument::content(&app_public_key, &next_public_key, None, vec![], claims);
-        let (document, command_ids) = self.store_document(&app_secret_key, &content, &store_type).await?;
+        let (document, mut command_ids) = self.store_document(&app_secret_key, &content, &store_type).await?;
+        let pointer = self.pointer_service.finalize_pointer_with_key(&app_secret_key, &app_public_key, document.address, store_type).await?;
+        command_ids.extend(pointer.command_ids.unwrap_or_default().iter().filter_map(|id| id.parse::<u128>().ok()));
         info!("Created identity [{}]", hex::encode(document.address));
         let resolution = Resolution {
             identity: Some(document.address), chain: vec![document.clone()], requested_index: Some(0),
@@ -304,15 +320,30 @@ impl IdentityService {
         Ok(self.resolve_document(address, Lookup::from(&store_type)).await?.to_identity())
     }
 
-    /// The configured identity document of the app key (`--app-identity`), for signing.
+    /// The identity document of the app key, for signing: the one the final pointer at the app
+    /// key's own address leads to. Creating an identity, or rotating one to the app key, makes it.
     pub async fn get_app_identity(&self, store_type: StoreType) -> Result<Identity, IdentityError> {
-        let address = self.ant_tp_config.get_app_identity()
-            .ok_or_else(|| IdentityError::NoAppIdentity("no app identity is configured. Set it with --app-identity".to_string()))?;
         let (app_public_key, _) = self.app_keypair()?;
-        let resolution = self.resolve_document(address, Lookup::from(&store_type)).await?;
+        let lookup = Lookup::from(&store_type);
+        let key_address = ant_core::data::pointer_address(&app_public_key);
+        let address = match self.fetch_pointer(&key_address, lookup).await {
+            Fetched::Found(pointer) => linked_address(&pointer)
+                .map_err(|reason| IdentityError::InvalidChain(format!("the pointer at the app key's address [{}] {}", hex::encode(key_address), reason)))?,
+            Fetched::NotFound => return Err(IdentityError::NoAppIdentity(
+                "the app key has no identity document. Create an identity, or rotate one to the app key".to_string())),
+            Fetched::Failed(e) => return Err(IdentityError::NetworkOffline(format!("cannot get the pointer at the app key's address [{}]: {}", hex::encode(key_address), e))),
+        };
+        let resolution = match self.resolve_document(address, lookup).await {
+            // the pointer and its document are written separately, so the document's upload may
+            // have failed, or not have finished
+            Err(IdentityError::NotFound(_)) => return Err(IdentityError::InvalidChain(format!(
+                "the pointer at the app key's address leads to [{}], which was not found. Its upload may not have finished, or may have failed: \
+                 uploading the same document again would repair it", hex::encode(address)))),
+            resolution => resolution?,
+        };
         if resolution.requested.public_key.to_bytes() != app_public_key.to_bytes() {
-            return Err(IdentityError::AppIdentityMismatch(format!(
-                "the app identity [{}] does not hold the app key. Set --app-identity to the document that does", hex::encode(address))));
+            return Err(IdentityError::InvalidChain(format!(
+                "the pointer at the app key's address leads to [{}], which does not hold the app key", hex::encode(address))));
         }
         Ok(resolution.to_identity())
     }
@@ -513,7 +544,8 @@ impl IdentityService {
 
     async fn fetch_pointer(&self, address: &XorName, lookup: Lookup) -> Fetched<crate::service::pointer_service::Pointer> {
         let result = match lookup {
-            Lookup::Network => self.pointer_service.get_pointer_at(address).await.map(Some),
+            // a stale "not found" would say a rotated key is current
+            Lookup::Network => self.pointer_service.get_fresh_pointer_at(address).await.map(Some),
             Lookup::Cache => self.pointer_service.get_cached_pointer_at(address).await,
         };
         match result {
@@ -567,12 +599,9 @@ fn next_public_key(request: &IdentityRequest) -> Result<MlDsaPublicKey, Identity
     }
 }
 
-fn checked_claims(claims: Option<String>) -> Result<Option<String>, IdentityError> {
-    match claims {
-        Some(claims) if claims.len() > MAX_CLAIMS_LENGTH => Err(IdentityError::InvalidRequest(format!("claims must be at most {} bytes", MAX_CLAIMS_LENGTH))),
-        Some(claims) if claims.is_empty() => Ok(None),
-        claims => Ok(claims),
-    }
+fn checked_claims(claims: Claims) -> Result<Claims, IdentityError> {
+    check_claims(&claims).map_err(|e| IdentityError::InvalidRequest(format!("claims: {}", e)))?;
+    Ok(claims)
 }
 
 #[cfg(test)]
@@ -580,6 +609,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use ant_core::data::{ml_dsa_65, pointer_address, Pointer as PointerRecord, PointerTarget, PointerTargetKind, FINAL_COUNTER};
+    use crate::model::identity::MAX_CLAIMS_LENGTH;
     use clap::Parser;
     use crate::client::MockChunkCachingClient;
     use crate::client::Written;
@@ -623,7 +653,7 @@ mod tests {
         fn pointer_client(&self) -> MockPointerCachingClient {
             let mut client = MockPointerCachingClient::default();
             let (pointers, failing) = (self.pointers.clone(), self.failing.clone());
-            client.expect_pointer_get().returning(move |address| {
+            client.expect_pointer_get_fresh().returning(move |address| {
                 if *failing.lock().unwrap() {
                     return Err(GetError::NetworkOffline("timeout".to_string()).into());
                 }
@@ -679,7 +709,7 @@ mod tests {
     async fn test_create_then_resolve() {
         let store = Store::default();
         let service = store.service(APP_SEED);
-        let request = IdentityRequest { claims: Some("nick".to_string()), ..with_seed(NEXT_SEED) };
+        let request = IdentityRequest { claims: Claims::from([("nickname".to_string(), "nick".to_string())]), ..with_seed(NEXT_SEED) };
 
         let created = service.create_identity(request, StoreType::Network).await.unwrap();
 
@@ -687,8 +717,9 @@ mod tests {
         assert_eq!(created.head.as_ref(), Some(&created.document));
         assert_eq!(created.public_key, hex::encode(keypair(APP_SEED).0.to_bytes()));
         assert_eq!(created.next_key_digest, hex::encode(pointer_address(&keypair(NEXT_SEED).0)));
-        assert_eq!((created.previous.clone(), created.claims.as_deref()), (None, Some("nick")));
-        assert_eq!(created.command_ids, Some(vec!["1".to_string()]));
+        assert_eq!((created.previous.clone(), created.claims.clone()), (None, Claims::from([("nickname".to_string(), "nick".to_string())])));
+        // the document, and the pointer at the app key's address that leads to it
+        assert_eq!(created.command_ids, Some(vec!["1".to_string(), "2".to_string()]));
 
         let resolved = service.resolve_identity(created.document.clone(), StoreType::Network).await.unwrap();
         assert_eq!(resolved, Identity { command_ids: None, ..created });
@@ -705,7 +736,7 @@ mod tests {
             IdentityRequest { next_public_key: Some("00".to_string()), ..Default::default() },
             IdentityRequest { next_public_key: Some(hex::encode(keypair(NEXT_SEED).0.to_bytes())), ..with_seed(NEXT_SEED) },
             with_seed(APP_SEED),
-            IdentityRequest { claims: Some("x".repeat(MAX_CLAIMS_LENGTH + 1)), ..with_seed(NEXT_SEED) },
+            IdentityRequest { claims: Claims::from([("k".to_string(), "x".repeat(MAX_CLAIMS_LENGTH))]), ..with_seed(NEXT_SEED) },
             IdentityRequest { compromised: vec!["00".repeat(32)], ..with_seed(NEXT_SEED) },
         ] {
             assert!(matches!(service.create_identity(request.clone(), StoreType::Network).await, Err(IdentityError::InvalidRequest(_))), "{:?}", request.next_public_key);
@@ -781,7 +812,7 @@ mod tests {
     async fn test_rotate_is_refused_before_anything_is_stored() {
         let store = Store::default();
         let d0 = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap().document;
-        let chunks = store.chunks.lock().unwrap().len();
+        let (chunks, pointers) = (store.chunks.lock().unwrap().len(), store.pointers.lock().unwrap().len());
 
         // a stolen current key can't rotate it
         let result = store.service(APP_SEED).rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await;
@@ -796,7 +827,7 @@ mod tests {
         // while a pointer can't be looked up, the head isn't known
         *store.failing.lock().unwrap() = true;
         assert!(matches!(store.service(NEXT_SEED).rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await, Err(IdentityError::Unresolved(_))));
-        assert_eq!((store.chunks.lock().unwrap().len(), store.pointers.lock().unwrap().len()), (chunks, 0));
+        assert_eq!((store.chunks.lock().unwrap().len(), store.pointers.lock().unwrap().len()), (chunks, pointers));
         *store.failing.lock().unwrap() = false;
 
         store.service(NEXT_SEED).rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await.unwrap();
@@ -827,17 +858,17 @@ mod tests {
         let (k0, s0) = keypair(APP_SEED);
         let (k1, s1) = keypair(NEXT_SEED);
         let (k2, _) = keypair(AFTER_SEED);
-        let d0 = store.put_document(&s0, &IdentityDocument::content(&k0, &k1, None, vec![], None));
+        let d0 = store.put_document(&s0, &IdentityDocument::content(&k0, &k1, None, vec![], Claims::new()));
         let service = store.service(APP_SEED);
         let resolve = |address: XorName| { let service = service.clone(); async move { service.resolve_identity(hex::encode(address), StoreType::Network).await.unwrap() } };
 
         // a document holding a key it isn't signed by
-        let forged = store.put_document(&s0, &IdentityDocument::content(&k1, &k2, Some(d0), vec![], None));
+        let forged = store.put_document(&s0, &IdentityDocument::content(&k1, &k2, Some(d0), vec![], Claims::new()));
         let resolved = resolve(forged).await;
         assert!(!resolved.valid && resolved.invalid_reason.as_deref().unwrap().contains("not signed by its own key"), "{:?}", resolved.invalid_reason);
 
         // a document of the next key that is not linked from the chain is not trusted
-        let unlinked = store.put_document(&s1, &IdentityDocument::content(&k1, &k2, Some(d0), vec![d0], None));
+        let unlinked = store.put_document(&s1, &IdentityDocument::content(&k1, &k2, Some(d0), vec![d0], Claims::new()));
         assert_eq!(resolve(unlinked).await.key_status, KeyStatus::Unresolved);
         assert_eq!(resolve(d0).await.key_status, KeyStatus::Current);
 
@@ -851,7 +882,7 @@ mod tests {
 
         // a fork, made with the next key, is not the document linked from the chain
         store.link(&s1, &k1, unlinked, FINAL_COUNTER);
-        let fork = store.put_document(&s1, &IdentityDocument::content(&k1, &k0, Some(d0), vec![], Some("fork".to_string())));
+        let fork = store.put_document(&s1, &IdentityDocument::content(&k1, &k0, Some(d0), vec![], Claims::from([("fork".to_string(), "yes".to_string())])));
         let resolved = resolve(fork).await;
         assert!(!resolved.valid && resolved.invalid_reason.as_deref().unwrap().contains("is not the document linked"), "{:?}", resolved.invalid_reason);
         assert_eq!(resolve(unlinked).await.key_status, KeyStatus::Current);
@@ -860,7 +891,7 @@ mod tests {
         // a document whose previous one is not a document
         let not_a_document = DataChunk::from_content(bytes::Bytes::from_static(b"not a document"));
         store.chunks.lock().unwrap().insert(not_a_document.address, not_a_document.content.clone());
-        let orphan = store.put_document(&s1, &IdentityDocument::content(&k1, &k2, Some(not_a_document.address), vec![], None));
+        let orphan = store.put_document(&s1, &IdentityDocument::content(&k1, &k2, Some(not_a_document.address), vec![], Claims::new()));
         assert!(!resolve(orphan).await.valid);
         assert!(matches!(service.resolve_identity(hex::encode(not_a_document.address), StoreType::Network).await, Err(IdentityError::InvalidDocument(_))));
         assert!(matches!(service.resolve_identity("ab".repeat(32), StoreType::Network).await, Err(IdentityError::NotFound(_))));
@@ -872,9 +903,9 @@ mod tests {
         let store = Store::default();
         let (k0, s0) = keypair(APP_SEED);
         let (k1, s1) = keypair(NEXT_SEED);
-        let d0 = store.put_document(&s0, &IdentityDocument::content(&k0, &k1, None, vec![], None));
+        let d0 = store.put_document(&s0, &IdentityDocument::content(&k0, &k1, None, vec![], Claims::new()));
         // back to the first key, whose pointer then leads to d1 again
-        let d1 = store.put_document(&s1, &IdentityDocument::content(&k1, &k0, Some(d0), vec![], None));
+        let d1 = store.put_document(&s1, &IdentityDocument::content(&k1, &k0, Some(d0), vec![], Claims::new()));
         store.link(&s1, &k1, d1, FINAL_COUNTER);
         store.link(&s0, &k0, d1, FINAL_COUNTER);
 
@@ -884,17 +915,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_app_identity_must_hold_the_app_key() {
+    async fn test_app_identity_is_found_from_the_app_key() {
         let store = Store::default();
-        let d0 = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap().document;
-        let configured = |app_seed: &str, identity: &str| {
-            let service = store.service(app_seed);
-            IdentityService { ant_tp_config: AntTpConfig::parse_from(["anttp", "--app-private-seed", app_seed, "--app-identity", identity]), ..service }
-        };
-
-        assert_eq!(configured(APP_SEED, &d0).get_app_identity(StoreType::Network).await.unwrap().document, d0);
-        assert!(matches!(configured(NEXT_SEED, &d0).get_app_identity(StoreType::Network).await, Err(IdentityError::AppIdentityMismatch(_))));
         assert!(matches!(store.service(APP_SEED).get_app_identity(StoreType::Network).await, Err(IdentityError::NoAppIdentity(_))));
+        let created = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap();
+        // the document and the pointer at the app key's address
+        assert_eq!(created.command_ids.as_ref().map(Vec::len), Some(2));
+        let d0 = created.document;
+
+        assert_eq!(store.service(APP_SEED).get_app_identity(StoreType::Network).await.unwrap().document, d0);
+        assert!(matches!(store.service(NEXT_SEED).get_app_identity(StoreType::Network).await, Err(IdentityError::NoAppIdentity(_))));
+
+        let d1 = store.service(NEXT_SEED).rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await.unwrap().document;
+        let app_identity = store.service(NEXT_SEED).get_app_identity(StoreType::Network).await.unwrap();
+        assert_eq!((app_identity.document, app_identity.identity), (d1, Some(d0.clone())));
+        assert_eq!(store.service(APP_SEED).get_app_identity(StoreType::Network).await.unwrap().key_status, KeyStatus::Superseded);
+    }
+
+    #[tokio::test]
+    async fn test_app_identity_whose_document_is_missing_is_a_broken_link() {
+        let store = Store::default();
+        let (k0, s0) = keypair(APP_SEED);
+        store.link(&s0, &k0, [9; 32], FINAL_COUNTER);
+
+        let result = store.service(APP_SEED).get_app_identity(StoreType::Network).await;
+        assert!(matches!(result, Err(IdentityError::InvalidChain(_))), "{:?}", result.err());
+    }
+
+    #[tokio::test]
+    async fn test_a_key_has_one_identity() {
+        let store = Store::default();
+        store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap();
+
+        let again = store.service(APP_SEED).create_identity(with_seed(AFTER_SEED), StoreType::Network).await;
+        assert!(matches!(again, Err(IdentityError::KeyInUse(_))), "{:?}", again.err());
+        *store.failing.lock().unwrap() = true;
+        let offline = store.service(NEXT_SEED).create_identity(with_seed(AFTER_SEED), StoreType::Network).await;
+        assert!(matches!(offline, Err(IdentityError::Unresolved(_))), "{:?}", offline.err());
     }
 
     #[test]

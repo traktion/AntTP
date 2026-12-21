@@ -14,13 +14,19 @@ use ant_core::data::{ml_dsa_65, pointer_address, MlDsaPublicKey, MlDsaSecretKey,
 use bytes::Bytes;
 use saorsa_pqc::api::sig::MlDsaVariant;
 use saorsa_pqc::api::MlDsaSignature;
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
 
 /// Type of the content, and the ML-DSA context it is signed with. Signatures made for anything
 /// else, e.g. by `/crypto/sign`, can't be used for a document.
 pub const IDENTITY_DOCUMENT_TYPE: &str = "anttp.identity.document.v1";
-/// Most bytes of claims a document can hold.
+/// Most bytes of claims (keys and values together) a document can hold.
 pub const MAX_CLAIMS_LENGTH: usize = 64 * 1024;
+/// Most claims a document can hold.
+pub const MAX_CLAIMS: usize = 256;
+/// Most bytes of the key of a claim.
+pub const MAX_CLAIM_KEY_LENGTH: usize = 256;
 /// Most addresses a document can mark as compromised.
 pub const MAX_COMPROMISED: usize = 256;
 
@@ -38,8 +44,55 @@ pub struct IdentityContent {
     pub previous: Option<String>,
     /// Addresses of earlier documents in the chain whose keys must no longer be trusted
     pub compromised: Vec<String>,
-    /// Text the signer wants to share, e.g. a nickname. It is public for good
-    pub claims: Option<String>,
+    /// What the signer wants to share, by key, e.g. a nickname. It is public for good
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_claims")]
+    pub claims: Claims,
+}
+
+/// What the signer shares about themselves, by key, e.g. `nickname` = `alice`. Keys are unique, so
+/// that a claim can be looked up by its key, and free text, so that new kinds of claim need no
+/// change to the document format. A convention can grow for them, e.g. `website2` for a second
+/// website. They are only what the signer says: nothing checks that they are true.
+pub type Claims = BTreeMap<String, String>;
+
+/// Reads claims, refusing a key that is repeated. JSON allows it, and most readers keep the last
+/// value, but a signed document must mean one thing to every reader.
+pub fn unique_claims<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Claims, D::Error> {
+    struct UniqueClaims;
+    impl<'de> Visitor<'de> for UniqueClaims {
+        type Value = Claims;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object of claims, with unique keys and text values")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Claims, A::Error> {
+            let mut claims = Claims::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if claims.contains_key(&key) {
+                    return Err(A::Error::custom(format!("the claim [{}] is repeated", key)));
+                }
+                claims.insert(key, value);
+            }
+            Ok(claims)
+        }
+    }
+    deserializer.deserialize_map(UniqueClaims)
+}
+
+/// Checks the limits of claims.
+pub fn check_claims(claims: &Claims) -> Result<(), String> {
+    if claims.len() > MAX_CLAIMS {
+        return Err(format!("there are more than {} claims", MAX_CLAIMS));
+    }
+    if let Some(key) = claims.keys().find(|key| key.is_empty() || key.len() > MAX_CLAIM_KEY_LENGTH) {
+        return Err(format!("the key of a claim must be 1 to {} bytes, not {}", MAX_CLAIM_KEY_LENGTH, key.len()));
+    }
+    let length: usize = claims.iter().map(|(key, value)| key.len() + value.len()).sum();
+    if length > MAX_CLAIMS_LENGTH {
+        return Err(format!("the claims are longer than {} bytes", MAX_CLAIMS_LENGTH));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,7 +132,7 @@ impl std::fmt::Debug for IdentityDocument {
 impl IdentityDocument {
     /// The content of a document holding `public_key`, for the next key `next_public_key`.
     pub fn content(public_key: &MlDsaPublicKey, next_public_key: &MlDsaPublicKey, previous: Option<XorName>,
-                   compromised: Vec<XorName>, claims: Option<String>) -> IdentityContent {
+                   compromised: Vec<XorName>, claims: Claims) -> IdentityContent {
         IdentityContent {
             document_type: IDENTITY_DOCUMENT_TYPE.to_string(),
             public_key: hex::encode(public_key.to_bytes()),
@@ -119,9 +172,7 @@ impl IdentityDocument {
         if compromised.len() > MAX_COMPROMISED {
             return Err(invalid(format!("it marks more than {} documents as compromised", MAX_COMPROMISED)));
         }
-        if content.claims.as_ref().is_some_and(|claims| claims.len() > MAX_CLAIMS_LENGTH) {
-            return Err(invalid(format!("its claims are longer than {} bytes", MAX_CLAIMS_LENGTH)));
-        }
+        check_claims(&content.claims).map_err(invalid)?;
         let signature = hex::decode(&document.signature).ok()
             .and_then(|bytes| MlDsaSignature::from_bytes(MlDsaVariant::MlDsa65, &bytes).ok())
             .ok_or_else(|| invalid("its signature is not an ML-DSA-65 signature".to_string()))?;
@@ -171,7 +222,7 @@ mod tests {
     fn signed(byte: u8, previous: Option<XorName>, compromised: Vec<XorName>) -> (XorName, Bytes) {
         let (public_key, secret_key) = keypair(byte);
         let (next_public_key, _) = keypair(byte + 1);
-        let content = IdentityDocument::content(&public_key, &next_public_key, previous, compromised, Some("nick".to_string()));
+        let content = IdentityDocument::content(&public_key, &next_public_key, previous, compromised, claims(&[("nickname", "nick"), ("website", "anttp://nick")]));
         let bytes = IdentityDocument::sign(&secret_key, &content).unwrap();
         (DataChunk::from_content(bytes.clone()).address, bytes)
     }
@@ -189,7 +240,7 @@ mod tests {
         assert_eq!(document.next_key_digest, pointer_address(&keypair(2).0));
         assert_eq!(document.key_digest(), pointer_address(&keypair(1).0));
         assert_eq!((document.previous, document.compromised.clone()), (Some(previous), vec![previous]));
-        assert_eq!(document.content.claims.as_deref(), Some("nick"));
+        assert_eq!(document.content.claims, claims(&[("nickname", "nick"), ("website", "anttp://nick")]));
         // the public key and signature take most of it
         assert!(bytes.len() > 1952 * 2 + 3309 * 2 && bytes.len() < 12_000, "{}", bytes.len());
     }
@@ -198,7 +249,7 @@ mod tests {
     fn test_document_signed_by_another_key_is_not_signed_by_its_own() {
         let (public_key, _) = keypair(1);
         let (_, other_secret_key) = keypair(5);
-        let content = IdentityDocument::content(&public_key, &keypair(2).0, None, vec![], None);
+        let content = IdentityDocument::content(&public_key, &keypair(2).0, None, vec![], Claims::new());
         let bytes = IdentityDocument::sign(&other_secret_key, &content).unwrap();
 
         assert!(!IdentityDocument::from_chunk([0; 32], &bytes).unwrap().is_signed_by_own_key());
@@ -215,7 +266,7 @@ mod tests {
     #[test]
     fn test_signature_from_another_context_is_not_valid() {
         let (public_key, secret_key) = keypair(1);
-        let content = IdentityDocument::content(&public_key, &keypair(2).0, None, vec![], None);
+        let content = IdentityDocument::content(&public_key, &keypair(2).0, None, vec![], Claims::new());
         let signed_content = serde_json::to_string(&content).unwrap();
         // as `/crypto/sign` signs, without a context
         let signature = ml_dsa_65().sign(&secret_key, signed_content.as_bytes()).unwrap();
@@ -235,11 +286,51 @@ mod tests {
             text.replace("\\\"previous\\\":null", "\\\"previous\\\":\\\"00\\\""),
             text.replace("\\\"compromised\\\":[]", "\\\"compromised\\\":[\\\"zz\\\"]"),
             text.replace("\\\"claims\\\"", "\\\"unknown\\\""),
+            // an empty key, a repeated key, and a value that is not text
+            text.replace("\\\"nickname\\\":", "\\\"\\\":"),
+            text.replace("\\\"website\\\":", "\\\"nickname\\\":"),
+            text.replace("\\\"nick\\\"", "1"),
             text.replace("\"signature\":\"", "\"signature\":\"00"),
         ] {
             assert_ne!(invalid, text);
             assert!(IdentityDocument::from_chunk([0; 32], invalid.as_bytes()).is_err(), "{}", &invalid[..invalid.len().min(200)]);
         }
+    }
+
+    #[test]
+    fn test_claims_without_any_are_left_out() {
+        let content = IdentityDocument::content(&keypair(1).0, &keypair(2).0, None, vec![], Claims::new());
+
+        assert!(!serde_json::to_string(&content).unwrap().contains("claims"));
+    }
+
+    fn claims(pairs: &[(&str, &str)]) -> Claims {
+        pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn test_claim_limits() {
+        assert!(check_claims(&claims(&[("email", "alice@example.com"), ("email2", "a@example.org")])).is_ok());
+        assert!(check_claims(&claims(&[("", "x")])).is_err());
+        assert!(check_claims(&claims(&[(&"k".repeat(MAX_CLAIM_KEY_LENGTH + 1), "x")])).is_err());
+        let many: Claims = (0..=MAX_CLAIMS).map(|i| (format!("k{}", i), "v".to_string())).collect();
+        assert!(check_claims(&many).is_err());
+        assert!(check_claims(&claims(&[("k", &"v".repeat(MAX_CLAIMS_LENGTH))])).is_err());
+        assert!(check_claims(&claims(&[("k", &"v".repeat(MAX_CLAIMS_LENGTH - 1))])).is_ok());
+    }
+
+    #[test]
+    fn test_repeated_claim_is_refused() {
+        #[derive(Deserialize, Debug)]
+        struct Holder {
+            #[serde(deserialize_with = "unique_claims")]
+            #[allow(dead_code)]
+            claims: Claims,
+        }
+        let error = serde_json::from_str::<Holder>(r#"{"claims":{"email":"a@example.com","email":"b@example.com"}}"#).unwrap_err();
+        assert!(error.to_string().contains("the claim [email] is repeated"), "{}", error);
+        let read = serde_json::from_str::<Holder>(r#"{"claims":{"website":"anttp://a","website2":"anttp://b"}}"#).unwrap();
+        assert_eq!(read.claims, claims(&[("website", "anttp://a"), ("website2", "anttp://b")]));
     }
 
     #[test]

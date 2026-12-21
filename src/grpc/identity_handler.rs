@@ -2,7 +2,7 @@ use tonic::{Request, Response, Status};
 use actix_web::web::Data;
 use crate::controller::StoreType;
 use crate::error::identity_error::IdentityError;
-use crate::service::identity_service::{Identity, IdentityRequest, IdentityService};
+use crate::service::identity_service::{Claims, Identity, IdentityRequest, IdentityService};
 
 pub mod identity_proto {
     tonic::include_proto!("identity");
@@ -36,7 +36,7 @@ impl From<Identity> for IdentityResponse {
             next_key_digest: identity.next_key_digest,
             previous: identity.previous,
             compromised: identity.compromised,
-            claims: identity.claims,
+            claims: identity.claims.into_iter().collect(),
             command_ids: identity.command_ids.unwrap_or_default(),
         }
     }
@@ -47,9 +47,9 @@ impl From<IdentityError> for Status {
         match &error {
             IdentityError::NotFound(_) | IdentityError::NoAppIdentity(_) => Status::not_found(error.to_string()),
             IdentityError::InvalidDocument(_) | IdentityError::InvalidRequest(_) => Status::invalid_argument(error.to_string()),
-            IdentityError::AppKeyMissing(_) | IdentityError::AppIdentityMismatch(_) | IdentityError::InvalidChain(_) => Status::failed_precondition(error.to_string()),
+            IdentityError::AppKeyMissing(_) | IdentityError::InvalidChain(_) => Status::failed_precondition(error.to_string()),
             IdentityError::KeyMismatch(_) => Status::permission_denied(error.to_string()),
-            IdentityError::AlreadyRotated(_) => Status::already_exists(error.to_string()),
+            IdentityError::AlreadyRotated(_) | IdentityError::KeyInUse(_) => Status::already_exists(error.to_string()),
             IdentityError::Unresolved(_) | IdentityError::NetworkOffline(_) => Status::unavailable(error.to_string()),
             IdentityError::ChunkError(_) | IdentityError::PointerError(_) => super::status_of(&error),
         }
@@ -64,13 +64,13 @@ fn store_type(store_type: Option<String>) -> StoreType {
 impl IdentityServiceTrait for IdentityHandler {
     async fn create_identity(&self, request: Request<CreateIdentityRequest>) -> Result<Response<IdentityResponse>, Status> {
         let req = request.into_inner();
-        let identity_request = IdentityRequest { next_public_key: req.next_public_key, next_seed: req.next_seed, claims: req.claims, compromised: vec![] };
+        let identity_request = IdentityRequest { next_public_key: req.next_public_key, next_seed: req.next_seed, claims: req.claims.into_iter().collect::<Claims>(), compromised: vec![] };
         Ok(Response::new(self.identity_service.create_identity(identity_request, store_type(req.store_type)).await?.into()))
     }
 
     async fn rotate_identity(&self, request: Request<RotateIdentityRequest>) -> Result<Response<IdentityResponse>, Status> {
         let req = request.into_inner();
-        let identity_request = IdentityRequest { next_public_key: req.next_public_key, next_seed: req.next_seed, claims: req.claims, compromised: req.compromised };
+        let identity_request = IdentityRequest { next_public_key: req.next_public_key, next_seed: req.next_seed, claims: req.claims.into_iter().collect::<Claims>(), compromised: req.compromised };
         Ok(Response::new(self.identity_service.rotate_identity(req.address, identity_request, store_type(req.store_type)).await?.into()))
     }
 

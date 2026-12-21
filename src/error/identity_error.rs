@@ -28,8 +28,8 @@ pub enum IdentityError {
     NetworkOffline(String),
     #[error("no app identity: {0}")]
     NoAppIdentity(String),
-    #[error("app identity does not hold the app key: {0}")]
-    AppIdentityMismatch(String),
+    #[error("key in use: {0}")]
+    KeyInUse(String),
     #[error("chunk error: {0}")]
     ChunkError(ChunkError),
     #[error("pointer error: {0}")]
@@ -61,7 +61,7 @@ impl actix_web::ResponseError for IdentityError {
             IdentityError::Unresolved(_) => StatusCode::SERVICE_UNAVAILABLE,
             IdentityError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             IdentityError::NoAppIdentity(_) => StatusCode::NOT_FOUND,
-            IdentityError::AppIdentityMismatch(_) => StatusCode::PRECONDITION_FAILED,
+            IdentityError::KeyInUse(_) => StatusCode::CONFLICT,
             IdentityError::ChunkError(e) => e.status_code(),
             IdentityError::PointerError(e) => e.status_code(),
         }

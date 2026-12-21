@@ -1,0 +1,105 @@
+As the author of a PNR zone
+I want to sign it with my app key, referring to my identity (#349)
+So that anyone can check which identity wrote its content, and whether its key is still trusted
+
+## Background
+
+Owning a PNR name doesn't prove who the owner is:
+
+| Zone | Signed by | What that proves |
+|---|---|---|
+| Mutable | The creator's pointer key, which signs the address of the zone chunk | Whoever claimed the name published this exact zone |
+| Immutable | Only the resolver key, which anyone can derive from its public seed | Nothing about the author |
+
+The creator's pointer key is derived separately for each name, so nobody can link it to a person, or to the other names of the same creator.
+
+Signing the zone adds:
+
+- **Attribution:** one identity links the zones of an author, including immutable ones.
+- **TXT records that can be trusted (#331):** a reader can check who stated something, e.g. the hash of a release or contact details.
+- **Portability:** a copied or cached zone can be verified without following its pointers.
+
+## Signing
+
+Given a PNR zone is created or updated
+When `is_signed` is `true`
+Then the zone is signed with the app key
+And the address of the identity document holding the app key (#349), and the signature, are stored in the zone chunk
+
+Given `is_signed` is `true`
+When no identity is configured for the app key, or its document doesn't hold the app key
+Then the request is refused, before anything is paid for
+
+Given `is_signed` is not set when a zone is created
+When it is stored
+Then it is not signed, as signing publicly links the names of an author
+
+Given a zone is signed
+When its owner updates it, or one of its records
+Then it is signed again, and the counter of its pointer, which is its version number, goes up
+And it stays signed unless `is_signed` is `false`
+
+Given a zone is signed
+When choosing what the signature covers
+Then it covers the records, the resolver address of the name and the address of the signer's identity document
+
+The resolver address depends on both the name and its namespace (#330), so a signed zone can't be copied to another name. Covering the document address means a signature can't be moved to another identity that holds the same key. The version number is not signed in the zone: it is the counter of the pointer that leads to it, which the pointer's owner signs already.
+
+## Verifying
+
+Given a signed zone is retrieved
+When its signature is checked
+Then it is checked with the public key of the identity document in the zone, as #349 verifies signatures
+And the response has the identity, the address of the signer's document, the version number (the counter of the pointer that leads to the zone), `verified` and `key_status`
+
+`verified` and `key_status` have the same values as in #349, so a valid signature is `true`, `false` or `pending`, depending on whether the key is current, superseded, compromised or couldn't be checked.
+
+Given a signed zone is retrieved with an `x-signer-public-key` header, holding a public key or an identity document address
+When the zone was signed by a different key, or a different identity
+Then it is reported as not verified
+
+Given a zone is not signed
+When it is retrieved
+Then it is returned as now, and is reported as not signed, instead of as invalid
+
+Given the records of a signed zone were changed without signing it again, or it was copied to another name
+When it is retrieved
+Then it is reported as not verified
+
+Given a single record is retrieved from a signed zone (#331)
+When the response is returned
+Then it has the same signer and verification result as the zone
+
+## What a signature doesn't prove
+
+A signature shows that the holder of a key signed the zone, not who they are. The identity must be published somewhere that readers already trust, e.g. the author's website or GitHub profile. An identity that is only found in the zone is not enough, as an impostor could include their own. Document this, and don't describe a zone as from a named person because its signature is valid. The limits of key status in #349 apply too.
+
+## Design notes
+
+- **Key:** the app key is used, as `/crypto/sign` does, so an author has one identity for files and zones. Rotating it is done through the identity (#349). After a rotation, new signatures refer to the new document, and zones signed before it still verify, as their key is `superseded`, unless it is marked as compromised.
+- **Signing context:** sign with an ML-DSA context of its own (e.g. `anttp.pnr.zone.v1`). `/crypto/sign` signs any data it is given, so its signatures must not be usable for a zone.
+- **Exact bytes:** records are a `HashMap`, so their order in JSON changes. Store the signed content as the exact bytes that were signed, or define a fixed order.
+- **Size:** the signature is 3,309 bytes, and the document address 32 bytes, or about 4.5 KB as base64. They are part of the zone chunk, so no chunk is added, but they count towards its 4 MiB limit.
+- **Resolving hosts:** verification is reported by the API only. Whether to refuse a host with an invalid signature is out of scope.
+
+## Notes
+
+- Depends on #349, for identity documents, the configured identity and verifying by document address. #349 depends on #332.
+- Best done after #330 and #331, as they change the pointers and records of a zone.
+- Support it over REST, gRPC and MCP, and update `proto/pnr.proto`.
+- Add HTTP integration tests in `tests/http`, and update `docs/data_types/pnr.md`.
+- Include the spec file for this issue, and bump the patch version.
+
+## Amendments
+
+- Refer to the signer by the address of their identity document (#349), instead of embedding the public key. Readers find the key from the address, and can check whether it was rotated or compromised. The signature also covers the document address, and verification reports `verified` and `key_status` as #349 does.
+- Don't sign a version number in the zone. The zone chunk is written before its pointer, so the counter the pointer gets isn't known when the zone is signed, and a separate version would be a second, confusing one. The version number reported is the counter of the pointer that leads to the zone. A copy of a zone on its own then has no version, so a reader who only has copies can't tell which is newer.
+
+- Refuse to sign a zone if the key status of the app key's identity document is not `current`, e.g. it was superseded or marked as compromised. The chain of the document is followed to find its status, so a zone is always signed with the current document of the identity.
+- An identity document address in `x-signer-public-key` matches a zone signed by any document in the same identity chain, so the address of the identity (its first document) still matches zones signed after a rotation.
+
+- A signed zone chunk holds the exact text that was signed and its signature (`{"content": "…", "signature": "…"}`), as identity documents do, so no fixed order of records is needed. Its records are only in the signed content, and a zone whose signed records repeat a key is refused. The signed content has `type` (`anttp.pnr.zone.v1`, also the ML-DSA context), `name`, `resolver_address`, `signer` and `records`. The signature is hex, as for identity documents, so the signature and the document address add about 6.7 KB to a zone, rather than 4.5 KB. A zone that isn't signed is stored as before.
+- Every zone that is read or written reports `is_signed` and `version`; a signed one also has `signature`, holding `document`, `identity`, `head`, `verified`, `key_status` and, when it isn't verified, `invalid_reason`. `verified` is not set on writes. A single record is returned with the `is_signed`, `version` and `signature` of its zone, so the response for one record is no longer the bare record, over REST, gRPC (`PnrRecordResponse`) and MCP.
+- Reading a zone accepts `x-store-type` (`store_type` in gRPC and MCP): memory or disk only looks up the pointers of the signer's identity in the local cache, as verifying file signatures does.
+- Hosts are resolved from signed zones as from any other, without checking the signature.
+- An update that doesn't set `is_signed` reads the zone it replaces to keep it signed. If that zone can't be found, or isn't a zone, the update isn't signed. A failure to read the zone chunk from the network is no longer reported as not found, so such an update is refused rather than losing the signature.

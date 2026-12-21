@@ -129,7 +129,9 @@ async fn pnr_tools_take_text_records() {
         ("", json!({ "address": address, "record_type": "A", "ttl": 60 })),
         ("note", json!({ "text": "hello", "record_type": "TXT", "ttl": 60 })),
     ] {
-        assert_eq!(call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": record })).await.unwrap(), expected);
+        let fetched = call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": record })).await.unwrap();
+        assert_eq!((&fetched["is_signed"], &fetched["version"]), (&json!(false), &json!(1)));
+        assert_eq!(crate::pnr::record_of(fetched), expected);
     }
     assert!(call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": "missing" })).await.is_err());
 
@@ -139,4 +141,32 @@ async fn pnr_tools_take_text_records() {
     ] {
         assert!(update(invalid.clone()).await.is_err(), "{}", invalid);
     }
+}
+
+#[tokio::test]
+async fn pnr_tools_sign_zones() {
+    // a key has one identity document, so this has a server of its own
+    let server = crate::identity::server_with_own_key("mcp-pnr-signed");
+    let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "memory")).await;
+    let document = identity["document"].as_str().unwrap();
+    let mcp = mcp_client(&server).await;
+    let name = unique_name("mcp-signed");
+    let write = json!({ "name": name, "address": "ab".repeat(32), "ttl": 60, "store_type": "memory", "is_signed": true });
+    let created = call_tool(&mcp, "create_pnr_zone", write).await.unwrap();
+    assert_eq!((&created["is_signed"], &created["signature"]["document"]), (&json!(true), &json!(document)));
+
+    for (signer, verified) in [(document.to_string(), true), ("ab".repeat(32), false)] {
+        let get = json!({ "name": name, "store_type": "memory", "signer_public_key": signer });
+        let fetched = call_tool(&mcp, "get_pnr_zone", get.clone()).await.unwrap();
+        assert_eq!((&fetched["is_signed"], &fetched["signature"]["verified"]), (&json!(true), &json!(verified)), "{}", fetched);
+        let mut get_record = get;
+        get_record["record"] = json!("");
+        let record = call_tool(&mcp, "get_pnr_record", get_record).await.unwrap();
+        assert_eq!(record["signature"], fetched["signature"]);
+    }
+
+    // an update keeps it signed
+    let update = json!({ "name": name, "address": "cd".repeat(32), "ttl": 60, "store_type": "memory" });
+    let updated = call_tool(&mcp, "update_pnr_zone", update).await.unwrap();
+    assert_eq!((&updated["is_signed"], &updated["version"]), (&json!(true), &json!(1)));
 }

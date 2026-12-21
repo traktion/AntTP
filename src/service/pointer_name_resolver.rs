@@ -6,7 +6,7 @@ use once_cell::sync::Lazy;
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
-use crate::model::pnr::{PnrRecordContent, PnrZone};
+use crate::model::pnr::{PnrRecordContent, ZoneChunk};
 use crate::service::{pointer_key_from_name, validate_immutable_address};
 use mockall::mock;
 use mockall_double::double;
@@ -267,7 +267,8 @@ impl PointerNameResolver {
     /// The record of the sub-name, or why it is invalid. `None` if there is no such record or zone.
     async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<Result<ResolvedRecord, &'static str>> {
         match self.chunk_caching_client.chunk_get_internal(zone_address).await {
-            Ok(chunk) => match serde_json::from_slice::<PnrZone>(&chunk.content) {
+            // a signed zone is read the same way, without checking its signature
+            Ok(chunk) => match ZoneChunk::parse(&chunk.content) {
                 Ok(pnr_zone) => {
                     debug!("deserialized {} PNR records", pnr_zone.records.len());
                     match pnr_zone.records.get(sub_name) {
@@ -304,7 +305,7 @@ mod tests {
     use crate::error::chunk_error::ChunkError;
     use crate::error::pointer_error::PointerError;
     use crate::error::GetError;
-    use crate::model::pnr::PnrRecord;
+    use crate::model::pnr::{PnrRecord, PnrZone};
     use ant_core::data::{ml_dsa_65, pointer_address, DataChunk, MlDsaPublicKey, Pointer, PointerTarget, FINAL_COUNTER};
     use bytes::Bytes;
     use std::collections::HashMap;
@@ -446,6 +447,17 @@ mod tests {
             let resolver = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
             assert!(resolver.resolve(&"zone".to_string()).await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_signed_zone() {
+        // hosts are resolved without checking the signature, which the API reports
+        let records = HashMap::from([("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60))]);
+        let bytes = ZoneChunk::signed(&resolver_key(), "zone", &records, &"0".repeat(64), &"1".repeat(64)).unwrap();
+        let chunk = DataChunk::from_content(bytes);
+        let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
+
+        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
     }
 
     #[tokio::test]

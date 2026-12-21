@@ -11,6 +11,14 @@ pub fn record(address: &str) -> Value {
     json!({ "address": address, "record_type": "A", "ttl": 60 })
 }
 
+/// The record in a response for one record, without the version and signature of its zone.
+pub fn record_of(mut fetched: Value) -> Value {
+    for field in ["is_signed", "version", "signature"] {
+        fetched.as_object_mut().unwrap().remove(field);
+    }
+    fetched
+}
+
 fn record_address<'a>(zone: &'a Value, key: &str) -> &'a str {
     zone["records"][key]["address"].as_str().unwrap_or_else(|| panic!("missing record [{}] in {}", key, zone))
 }
@@ -365,7 +373,9 @@ mod text_records {
             assert_eq!(send_json(api.get(&zone_url(&name)), 200).await["records"], records);
 
             for key in ["note", "empty"] {
-                assert_eq!(send_json(api.get(&format!("{}/{}", zone_url(&name), key)), 200).await, records[key]);
+                let fetched = send_json(api.get(&format!("{}/{}", zone_url(&name), key)), 200).await;
+                assert_eq!(fetched["is_signed"], false);
+                assert_eq!(record_of(fetched), records[key]);
             }
             send(api.get(&format!("{}/missing", zone_url(&name))), 404).await;
         }
@@ -492,5 +502,122 @@ mod text_records {
         let response = send(api.get(&url).header("if-none-match", chunk_etag), 200).await;
         assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
         assert_eq!(response.text().await.unwrap(), "same content");
+    }
+}
+
+/// Zones signed with the app key, referring to its identity document (#333). A key has one identity
+/// document, so each test that signs starts a server of its own, with an app key of its own.
+mod signing {
+    use ant_core::data::ml_dsa_65;
+    use super::*;
+    use crate::identity::{create_identity, server_with_own_key};
+
+    fn zone_url(name: &str) -> String {
+        format!("http://v1.rest.api/pnr/{}", name)
+    }
+
+    fn text(text: &str) -> Value {
+        json!({ "text": text, "record_type": "TXT", "ttl": 60 })
+    }
+
+    async fn get(api: &Api, url: &str, signer: Option<&str>) -> Value {
+        let request = api.get(url);
+        let request = match signer {
+            Some(signer) => request.header("x-signer-public-key", signer),
+            None => request,
+        };
+        send_json(request, 200).await
+    }
+
+    #[tokio::test]
+    async fn signed_zone_is_verified_and_stays_signed() {
+        let server = server_with_own_key("pnr-signed");
+        let api = Api::new(&server, "memory");
+        let identity = create_identity(&api).await;
+        let document = str_field(&identity, "document").to_string();
+        let name = unique_name("pnr-signed");
+
+        let created = send_json(api.post("http://v1.rest.api/pnr/mutable")
+            .json(&json!({ "name": name, "records": { "": text("release 1.0"), "note": text("hello") }, "is_signed": true })), 201).await;
+        assert_eq!((&created["is_signed"], &created["version"]), (&json!(true), &json!(0)));
+        assert_eq!((&created["signature"]["document"], &created["signature"]["key_status"]), (&json!(document), &json!("current")));
+
+        let fetched = get(&api, &zone_url(&name), None).await;
+        assert_eq!((&fetched["is_signed"], &fetched["version"]), (&json!(true), &json!(0)));
+        let signature = &fetched["signature"];
+        assert_eq!((&signature["verified"], &signature["key_status"]), (&json!(true), &json!("current")));
+        assert_eq!((&signature["document"], &signature["identity"], &signature["head"]), (&json!(document), &json!(document), &json!(document)));
+        assert_eq!(fetched["records"]["note"], text("hello"));
+
+        // a single record has the same signer and result
+        let record = get(&api, &format!("{}/note", zone_url(&name)), None).await;
+        assert_eq!((&record["is_signed"], &record["signature"]), (&json!(true), signature));
+        assert_eq!(record_of(record), text("hello"));
+
+        // the signer can be expected by its identity or its key
+        let other_key = hex::encode(ml_dsa_65().generate_keypair().unwrap().0.to_bytes());
+        for (signer, verified) in [
+            (document.clone(), true), (crate::crypto::public_key(&api).await, true), (other_key, false), ("ab".repeat(32), false),
+        ] {
+            for url in [zone_url(&name), format!("{}/note", zone_url(&name))] {
+                let fetched = get(&api, &url, Some(&signer)).await;
+                let signature = &fetched["signature"];
+                assert_eq!(signature["verified"], verified, "{} {}", url, signer);
+                assert_eq!(signature["invalid_reason"].is_string(), !verified, "{} {}", url, signer);
+            }
+        }
+
+        // an update keeps it signed, with a higher version
+        let updated = send_json(api.put(&format!("{}/note", zone_url(&name))).json(&text("bye")), 200).await;
+        assert_eq!((&updated["is_signed"], &updated["version"]), (&json!(true), &json!(1)));
+        let fetched = get(&api, &zone_url(&name), None).await;
+        assert_eq!((&fetched["version"], &fetched["signature"]["verified"]), (&json!(1), &json!(true)));
+        assert_eq!(fetched["records"]["note"], text("bye"));
+        // and hosts are resolved as for any zone
+        assert_eq!(send(api.get(&format!("http://note.{}/", name)), 200).await.text().await.unwrap(), "bye");
+
+        // until it is updated with is_signed false
+        let unsigned = send_json(api.put(&zone_url(&name))
+            .json(&json!({ "name": name, "records": { "": text("release 1.1") }, "is_signed": false })), 200).await;
+        assert_eq!(unsigned["is_signed"], false);
+        let fetched = get(&api, &zone_url(&name), Some(&document)).await;
+        assert_eq!((&fetched["is_signed"], &fetched["version"]), (&json!(false), &json!(2)));
+        assert!(fetched.get("signature").is_none(), "{}", fetched);
+    }
+
+    #[tokio::test]
+    async fn signing_without_an_identity_is_refused() {
+        let server = server_with_own_key("pnr-signed-no-identity");
+        let api = Api::new(&server, "memory");
+        let name = unique_name("pnr-no-identity");
+        let zone = |is_signed: Option<bool>| {
+            let mut zone = json!({ "name": name, "records": { "": text("hello") } });
+            if let Some(is_signed) = is_signed {
+                zone["is_signed"] = json!(is_signed);
+            }
+            zone
+        };
+        for kind in ["mutable", "immutable"] {
+            send(api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&zone(Some(true))), 404).await;
+        }
+        // nothing was written, so the name is still free
+        let created = send_json(api.post("http://v1.rest.api/pnr/mutable").json(&zone(None)), 201).await;
+        assert_eq!(created["is_signed"], false);
+        send(api.put(&zone_url(&name)).json(&zone(Some(true))), 404).await;
+        assert_eq!(get(&api, &zone_url(&name), None).await["version"], 0);
+    }
+
+    #[tokio::test]
+    async fn unsigned_zone_is_reported_as_not_signed() {
+        let api = api();
+        let name = unique_name("pnr-unsigned");
+        send_json(api.post("http://v1.rest.api/pnr/immutable").json(&json!({ "name": name, "records": { "note": text("hello") } })), 201).await;
+        for signer in [None, Some("ab".repeat(32))] {
+            let fetched = get(&api, &zone_url(&name), signer.as_deref()).await;
+            assert_eq!(fetched["is_signed"], false);
+            assert!(fetched.get("signature").is_none(), "{}", fetched);
+            // the final counter of its pointer
+            assert_eq!(fetched["version"], json!(u64::MAX));
+        }
     }
 }

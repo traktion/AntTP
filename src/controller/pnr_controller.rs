@@ -19,7 +19,8 @@ use crate::service::pnr_service::PnrService;
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
         (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
-        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid")
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -52,7 +53,8 @@ pub async fn post_mutable_pnr(
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
         (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
-        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid")
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -92,7 +94,8 @@ pub async fn post_immutable_pnr(
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
         (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
-        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid")
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn put_pnr(
@@ -129,7 +132,8 @@ pub async fn put_pnr(
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
         (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
-        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid")
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn patch_pnr(
@@ -159,7 +163,8 @@ pub async fn patch_pnr(
     responses(
         (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer and verification result in `signature`", body = PnrZone),
         (status = BAD_REQUEST, description = "x-data-seed was invalid"),
-        (status = NOT_FOUND, description = "PNR zone not found")
+        (status = NOT_FOUND, description = "PNR zone not found"),
+        (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
 )]
 pub async fn get_pnr(
@@ -196,7 +201,8 @@ pub async fn get_pnr(
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
         (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
-        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid")
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn put_pnr_record(
@@ -227,7 +233,8 @@ pub async fn put_pnr_record(
     responses(
         (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone", body = PnrZoneRecord),
         (status = BAD_REQUEST, description = "x-data-seed was invalid"),
-        (status = NOT_FOUND, description = "PNR zone or record not found")
+        (status = NOT_FOUND, description = "PNR zone or record not found"),
+        (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
 )]
 pub async fn get_pnr_record(

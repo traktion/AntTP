@@ -1,4 +1,5 @@
-use actix_http::header::{HeaderMap, X_CONTENT_TYPE_OPTIONS};
+use std::time::Duration;
+use actix_http::header::{HeaderMap, RANGE, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use actix_web::dev::ConnectionInfo;
 use actix_web::web::Data;
@@ -32,6 +33,7 @@ use crate::service::resolver_service::ResolvedAddress;
 use crate::controller::get_store_type;
 use crate::service::crypto_service::{Crypto, Verified};
 use crate::service::identity_service::IdentityService;
+use crate::service::content_hash_service::{ArchiveFile, ContentHashService, HashWaiter, HashingBody};
 #[double]
 use crate::service::public_data_service::PublicDataService;
 
@@ -44,9 +46,10 @@ pub async fn get_public_data(
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
+    content_hash_service_data: Data<ContentHashService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, identity_service_data, true).await
+                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, true).await
 }
 
 pub async fn head_public_data(
@@ -58,9 +61,10 @@ pub async fn head_public_data(
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
+    content_hash_service_data: Data<ContentHashService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, identity_service_data, false).await
+                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, false).await
 }
 
 async fn fetch_public_data(
@@ -72,8 +76,11 @@ async fn fetch_public_data(
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
+    content_hash_service_data: Data<ContentHashService>,
     has_body: bool,
 ) -> Result<HttpResponse, ChunkError> {
+    // resolving a name takes time too, so the time limit for hashing starts now
+    let hash_deadline = tokio::time::Instant::now() + Duration::from_secs(ant_tp_config_data.signature_hash_timeout);
     let ant_tp_config = ant_tp_config_data.get_ref().clone();
     let caching_client = caching_client_data.get_ref().clone();
     let streaming_client = streaming_client_data.get_ref().clone();
@@ -106,13 +113,27 @@ async fn fetch_public_data(
                 let public_data_service = PublicDataService::new(public_data_caching_client, resolver_service.clone());
                 let archive_caching_client = ArchiveCachingClient::new(caching_client, streaming_client);
                 let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), ant_tp_config);
+                let content_hash_service = content_hash_service_data.get_ref();
 
                 let archive_info = archive_service.get_archive_info(&resolved_address, &request).await;
 
                 match archive_info.action {
                     ArchiveAction::Data => {
-                        let signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &identity_service).await;
-                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature).await
+                        let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &identity_service).await;
+                        let file = ArchiveFile {
+                            archive_address: resolved_address.xor_name,
+                            path: archive_info.path_string.clone(),
+                            data_address: archive_info.resolved_xor_addr,
+                            offset: archive_info.offset,
+                            size: archive_info.size,
+                        };
+                        let hashing = signature.check_content(&request, archive_info.content_address.as_ref(), &file, content_hash_service, hash_deadline).await?;
+                        // a HEAD has no body to wait for, so hashing carries on until it is done, for a later request
+                        let hashing = match (hashing, has_body) {
+                            (Some(hashing), false) => { hashing.finish_in_background(); None },
+                            (hashing, _) => hashing,
+                        };
+                        get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature, hashing).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
                     ArchiveAction::Listing  => Ok(build_list_files_response(&request, &resolved_address, &header_builder, has_body)),
@@ -136,6 +157,28 @@ struct DataSignature {
     indexed: Option<String>,
     /// `None` if there was nothing to verify. With an identity, it has its key status too
     verified: Option<Crypto>,
+    /// Whether the content is that of the signed address
+    content: ContentCheck,
+}
+
+/// Whether the content served is that of the signed address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentCheck {
+    /// The signed address is the address of the content (public data), or it was not checked as
+    /// the signature is not valid
+    NotNeeded,
+    Matched,
+    Mismatched,
+    /// The time limit was reached before the content was hashed
+    Pending,
+    /// The content of a range request was not hashed
+    Unchecked,
+}
+
+impl ContentCheck {
+    fn of(hash: [u8; 32], signed_address: &XorName) -> Self {
+        if &hash == signed_address { ContentCheck::Matched } else { ContentCheck::Mismatched }
+    }
 }
 
 impl DataSignature {
@@ -153,7 +196,51 @@ impl DataSignature {
                 Some(identity_service.verify(public_key_hex, signature_hex, &hex::encode(signed_address), get_store_type(request)).await),
             _ => None,
         };
-        DataSignature { indexed, verified }
+        DataSignature { indexed, verified, content: ContentCheck::NotNeeded }
+    }
+
+    /// The signature of a file in an archive signs its `xorname`, so its content must be hashed
+    /// too, unless the signature is not valid anyway. A hash that is known is always used, but a
+    /// range request does not wait for one. Otherwise, it waits until `deadline`, after which the
+    /// result is pending, and the hashing is returned to be kept going while the file is sent.
+    async fn check_content(&mut self, request: &HttpRequest, signed_address: Option<&XorName>, file: &ArchiveFile,
+                           content_hash_service: &ContentHashService, deadline: tokio::time::Instant) -> Result<Option<HashWaiter>, ChunkError> {
+        let Some(signed_address) = signed_address else { return Ok(None) };
+        if !matches!(self.verified.as_ref().and_then(|crypto| crypto.verified), Some(Verified::True | Verified::Pending)) {
+            return Ok(None);
+        }
+        if let Some(hash) = content_hash_service.known_hash(file).await {
+            self.content = ContentCheck::of(hash, signed_address);
+            return Ok(None);
+        }
+        if request.headers().contains_key(RANGE) {
+            self.content = ContentCheck::Unchecked;
+            return Ok(None);
+        }
+        let hashing = content_hash_service.hash(file);
+        match tokio::time::timeout_at(deadline, hashing.hash()).await {
+            Ok(hash) => {
+                self.content = ContentCheck::of(hash?, signed_address);
+                Ok(None)
+            }
+            Err(_) => {
+                debug!("time limit reached while hashing [{}]", file.path);
+                self.content = ContentCheck::Pending;
+                Ok(Some(hashing))
+            }
+        }
+    }
+
+    /// Value of `x-data-signature-verified`: `None` if nothing was checked. It is only `true` if
+    /// both the signature and the content are.
+    fn header_value(&self) -> Option<Verified> {
+        let verified = self.verified.as_ref()?.verified.unwrap_or(Verified::False);
+        match (verified, self.content) {
+            (Verified::False, _) | (_, ContentCheck::Mismatched) => Some(Verified::False),
+            (_, ContentCheck::Unchecked) => None,
+            (_, ContentCheck::Pending) => Some(Verified::Pending),
+            (verified, _) => Some(verified),
+        }
     }
 }
 
@@ -237,14 +324,17 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
     }
 }
 
-async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo, signature: DataSignature) -> Result<HttpResponse, ChunkError> {
+/// While `hashing` is pending, it is kept going while the file is sent, and until it is done once
+/// all of the file has been sent.
+async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo,
+                          signature: DataSignature, hashing: Option<HashWaiter>) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.download_data_request(request, archive_info.path_string, archive_info.resolved_xor_addr, archive_info.offset, archive_info.size).await?;
-    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature))
+    Ok(build_data_response(HashingBody::new(chunk_receiver, hashing), &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature))
 }
 
 /// Builds a 206 response for a range request, or a 200 response otherwise, with Content-Length set to
 /// the length of the body (the range length for a 206). A HEAD request gets the same headers as GET.
-fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature: DataSignature) -> HttpResponse {
+fn build_data_response(chunk_receiver: HashingBody<DataStream>, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature: DataSignature) -> HttpResponse {
     let mut builder = if range_props.is_range() {
         let mut builder = HttpResponse::PartialContent();
         update_partial_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time);
@@ -254,8 +344,10 @@ fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, res
         update_full_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time);
         builder
     };
+    if let Some(verified) = signature.header_value() {
+        builder.insert_header(("x-data-signature-verified", verified.to_string()));
+    }
     if let Some(verified) = signature.verified {
-        builder.insert_header(("x-data-signature-verified", verified.verified.unwrap_or(Verified::False).to_string()));
         if let Some(identity) = verified.identity {
             builder.insert_header(("x-signer-identity", identity));
         }
@@ -281,7 +373,7 @@ fn get_accept_header_value(header_map: &HeaderMap) -> Mime {
 
 async fn get_data_xor(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, signature: DataSignature) -> Result<HttpResponse, ChunkError> {
     let (chunk_receiver, range_props) = file_service.get_data(&request, &resolved_address).await?;
-    Ok(build_data_response(chunk_receiver, &range_props, resolved_address, header_builder, None, signature))
+    Ok(build_data_response(HashingBody::new(chunk_receiver, None), &range_props, resolved_address, header_builder, None, signature))
 }
 
 #[cfg(test)]
@@ -350,5 +442,150 @@ mod tests {
         let (public_key, signature) = sign_with_new_key(&ADDRESS);
 
         assert_eq!(verify(signed_request(&public_key, Some(&signature)), None, Some(&signature)), None);
+    }
+
+    fn signature(verified: Option<Verified>, content: ContentCheck) -> DataSignature {
+        DataSignature { indexed: None, verified: verified.map(|verified| Crypto { verified: Some(verified), ..Default::default() }), content }
+    }
+
+    #[test]
+    fn test_header_value_is_only_true_if_the_content_is_too() {
+        use ContentCheck::*;
+        for (verified, content, expected) in [
+            (Some(Verified::True), NotNeeded, Some(Verified::True)),
+            (Some(Verified::True), Matched, Some(Verified::True)),
+            (Some(Verified::True), Mismatched, Some(Verified::False)),
+            (Some(Verified::True), Pending, Some(Verified::Pending)),
+            (Some(Verified::True), Unchecked, None),
+            (Some(Verified::Pending), Matched, Some(Verified::Pending)),
+            (Some(Verified::Pending), Mismatched, Some(Verified::False)),
+            (Some(Verified::False), NotNeeded, Some(Verified::False)),
+            (None, NotNeeded, None),
+        ] {
+            assert_eq!(signature(verified, content).header_value(), expected, "{:?} {:?}", verified, content);
+        }
+    }
+
+    mod check_content {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use bytes::Bytes;
+        use foyer::{HybridCache, HybridCacheBuilder};
+        use futures_util::stream;
+        use crate::service::content_hash_service::{ContentSource, ContentStream};
+
+        const CONTENT: &[u8] = b"signed content";
+
+        fn content_address() -> XorName {
+            xor_name::XorName::from_content(CONTENT).0
+        }
+
+        fn file() -> ArchiveFile {
+            ArchiveFile { archive_address: [1; 32], path: "data.txt".to_string(), data_address: [2; 32], offset: 512, size: CONTENT.len() as u64 }
+        }
+
+        /// Serves `content` after `delay`, or fails, counting the downloads.
+        fn service(content: &'static [u8], delay: Duration, fail: bool, downloads: Arc<AtomicUsize>, hybrid_cache: Data<HybridCache<String, Vec<u8>>>) -> ContentHashService {
+            let source: ContentSource = Arc::new(move |_, _, _| {
+                downloads.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    if fail {
+                        return Err(GetError::NetworkOffline("offline".to_string()).into());
+                    }
+                    Ok(Box::pin(stream::iter(vec![Ok(Bytes::from_static(content))])) as ContentStream)
+                })
+            });
+            ContentHashService::new(hybrid_cache, source)
+        }
+
+        async fn memory_cache() -> Data<HybridCache<String, Vec<u8>>> {
+            Data::new(HybridCacheBuilder::new().memory(16).storage().build().await.unwrap())
+        }
+
+        fn deadline() -> tokio::time::Instant {
+            tokio::time::Instant::now() + Duration::from_secs(25)
+        }
+
+        fn request(range: bool) -> HttpRequest {
+            let request = TestRequest::get();
+            if range { request.insert_header((RANGE, "bytes=0-3")) } else { request }.to_http_request()
+        }
+
+        async fn check(service: &ContentHashService, verified: Verified, range: bool) -> (Result<Option<HashWaiter>, ChunkError>, DataSignature) {
+            let mut signature = signature(Some(verified), ContentCheck::NotNeeded);
+            let result = signature.check_content(&request(range), Some(&content_address()), &file(), service, deadline()).await;
+            (result, signature)
+        }
+
+        #[tokio::test]
+        async fn test_content_that_matches_is_true() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(CONTENT, Duration::ZERO, false, downloads.clone(), memory_cache().await);
+
+            let (result, signature) = check(&service, Verified::True, false).await;
+            assert!(result.unwrap().is_none());
+            assert_eq!(signature.header_value(), Some(Verified::True));
+
+            // and the known hash is used for a range, without downloading it again
+            let (_, signature) = check(&service, Verified::True, true).await;
+            assert_eq!(signature.header_value(), Some(Verified::True));
+            assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn test_other_content_is_false() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(b"other content!", Duration::ZERO, false, downloads, memory_cache().await);
+
+            let (_, signature) = check(&service, Verified::True, false).await;
+            assert_eq!(signature.header_value(), Some(Verified::False));
+        }
+
+        #[tokio::test]
+        async fn test_content_is_not_hashed_if_the_signature_is_not_valid() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(CONTENT, Duration::ZERO, false, downloads.clone(), memory_cache().await);
+
+            let (_, signature) = check(&service, Verified::False, false).await;
+            assert_eq!(signature.header_value(), Some(Verified::False));
+            assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn test_range_does_not_wait_for_hashing() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(CONTENT, Duration::ZERO, false, downloads.clone(), memory_cache().await);
+
+            let (result, signature) = check(&service, Verified::True, true).await;
+            assert!(result.unwrap().is_none());
+            assert_eq!(signature.header_value(), None);
+            assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_time_limit_gives_pending_and_keeps_hashing() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(CONTENT, Duration::from_secs(30), false, downloads.clone(), memory_cache().await);
+
+            let (result, signature) = check(&service, Verified::True, false).await;
+            assert_eq!(signature.header_value(), Some(Verified::Pending));
+            let hashing = result.unwrap().expect("hashing is kept going");
+            assert_eq!(hashing.hash().await.unwrap(), content_address());
+
+            let (_, signature) = check(&service, Verified::True, false).await;
+            assert_eq!(signature.header_value(), Some(Verified::True));
+            assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn test_download_error_is_returned() {
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let service = service(CONTENT, Duration::ZERO, true, downloads, memory_cache().await);
+
+            let (result, _) = check(&service, Verified::True, false).await;
+            assert!(matches!(result, Err(ChunkError::GetError(GetError::NetworkOffline(_)))));
+        }
     }
 }

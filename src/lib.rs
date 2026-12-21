@@ -77,6 +77,7 @@ use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
 #[double]
 use crate::service::file_service::FileService;
+use crate::service::content_hash_service::ContentHashService;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
@@ -341,6 +342,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -465,6 +467,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
             .app_data(identity_service_data.clone())
+            .app_data(content_hash_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())
             .app_data(resolver_service_data.clone())

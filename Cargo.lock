@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.32"
+version = "0.27.33"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -1252,6 +1252,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",
+ "tiny-keccak",
  "tokio",
  "tonic",
  "tonic-build",

@@ -1,0 +1,96 @@
+As an AntTP user
+I want the content of an archive file to be checked when I ask for its signature to be verified
+So that `x-data-signature-verified: true` means that the signer signed exactly the content I received
+
+## Background
+
+Each line of an archive's index has the `xorname` of the file's content (a SHA3-256 hash) and a signature of it. Since #261, the signature is verified against that `xorname`, but nothing checks that the content matches it. An archive could pair other content with an `xorname` and signature copied from a signed archive, and it would show as verified.
+
+Hashing needs the whole file, and headers are sent before the body, so the response has to wait for the download. Only requests that ask for verification, by sending `x-signer-public-key`, pay for this. Most AntTP use is local, so nearly all of the delay is between AntTP and the network, and a file that arrives within the time limit takes about as long as it does now.
+
+| `x-data-signature-verified` | Meaning |
+|---|---|
+| `true` | The signer signed exactly this content |
+| `false` | The signature is not valid, or the content does not match the `xorname` |
+| `pending` | Not known yet: the time limit was reached. Send a HEAD later for the result |
+| No header | Nothing was checked |
+
+Given a GET for a whole file in an archive, with an `x-signer-public-key` header
+When the signature of the `xorname` is not valid
+Then the response starts straight away with `false`, as the content is not needed to know this
+
+Given the same request, and the signature of the `xorname` is valid
+When the file is downloaded and hashed within the time limit
+Then `x-data-signature-verified` is `true` if the hash matches the `xorname`, or `false` if not
+And the body is then streamed from the cache
+
+Given the same request
+When the time limit is reached first
+Then the file is sent with `pending`
+And hashing carries on while it is sent
+
+Given a HEAD for a file that is still being hashed
+When the result is known within the time limit
+Then the result is returned
+And otherwise `pending` is returned again
+
+Given a file was hashed before
+When it is requested again with `x-signer-public-key`, by GET, HEAD or a range
+Then the known hash is used, without hashing the file again
+
+Given a range request for a file that has not been hashed
+When the response is sent
+Then it starts without waiting
+And there is no `x-data-signature-verified` header
+
+Given the client disconnects before the file is hashed
+When no other request is waiting for the result
+Then hashing stops, so that a file nobody wants is not downloaded
+
+Given the content is wrong, or the signature is not valid
+When the response is sent
+Then the content is still sent, as it is now, so that the client can decide what to do
+
+Given a request without `x-signer-public-key`
+When the response is sent
+Then nothing is hashed, and it is as fast as it is now
+
+Given public data that is not in an archive
+When its signature is verified
+Then nothing changes, including for ranges, as its address already covers its content
+
+## Remembering hashes
+
+- Store the hash of the content in the existing foyer cache, so it can outlive a restart. Archives never change, so it never goes out of date.
+- Use a key with its own prefix, with the archive address and the path.
+- Store the hash, not `true` or `false`. The signature is cheap to check each time, and the same hash then works for any signer's key.
+- Prefer the disk cache, as the memory cache counts entries, not bytes (32 by default), so a small hash would take the slot of a chunk. foyer's `storage_writer` writes to disk only. Read it back with `storage().load`, as a normal `get` also puts it in memory.
+- Without a disk cache, use the memory cache. If #346 is done first, the hash can be cached like any other entry.
+- This is best effort: foyer can skip disk writes when it is busy. The file is then hashed again when next asked for.
+- With both caches disabled, the hash can't be remembered, so a HEAD may return `pending` each time.
+
+## Notes
+
+- Builds on #261 (PR #343). Range requests for archive files stop returning `x-data-signature-verified`, unless the hash is known.
+- Add an option for the time limit, 25 seconds by default, as many clients and reverse proxies give up after 30. Count it from when the request arrived, as resolving a name takes time too.
+- Hash the file as a stream, rather than holding all of it in memory.
+- Requests for the same file should share one hashing task.
+- If chunks are evicted before the body is sent, they are fetched again. This is slower but still correct, as chunks are checked against their addresses.
+- If the download fails while hashing, return the error rather than `false`.
+- This does not prove the path: a signed file could still be given another name.
+- Update the limitation described in `docs/rest.md`, and describe the values of the header there.
+- Tests should include an archive whose index has a valid `xorname` and signature, but for other content.
+- Include the spec file for this issue, and bump the patch version.
+
+## Not included
+
+- HTTP trailers (headers sent after the body): browsers don't expose them to `fetch`, and Actix has no support for sending them.
+- A time limit set by the client. HTTP clients don't send their timeout, but `Prefer: wait=<seconds>` (RFC 7240) is a standard way to ask for one, and could be supported later.
+
+
+
+## Amendments
+
+- The time limit is only for the response. After a `HEAD` that returns `pending`, or once a file sent with `pending` has been sent in full, hashing carries on until the file has been downloaded and hashed, or the download fails, as a large file may take many minutes to download. A later `HEAD` then gets the result. Without this, a file too large to hash within the time limit would never be verified by `HEAD` requests alone. Hashing still stops straight away if the client goes away before the file is sent and no other request is waiting.
+- The option for the time limit is `--signature-hash-timeout`.
+- A range request is one with a `Range` header, even if the header is not valid and the whole file is sent.

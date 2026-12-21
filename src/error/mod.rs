@@ -19,7 +19,7 @@ pub mod public_data_error;
 pub mod archive_error;
 // todo: split into a crate + separate files
 
-#[derive(Error, Debug, Serialize)]
+#[derive(Error, Debug, Serialize, Clone)]
 pub enum CreateError {
     #[error("command creation failed: {0}")]
     Command(String),
@@ -125,7 +125,7 @@ impl error::ResponseError for UpdateError {
     }
 }
 
-#[derive(Error, Debug, Serialize)]
+#[derive(Error, Debug, Serialize, Clone)]
 pub enum GetError {
     #[error("record not found: {0}")]
     RecordNotFound(String),
@@ -196,7 +196,7 @@ impl From<FromHexError> for GetError {
     }
 }
 
-#[derive(Error, Debug, Serialize)]
+#[derive(Error, Debug, Serialize, Clone)]
 pub enum GetStreamError {
     /// The requested range does not overlap the content. Holds the content length, for the
     /// `Content-Range: bytes */<length>` header that RFC 9110 asks for on a 416 response.

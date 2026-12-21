@@ -2,9 +2,11 @@
 use crate::client::ChunkCachingClient;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::chunk_error::ChunkError;
+use crate::error::identity_error::IdentityError;
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
-use crate::model::pnr::{PnrRecord, PnrZone};
+use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
+use crate::service::identity_service::IdentityService;
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::{validate_immutable_record, validate_immutable_records};
@@ -49,6 +51,8 @@ struct PnrChain {
 pub struct PnrService {
     chunk_caching_client: ChunkCachingClient,
     pointer_service: Data<PointerService>,
+    /// Checks and resolves the identities of `ID` records.
+    identity_service: IdentityService,
     /// Held from checking that a name is free until its pointers are written, so that two requests can't
     /// both claim it, in the same namespace or in different ones. Also held from reading a zone until its
     /// change is written, so that two updates at once can't lose one of them. Names share a lock by hash.
@@ -56,8 +60,8 @@ pub struct PnrService {
 }
 
 impl PnrService {
-    pub fn new(chunk_caching_client: ChunkCachingClient, pointer_service: Data<PointerService>) -> Self {
-        Self { chunk_caching_client, pointer_service, zone_locks: Arc::new((0..ZONE_LOCKS).map(|_| Mutex::new(())).collect()) }
+    pub fn new(chunk_caching_client: ChunkCachingClient, pointer_service: Data<PointerService>, identity_service: IdentityService) -> Self {
+        Self { chunk_caching_client, pointer_service, identity_service, zone_locks: Arc::new((0..ZONE_LOCKS).map(|_| Mutex::new(())).collect()) }
     }
 
     async fn lock_zone(&self, name: &str) -> MutexGuard<'_, ()> {
@@ -68,7 +72,7 @@ impl PnrService {
 
     pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        validate_records(&pnr_zone.records).map_err(CreateError::InvalidData)?;
+        validate_records(&pnr_zone.records, Mutability::Mutable).map_err(CreateError::InvalidData)?;
         let _zone_lock = self.lock_zone(&pnr_zone.name).await;
         self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
         if data_seed != DataSeed::Personal {
@@ -102,10 +106,11 @@ impl PnrService {
 
     pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         pnr_zone.name = validate_name(&pnr_zone.name)?;
-        validate_records(&pnr_zone.records).map_err(CreateError::InvalidData)?;
+        validate_records(&pnr_zone.records, Mutability::Immutable).map_err(CreateError::InvalidData)?;
         validate_immutable_records(&pnr_zone.records)?;
         let _zone_lock = self.lock_zone(&pnr_zone.name).await;
         self.ensure_name_available(&pnr_zone.name, &store_type, &data_seed).await?;
+        self.ensure_first_documents(&pnr_zone.records).await?;
 
         // 1. zone chunk, 2. public resolver pointer frozen on it
         let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, store_type.clone()).await?;
@@ -122,7 +127,7 @@ impl PnrService {
 
     pub async fn update_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
-        validate_records(&pnr_zone.records).map_err(UpdateError::InvalidData)?;
+        validate_records(&pnr_zone.records, Mutability::Mutable).map_err(UpdateError::InvalidData)?;
         let _zone_lock = self.lock_zone(&name).await;
         self.write_update(name, pnr_zone, store_type, data_seed).await
     }
@@ -178,14 +183,37 @@ impl PnrService {
                 }
             });
         }
+        if chain.personal_address.is_some() || !chain.is_final {
+            // e.g. written by another client: whoever holds the seed of a zone that can change could redirect it
+            pnr_zone.records.retain(|key, record| {
+                if record.record_type == PnrRecordType::ID {
+                    warn!("Removing ID record '{}' in mutable PNR zone '{}': ID records are only allowed in immutable zones", key, name);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // only ever set when a record is requested by itself
+        pnr_zone.records.values_mut().for_each(|record| record.identity = None);
 
         Ok(PnrZone::new(name, pnr_zone.records, Some(chain.resolver_address), chain.personal_address))
     }
 
-    pub async fn get_pnr_record(&self, name: String, record_key: String, data_seed: DataSeed) -> Result<PnrRecord, PointerError> {
+    /// The record of the zone. An `ID` record has its identity too, resolved to the head of its
+    /// chain. If it can't be resolved, the record is still returned, without it.
+    pub async fn get_pnr_record(&self, name: String, record_key: String, store_type: StoreType, data_seed: DataSeed) -> Result<PnrRecord, PointerError> {
         let record_key = record_key.trim();
-        self.get_pnr(name.clone(), data_seed).await?.records.remove(record_key)
-            .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", name.trim(), record_key)).into())
+        let mut record = self.get_pnr(name.clone(), data_seed).await?.records.remove(record_key)
+            .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", name.trim(), record_key)))?;
+        // only immutable zones keep their ID records
+        if record.record_type == PnrRecordType::ID && let Some(address) = record.address.clone() {
+            match self.identity_service.resolve_head(address.clone(), store_type).await {
+                Ok(identity) => record.identity = Some(identity),
+                Err(e) => warn!("Cannot resolve identity [{}] of ID record '{}' in PNR zone '{}': {}", address, record_key, name.trim(), e),
+            }
+        }
+        Ok(record)
     }
 
     pub async fn append_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
@@ -199,7 +227,7 @@ impl PnrService {
     /// Adds the records to the zone, replacing the ones with the same names.
     async fn merge_into_pnr(&self, name: String, records: HashMap<String, PnrRecord>, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
-        validate_records(&records).map_err(UpdateError::InvalidData)?;
+        validate_records(&records, Mutability::Mutable).map_err(UpdateError::InvalidData)?;
         let _zone_lock = self.lock_zone(&name).await;
 
         let mut existing_pnr_zone = self.get_pnr(name.clone(), data_seed.clone()).await?;
@@ -258,6 +286,22 @@ impl PnrService {
         Ok(())
     }
 
+    /// An `ID` record must lead to the first document of an identity, or the name would not lead to
+    /// the whole chain. Checked before anything is paid for.
+    async fn ensure_first_documents(&self, records: &HashMap<String, PnrRecord>) -> Result<(), PointerError> {
+        for (key, record) in records {
+            let (PnrRecordType::ID, Some(address)) = (record.record_type, &record.address) else { continue };
+            if let Err(e) = self.identity_service.check_first_document(address.trim()).await {
+                let reason = format!("Invalid ID record '{}': {}", key, e);
+                return Err(match e {
+                    IdentityError::NetworkOffline(_) | IdentityError::ChunkError(_) => GetError::NetworkOffline(reason).into(),
+                    _ => CreateError::InvalidData(reason).into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Pointers only kept locally (memory/disk) are not published, so only the cache is checked for them.
     async fn pointer_exists(&self, address: &str, store_type: &StoreType) -> Result<bool, PointerError> {
         // the address is hex, so the data seed isn't used
@@ -308,9 +352,20 @@ fn validate_name(name: &str) -> Result<String, PointerError> {
     }
 }
 
-fn validate_records(records: &HashMap<String, PnrRecord>) -> Result<(), String> {
+/// Whether a zone can be changed after it is created.
+#[derive(Clone, Copy, PartialEq)]
+enum Mutability {
+    Mutable,
+    Immutable,
+}
+
+fn validate_records(records: &HashMap<String, PnrRecord>, mutability: Mutability) -> Result<(), String> {
     for (key, record) in records {
         record.content().map_err(|e| format!("Invalid PNR record '{}': {}", key, e))?;
+        if record.record_type == PnrRecordType::ID && mutability == Mutability::Mutable {
+            return Err(format!(
+                "Invalid PNR record '{}': ID records are only allowed in immutable zones, as whoever holds the seed of a mutable zone could redirect it", key));
+        }
     }
     Ok(())
 }
@@ -402,8 +457,22 @@ mod tests {
             .ok_or_else(|| GetError::RecordNotFound("none".to_string()).into()));
         let mut resolver_service = MockResolverService::default();
         resolver_service.expect_is_immutable_address().returning(|address| address.len() == 64);
-        PnrService::new(MockChunkCachingClient::default(),
-            Data::new(PointerService::new(pointer_client, config.clone(), resolver_service)))
+        let pointer_service = Data::new(PointerService::new(pointer_client, config.clone(), resolver_service));
+        let identity_service = IdentityService::new(MockChunkCachingClient::default(), pointer_service.clone(),
+            crate::service::crypto_service::CryptoService::new(config.clone()), config.clone());
+        PnrService::new(MockChunkCachingClient::default(), pointer_service, identity_service)
+    }
+
+    /// Serves `chunks` by address, to the identity service only. Writes still panic.
+    fn with_identity_chunks(mut service: PnrService, chunks: Vec<DataChunk>) -> PnrService {
+        let mut chunk_client = MockChunkCachingClient::default();
+        chunk_client.expect_chunk_get_internal().returning(move |address| chunks.iter()
+            .find(|chunk| chunk.address == *address).cloned()
+            .ok_or_else(|| GetError::RecordNotFound("none".to_string()).into()));
+        service.identity_service = IdentityService::new(chunk_client, service.pointer_service.clone(),
+            crate::service::crypto_service::CryptoService::new(AntTpConfig::try_parse_from(["anttp"]).unwrap()),
+            AntTpConfig::try_parse_from(["anttp"]).unwrap());
+        service
     }
 
     fn pointer(config: &AntTpConfig, seed: DataSeed, kind: PointerTargetKind, target: XorName, is_final: bool) -> ant_core::data::Pointer {
@@ -474,6 +543,73 @@ mod tests {
             service.update_pnr_record(name(), "www".to_string(), invalid.clone(), store, seed).await,
         ] {
             assert!(matches!(result, Err(PointerError::CreateError(CreateError::InvalidData(_)) | PointerError::UpdateError(UpdateError::InvalidData(_)))), "{:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_id_records_are_refused_in_mutable_zones_before_writing() {
+        let service = read_only_service(&config("the seed of the creator"), vec![]);
+        let id = PnrRecord::id("a".repeat(64), 60);
+        let zone = || PnrZone::new("mycat".to_string(), HashMap::from([("".to_string(), id.clone())]), None, None);
+        let (name, store, seed) = (|| "mycat".to_string(), StoreType::Network, DataSeed::Resolver);
+        for result in [
+            service.create_mutable_pnr(zone(), store.clone(), seed.clone()).await,
+            service.update_pnr(name(), zone(), store.clone(), seed.clone()).await,
+            service.append_pnr(name(), zone(), store.clone(), seed.clone()).await,
+            service.update_pnr_record(name(), "".to_string(), id.clone(), store, seed).await,
+        ] {
+            match result {
+                Err(PointerError::CreateError(CreateError::InvalidData(e)) | PointerError::UpdateError(UpdateError::InvalidData(e))) =>
+                    assert!(e.contains("only allowed in immutable zones"), "{}", e),
+                other => panic!("{:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_id_records_need_the_first_document_of_an_identity() {
+        use crate::model::identity::IdentityDocument;
+        let keypair = |seed: &str| ant_core::data::ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_app_seed(seed));
+        let ((k0, s0), (k1, s1), (k2, _)) = (keypair("a seed of the pnr tests"), keypair("another seed of the pnr tests"), keypair("a third seed of the pnr tests"));
+        let document = |secret_key, content| DataChunk::from_content(IdentityDocument::sign(secret_key, &content).unwrap());
+        let d0 = document(&s0, IdentityDocument::content(&k0, &k1, None, vec![], Default::default()));
+        let d1 = document(&s1, IdentityDocument::content(&k1, &k2, Some(d0.address), vec![], Default::default()));
+        let not_a_document = DataChunk::from_content(Bytes::from_static(b"not a document"));
+        let service = with_identity_chunks(read_only_service(&config("the seed of the creator"), vec![]), vec![d1.clone(), not_a_document.clone()]);
+
+        for address in [d1.address, not_a_document.address, XorName::from(TARGET)] {
+            let zone = PnrZone::new("mycat".to_string(), HashMap::from([("id".to_string(), PnrRecord::id(hex::encode(address), 60))]), None, None);
+            // the mocks panic on a write
+            let created = service.create_immutable_pnr(zone, StoreType::Network, DataSeed::Resolver).await;
+            assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))), "{:?}", created);
+        }
+        let zone = PnrZone::new("mycat".to_string(), HashMap::from([("id".to_string(), PnrRecord::id("ab".to_string(), 60))]), None, None);
+        assert!(service.create_immutable_pnr(zone, StoreType::Network, DataSeed::Resolver).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_id_records_are_removed_from_mutable_zones() {
+        let config = config("the seed of the creator");
+        let records = HashMap::from([
+            ("".to_string(), PnrRecord::a("a".repeat(64), 60)),
+            ("id".to_string(), PnrRecord::id("b".repeat(64), 60)),
+        ]);
+        let chunk = DataChunk::from_content(Bytes::from(serde_json::to_vec(&PnrZone::new("mycat".to_string(), records, None, None)).unwrap()));
+        let personal = pointer(&config, DataSeed::Personal, PointerTargetKind::Chunk, chunk.address, false);
+        let mutable = vec![personal.clone(), pointer(&config, DataSeed::Resolver, PointerTargetKind::Pointer, personal.address(), true)];
+        let immutable = vec![pointer(&config, DataSeed::Resolver, PointerTargetKind::Chunk, chunk.address, true)];
+        // a resolver pointer to the zone chunk that is not final could still be redirected
+        let not_final = vec![pointer(&config, DataSeed::Resolver, PointerTargetKind::Chunk, chunk.address, false)];
+        for (pointers, is_immutable) in [(mutable, false), (immutable, true), (not_final, false)] {
+            let mut service = read_only_service(&config, pointers);
+            let zone_chunk = chunk.clone();
+            service.chunk_caching_client.expect_chunk_get_internal().returning(move |_| Ok(zone_chunk.clone()));
+
+            let zone = service.get_pnr("mycat".to_string(), DataSeed::Resolver).await.unwrap();
+            // an immutable zone keeps it, as it is stored
+            assert_eq!(zone.records.contains_key("id"), is_immutable, "immutable: {}", is_immutable);
+            assert!(zone.records.values().all(|record| record.identity.is_none()));
+            assert!(zone.records.contains_key(""));
         }
     }
 

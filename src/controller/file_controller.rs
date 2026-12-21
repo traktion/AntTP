@@ -1,9 +1,10 @@
 use std::time::Duration;
-use actix_http::header::{HeaderMap, RANGE, X_CONTENT_TYPE_OPTIONS};
+use actix_http::header::{HeaderMap, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use actix_web::dev::ConnectionInfo;
 use actix_web::web::Data;
 use ant_core::data::XorName;
+use hex::FromHex;
 use log::debug;
 use mime::{Mime, APPLICATION_JSON, TEXT_HTML, TEXT_PLAIN_UTF_8};
 use mockall_double::double;
@@ -101,6 +102,9 @@ async fn fetch_public_data(
                 Err(GetError::AccessNotAllowed(format!("Access forbidden: {}", hex::encode(resolved_address.xor_name))).into())
             } else if !resolved_address.is_modified {
                 Ok(build_not_modified_response(&resolved_address, &header_builder))
+            } else if let Some(identity) = &resolved_address.identity {
+                debug!("Serving the head of the identity of a PNR ID record");
+                Ok(build_identity_response(&request, identity, &resolved_address, &identity_service, ant_tp_config.cached_mutable_ttl).await)
             } else if let Some(text) = &resolved_address.text {
                 debug!("Serving the text of a PNR record");
                 Ok(build_text_response(text, &resolved_address, &header_builder))
@@ -264,6 +268,37 @@ fn build_text_response(text: &str, resolved_address: &ResolvedAddress, header_bu
         .insert_header(header_builder.build_content_type_header_from_mime(&TEXT_PLAIN_UTF_8))
         .insert_header((X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .body(text.to_string())
+}
+
+/// The head of the identity, as JSON exactly as it is stored, so that the reader can check its
+/// address and signature. It changes when the identity is rotated, so it is cached for no longer
+/// than a `current` key is: 10 times `--cached-mutable-ttl`. An invalid chain is an error.
+async fn build_identity_response(request: &HttpRequest, identity: &str, resolved_address: &ResolvedAddress, identity_service: &IdentityService, cached_mutable_ttl: u64) -> HttpResponse {
+    let (head, document) = match identity_service.get_head_document(identity.to_string(), get_store_type(request)).await {
+        Ok(resolved) => resolved,
+        Err(e) => return actix_web::ResponseError::error_response(&e),
+    };
+    let header_builder = HeaderBuilder::new(resolved_address.ttl.min(cached_mutable_ttl.saturating_mul(10)));
+    let head_address = XorName::from_hex(&head.document).unwrap_or(resolved_address.xor_name);
+    let is_modified = request.headers().get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value.trim_matches('"') != head.document);
+    let mut builder = if is_modified { HttpResponse::Ok() } else { HttpResponse::NotModified() };
+    builder
+        .insert_header(header_builder.build_cache_control_header(true))
+        .insert_header(header_builder.build_expires_header(true))
+        .insert_header(header_builder.build_etag_header(&head_address))
+        .insert_header(header_builder.build_server_header())
+        .insert_header(("x-identity", head.identity.clone().unwrap_or_else(|| identity.to_string())))
+        .insert_header(("x-identity-head", head.document.clone()))
+        .insert_header(("x-identity-key-status", head.key_status.to_string()));
+    if !is_modified {
+        return builder.finish();
+    }
+    builder
+        .insert_header(header_builder.build_content_type_header_from_mime(&APPLICATION_JSON))
+        .insert_header((X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .body(document)
 }
 
 fn build_moved_permanently_response(request_path: &str, header_builder: &HeaderBuilder) -> HttpResponse {

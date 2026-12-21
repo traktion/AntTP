@@ -9,6 +9,11 @@ pub mod pnr_proto {
     tonic::include_proto!("pnr");
 }
 
+/// The identity messages that `pnr.proto` imports, where its generated code looks for them.
+mod identity {
+    pub use crate::grpc::identity_handler::identity_proto::*;
+}
+
 use pnr_proto::pnr_service_server::PnrService as PnrServiceTrait;
 pub use pnr_proto::pnr_service_server::PnrServiceServer;
 use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest, GetPnrRecordRequest, PnrRecordResponse};
@@ -28,6 +33,7 @@ impl From<PnrRecordType> for ServicePnrRecordType {
         match t {
             PnrRecordType::A => ServicePnrRecordType::A,
             PnrRecordType::Txt => ServicePnrRecordType::TXT,
+            PnrRecordType::Id => ServicePnrRecordType::ID,
         }
     }
 }
@@ -37,6 +43,7 @@ impl From<ServicePnrRecordType> for PnrRecordType {
         match t {
             ServicePnrRecordType::A => PnrRecordType::A,
             ServicePnrRecordType::TXT => PnrRecordType::Txt,
+            ServicePnrRecordType::ID => PnrRecordType::Id,
         }
     }
 }
@@ -47,7 +54,8 @@ impl TryFrom<PnrRecord> for ServicePnrRecord {
     fn try_from(r: PnrRecord) -> Result<Self, Status> {
         let record_type = PnrRecordType::try_from(r.record_type)
             .map_err(|_| Status::invalid_argument(format!("Unknown PNR record type [{}]", r.record_type)))?;
-        Ok(ServicePnrRecord { address: r.address, text: r.text, record_type: record_type.into(), ttl: r.ttl })
+        // the identity is only returned
+        Ok(ServicePnrRecord { address: r.address, text: r.text, record_type: record_type.into(), ttl: r.ttl, identity: None })
     }
 }
 
@@ -181,9 +189,10 @@ impl PnrServiceTrait for PnrHandler {
     ) -> Result<Response<PnrRecordResponse>, Status> {
         let req = request.into_inner();
         let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
-        let result = self.pnr_service.get_pnr_record(req.name, req.record, data_seed).await?;
+        let mut result = self.pnr_service.get_pnr_record(req.name, req.record, StoreType::from(req.store_type.unwrap_or_default()), data_seed).await?;
 
         Ok(Response::new(PnrRecordResponse {
+            identity: result.identity.take().map(identity::IdentityResponse::from),
             pnr_record: Some(PnrRecord::from(result)),
         }))
     }

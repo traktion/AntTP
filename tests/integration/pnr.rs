@@ -494,3 +494,123 @@ mod text_records {
         assert_eq!(response.text().await.unwrap(), "same content");
     }
 }
+
+mod id_records {
+    use super::*;
+    use crate::common::Api;
+    use reqwest::RequestBuilder;
+    use crate::identity::{identity_of_its_own, identity_rotating_to_app_key, server_with_own_key};
+
+    fn id_record(address: &str) -> Value {
+        json!({ "address": address, "record_type": "ID", "ttl": 60 })
+    }
+
+    fn create(api: &Api, kind: &str, name: &str, records: Value) -> RequestBuilder {
+        api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&json!({ "name": name, "records": records }))
+    }
+
+    async fn send_json_error(request: RequestBuilder, message: &str) {
+        let body = send(request, 400).await.text().await.unwrap();
+        assert!(body.contains(message), "expected [{}] in: {}", message, body);
+    }
+
+    async fn get_record(api: &Api, name: &str, record: &str) -> Value {
+        send_json(api.get(&format!("http://v1.rest.api/pnr/{}/{}", name, record)), 200).await
+    }
+
+    /// The content of the head served at the host, with its headers checked.
+    async fn served_head(api: &Api, name: &str, d0: &str, head: &str) -> Value {
+        let url = format!("http://{}/", name);
+        let response = send(api.get(&url), 200).await;
+        let headers = response.headers().clone();
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!((&headers["x-identity"], &headers["x-identity-head"], &headers["x-identity-key-status"]), (&d0.parse().unwrap(), &head.parse().unwrap(), &"current".parse().unwrap()));
+        // not cached as immutable, nor for longer than a current key is (10 x --cached-mutable-ttl)
+        assert_eq!(headers["cache-control"], "max-age=50, public");
+        assert_eq!(headers["etag"], format!("\"{}\"", head));
+        // exactly as it is stored
+        let body = response.bytes().await.unwrap();
+        let stored = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", head)), 200).await.bytes().await.unwrap();
+        assert_eq!(body, stored);
+
+        let not_modified = send(api.get(&url).header("if-none-match", &headers["etag"]), 304).await;
+        assert_eq!(not_modified.headers()["x-identity-head"], headers["x-identity-head"]);
+        // the signed content is kept as the text that was signed
+        let document: Value = serde_json::from_slice(&body).unwrap();
+        assert!(document["signature"].is_string());
+        serde_json::from_str(document["content"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn name_leads_to_the_latest_key_of_an_identity() {
+        let server = server_with_own_key("pnr-id-rotate");
+        let api = Api::new(&server, "memory");
+        let (d0, _) = identity_rotating_to_app_key(&api).await;
+        let name = unique_name("pnr-id");
+        let site = create_chunk(&api, "the site of an identity").await;
+        let created = send_json(create(&api, "immutable", &name, json!({ "": id_record(&d0), "id": id_record(&d0), "www": record(&site) })), 201).await;
+        assert_eq!(created["records"][""], id_record(&d0));
+
+        // the zone has the record as it is stored
+        let zone = send_json(api.get(&format!("http://v1.rest.api/pnr/{}", name)), 200).await;
+        assert_eq!(zone["records"][""], id_record(&d0));
+        // the REST API can't get the record of the bare name, so another record leads to it too
+        let fetched = get_record(&api, &name, "id").await;
+        assert_eq!((&fetched["address"], &fetched["record_type"]), (&json!(d0), &json!("ID")));
+        let identity = &fetched["identity"];
+        assert_eq!((&identity["identity"], &identity["document"], &identity["head"], &identity["key_status"]), (&json!(d0), &json!(d0), &json!(d0), &json!("current")));
+        assert_eq!(identity["claims"]["nickname"], "made here");
+
+        let served = served_head(&api, &name, &d0, &d0).await;
+        assert_eq!(served["claims"]["nickname"], "made here");
+        // a name can have a site as well
+        assert_eq!(send(api.get(&format!("http://www.{}/", name)), 200).await.text().await.unwrap(), "the site of an identity");
+        send(api.get(&format!("http://{}/some/path", name)), 404).await;
+        send(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 404).await;
+
+        // the record never changes, but leads to the new key once the identity is rotated
+        let claims = json!({ "nickname": "rotated" });
+        let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0))
+            .json(&json!({ "next_seed": unique_name("next-seed"), "claims": claims })), 200).await;
+        let d1 = str_field(&rotated, "document");
+        let identity = get_record(&api, &name, "id").await["identity"].clone();
+        assert_eq!((&identity["identity"], &identity["document"], &identity["head"], &identity["key_status"]), (&json!(d0), &json!(d1), &json!(d1), &json!("current")));
+        assert_eq!((&identity["public_key"], &identity["previous"]), (&rotated["public_key"], &json!(d0)));
+        let served = served_head(&api, &name, &d0, d1).await;
+        assert_eq!(served["claims"]["nickname"], "rotated");
+
+        // a later document doesn't lead to the whole chain
+        let later = send(create(&api, "immutable", &unique_name("pnr-id-later"), json!({ "": id_record(d1) })), 400).await;
+        assert!(later.text().await.unwrap().contains("not the first document"));
+    }
+
+    #[tokio::test]
+    async fn id_records_are_only_allowed_in_immutable_zones() {
+        let api = api();
+        let (d0, _) = identity_of_its_own(&api).await;
+        let message = "only allowed in immutable zones";
+        send_json_error(create(&api, "mutable", &unique_name("pnr-id-mutable"), json!({ "": id_record(&d0) })), message).await;
+
+        let name = unique_name("pnr-id-mutable");
+        let address = create_chunk(&api, "pnr id mutable").await;
+        send_json(create(&api, "mutable", &name, json!({ "": record(&address) })), 201).await;
+        let zone_url = format!("http://v1.rest.api/pnr/{}", name);
+        send_json_error(api.put(&format!("{}/id", zone_url)).json(&id_record(&d0)), message).await;
+        send_json_error(api.patch(&zone_url).json(&json!({ "name": name, "records": { "id": id_record(&d0) } })), message).await;
+        send_json_error(api.put(&zone_url).json(&json!({ "name": name, "records": { "": id_record(&d0) } })), message).await;
+        assert_eq!(send_json(api.get(&zone_url), 200).await["records"].as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn id_records_need_the_first_document_of_an_identity() {
+        let api = api();
+        let not_a_document = create_chunk(&api, "not an identity document").await;
+        for address in ["ab", &"g".repeat(64), &not_a_document, &"ab".repeat(32)] {
+            send(create(&api, "immutable", &unique_name("pnr-id-invalid"), json!({ "": id_record(address) })), 400).await;
+        }
+        for invalid in [json!({ "record_type": "ID", "ttl": 60 }), json!({ "record_type": "ID", "ttl": 60, "address": "ab".repeat(32), "text": "hi" })] {
+            send(create(&api, "immutable", &unique_name("pnr-id-invalid"), json!({ "": invalid })), 400).await;
+        }
+    }
+}

@@ -339,9 +339,9 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         resolver_service_data.get_ref().clone(),
         ant_tp_config.clone()
     ));
-    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.get_ref().clone()));
     let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
 
     // MCP

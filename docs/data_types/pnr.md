@@ -65,6 +65,9 @@ sequenceDiagram
         AntTP->>AntTP: Serve Archive/File at Record Address
     else TXT Record
         AntTP->>AntTP: Serve Text of Record
+    else ID Record (immutable zone only)
+        AntTP->>Autonomi: Follow Identity Chain from D0 to Head
+        AntTP->>AntTP: Serve Head Document as JSON
     end
     AntTP-->>Client: Content
 ```
@@ -78,9 +81,9 @@ sequenceDiagram
 *   `PATCH v1.rest.api/pnr/{name}`: Add or replace records in a mutable zone.
 *   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
 *   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name.
-*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone.
+*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone. An `ID` record has its `identity` too, resolved to the head of its chain. `x-store-type: memory` or `disk` only looks up its pointers in the local cache.
 
-A record is either of the type `A`, with an `address`, or `TXT`, with a `text` that is stored in the zone. See [Records and Sub-names](../pnr.md#records-and-sub-names). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
+A record is of the type `A`, with an `address`, `TXT`, with a `text` that is stored in the zone, or `ID`, with the `address` of the first document of an identity, which only immutable zones can have. See [Records and Sub-names](../pnr.md#records-and-sub-names) and [ID Records](../pnr.md#id-records). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
 
 All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
 
@@ -91,16 +94,17 @@ All endpoints accept the `x-data-seed` header, which chooses the namespace of th
 ### MCP Tools
 *   `create_pnr_zone`: Registers a name with a mutable zone and a default record.
 *   `update_pnr_zone`: Replaces the default record of a zone.
+*   `create_immutable_pnr_zone`: Registers a name with an immutable zone and any records, including `ID` records.
 *   `update_pnr_record`: Adds or replaces a record in a zone.
 *   `get_pnr_zone`: Retrieves the zone for a name.
-*   `get_pnr_record`: Retrieves a single record of a zone.
+*   `get_pnr_record`: Retrieves a single record of a zone, with the `identity` of an `ID` record.
 
 ### gRPC API
 *   `CreatePnr`: Register a name (mutable, or immutable with `is_immutable`).
 *   `UpdatePnr`: Replace the records of a mutable zone.
 *   `UpdatePnrRecord`: Add or replace a record in a mutable zone.
 *   `GetPnr`: Retrieve the zone for a name.
-*   `GetPnrRecord`: Retrieve a single record of a zone.
+*   `GetPnrRecord`: Retrieve a single record of a zone, with the `identity` of an `ID` record.
 
 ## Ownership and Chains
 PNR names can be transferred between owners. Each transfer adds a final pointer to the chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.

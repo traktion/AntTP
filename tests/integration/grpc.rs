@@ -166,11 +166,11 @@ mod pnr {
         };
         client.update_pnr_record(update(record(String::new()))).await.unwrap();
         for (key, text) in [("", "hello"), ("empty", "")] {
-            let request = GetPnrRecordRequest { name: name.clone(), record: key.to_string(), data_seed: None };
+            let request = GetPnrRecordRequest { name: name.clone(), record: key.to_string(), data_seed: None, store_type: None };
             let fetched = client.get_pnr_record(request).await.unwrap().into_inner().pnr_record.unwrap();
             assert_eq!(fetched, record(text.to_string()));
         }
-        let missing = GetPnrRecordRequest { name: name.clone(), record: "missing".to_string(), data_seed: None };
+        let missing = GetPnrRecordRequest { name: name.clone(), record: "missing".to_string(), data_seed: None, store_type: None };
         assert_eq!(client.get_pnr_record(missing).await.unwrap_err().code(), tonic::Code::NotFound);
 
         // 1 was the X type
@@ -184,6 +184,27 @@ mod pnr {
         ] {
             assert_eq!(client.update_pnr_record(update(invalid.clone())).await.unwrap_err().code(), tonic::Code::InvalidArgument, "{:?}", invalid);
         }
+    }
+
+    #[tokio::test]
+    async fn id_records() {
+        let mut client = grpc_pnr_client(server()).await;
+        let (d0, _) = crate::identity::identity_of_its_own(&crate::api()).await;
+        let record = PnrRecord { address: Some(d0.clone()), record_type: PnrRecordType::Id.into(), ttl: 60, ..Default::default() };
+        let create = |name: &str, is_immutable: bool| CreatePnrRequest {
+            pnr_zone: Some(PnrZone { name: name.to_string(), records: [("".to_string(), record.clone())].into(), ..Default::default() }),
+            store_type: Some("memory".to_string()), is_immutable, ..Default::default()
+        };
+        let mutable = client.create_pnr(create(&unique_name("grpc-id"), false)).await.unwrap_err();
+        assert_eq!(mutable.code(), tonic::Code::InvalidArgument);
+
+        let name = unique_name("grpc-id");
+        client.create_pnr(create(&name, true)).await.unwrap();
+        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), data_seed: None, store_type: Some("memory".to_string()) };
+        let fetched = client.get_pnr_record(request).await.unwrap().into_inner();
+        assert_eq!(fetched.pnr_record.unwrap(), record);
+        let identity = fetched.identity.unwrap();
+        assert_eq!((identity.identity.as_ref(), identity.head.as_ref(), identity.key_status.as_str()), (Some(&d0), Some(&d0), "current"));
     }
 }
 

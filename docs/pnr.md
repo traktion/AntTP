@@ -28,7 +28,7 @@ An immutable zone skips the personal pointer:
 
 `Public Resolver Pointer (final) ⇒ PNR Zone (chunk)`
 
-The public pointer is frozen on the zone chunk, so the zone can never change. Each `A` record in an immutable zone must have an immutable XOR address (64-character hex string).
+The public pointer is frozen on the zone chunk, so the zone can never change. Each `A` or `ID` record in an immutable zone must have an immutable XOR address (64-character hex string). Only an immutable zone can have `ID` records (see [ID Records](#id-records)).
 
 ### Namespaces
 
@@ -102,6 +102,7 @@ With this zone, `mysite` resolves to the first address and `blog.mysite` to the 
 |---|---|---|
 | `A` | `address`: an archive, file or chunk, or another name | Serves what is at the address |
 | `TXT` | `text`: UTF-8 text, which can be empty | Serves the text, always as `text/plain` |
+| `ID` | `address`: the first document of an [identity](data_types/identity.md). Only in immutable zones | Serves the latest document of the identity, as JSON |
 
 A record with a missing or wrong field for its type, or with any other type, is refused with a `400`.
 
@@ -118,6 +119,35 @@ A `TXT` record stores a small text in the zone itself, so there is nothing else 
 Use `GET v1.rest.api/pnr/{name}/{record}` to read one record as JSON.
 
 > **Breaking change in 0.27.28:** the `X` record type was removed, as it did the same as `A`. AntTP can't read a zone with an `X` record any more. Replace all of its records with `PUT v1.rest.api/pnr/{name}`, using `A` instead. This is not possible for an immutable zone, nor for a zone in the `personal` namespace. Versions before 0.27.28 can't read a zone with a `TXT` record.
+
+#### ID Records
+
+An `ID` record gives an [identity](data_types/identity.md) a name, which is easier to share than its address. It holds the address of the identity's first document (D0), which never changes, and leads to the latest key, as it is resolved through the chain:
+
+```json
+{
+  "name": "alice",
+  "records": {
+    "": { "address": "<D0 address>", "record_type": "ID", "ttl": 60 },
+    "www": { "address": "<xor address>", "record_type": "A", "ttl": 60 }
+  }
+}
+```
+
+*   **Only in immutable zones.** A mutable zone is changed with the app seed, so whoever stole the seed could point the name to their own identity, and nothing in the chain could detect it. An `ID` record in an immutable zone can never change, not even by its owner. Creating, replacing or adding to a mutable zone with an `ID` record is refused with a `400`, and an `ID` record in a mutable zone, e.g. written by another client, is removed when the zone is read, and is not served.
+*   **Only the first document.** The address must be that of a first document (D0), so that the name leads to the whole chain. Anything else, e.g. a later document of the chain, a chunk that isn't an identity document, or an address that isn't found, is refused with a `400` before anything is paid for.
+*   **`GET v1.rest.api/pnr/{name}/{record}`** returns the record with its `identity`, resolved to the head of its chain, as `GET v1.rest.api/identity/{address}` does: `document`, `public_key` and `key_status` are those of the head. If a link of the chain is invalid, it has `"valid": false`, with the reason. If the first document can't be read, the record is returned without it. Getting a zone returns its `ID` records as they are stored, without following every chain.
+*   **`http://alice/`** serves the head of the chain, as JSON exactly as it is stored, so that the reader can check its address and signature themselves. It has the `claims` of the head, which may hold anything the signer wants to share publicly, e.g. a nickname, a website or contact details. The headers `x-identity`, `x-identity-head` and `x-identity-key-status` have the identity, the address of the head, and its key status, and the ETag is the address of the head. If a pointer can't be looked up while following the chain, the last document that could be reached is served, with `x-identity-key-status: unresolved`. If a link is invalid, a `409` is returned instead of a document.
+*   **Cached briefly.** The head changes when the identity is rotated, so it is never cached as immutable: it is cached for the `ttl` of the record, but for no longer than a `current` key is (10 times `--cached-mutable-ttl`, 50 seconds by default).
+*   An identity has no files, so a path under its name (e.g. `http://alice/page`) and `v1.rest.api/resolve/{name}` return a `404`. A name can have a site in another record, e.g. `www.alice`.
+*   Only the head is served through a name. Anyone checking an old signature already has the address of the document that made it.
+
+**What a name doesn't prove:**
+
+*   Names are first-come, first-served. Whoever registered the name first chose the identity, so a name is only as trustworthy as whatever told you it belongs to the signer.
+*   The record can never be changed. If the identity is abandoned, e.g. both of its seeds are lost, the name leads to it for good.
+
+Zones and archives refer to a signer by the address of a document, which needs no name: a name is for people to share and remember. Verifying a signature with a name (`x-signer-public-key`, or `POST v1.rest.api/crypto/verify/{public_key}`) is not supported: use the address of a document.
 
 Names ending in a common public suffix are split DNS-style, so `blog.mysite.com` is the `blog` record in the `mysite.com` zone.
 

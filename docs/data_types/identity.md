@@ -284,6 +284,10 @@ What it can't prevent:
 *   Claims are what the signer says about themselves. Nothing checks them.
 *   Documents and claims can never be deleted. Don't put personal details in claims unless they are meant to be public for good.
 
+## Names
+
+An identity can be given a name with an `ID` record in an immutable PNR zone, e.g. `alice`, which is easier to share than its address. `http://alice/` then serves the head of the chain, and `GET v1.rest.api/pnr/alice/{record}` resolves it. Only immutable zones can have them, so the name can never be redirected, not even by whoever holds the seed of the zone. See [ID Records](../pnr.md#id-records), and what a name doesn't prove.
+
 ## gRPC and MCP
 
 `IdentityService` (`proto/identity.proto`) provides `CreateIdentity`, `RotateIdentity`, `ResolveIdentity` and `GetAppIdentity`. The MCP tools are `create_identity`, `rotate_identity`, `resolve_identity` and `get_app_identity`. They take `store_type`, as `x-store-type` above.

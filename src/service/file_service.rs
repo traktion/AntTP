@@ -463,6 +463,7 @@ mod tests {
             archive: None,
             ttl: 0,
             text: None,
+            identity: None,
         };
 
         let result = service.get_data(&req, &resolved_address).await;

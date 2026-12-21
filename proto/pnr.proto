@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package pnr;
 
+import "identity.proto";
+
 service PnrService {
   rpc CreatePnr(CreatePnrRequest) returns (PnrResponse);
   rpc UpdatePnr(UpdatePnrRequest) returns (PnrResponse);
@@ -20,7 +22,7 @@ message PnrZone {
 }
 
 message PnrRecord {
-  // Only for an A record, which needs it.
+  // Only for an A or ID record, which needs it. For an ID record, the first document of an identity.
   optional string address = 2;
   PnrRecordType record_type = 3;
   uint64 ttl = 4;
@@ -35,6 +37,8 @@ enum PnrRecordType {
 
   A = 0;
   TXT = 2;
+  // The first document of an identity, which resolves to its latest key. Only in immutable zones.
+  ID = 3;
 }
 
 message CreatePnrRequest {
@@ -74,10 +78,15 @@ message GetPnrRecordRequest {
   string record = 2;
   // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
   optional string data_seed = 3;
+  // For an ID record: memory or disk only looks up the pointers of its identity in the local cache (default: network).
+  optional string store_type = 4;
 }
 
 message PnrRecordResponse {
   PnrRecord pnr_record = 1;
+  // For an ID record: its identity, resolved to the head of its chain, so document, public_key and
+  // key_status are those of the head. Not set if it could not be resolved.
+  optional identity.IdentityResponse identity = 2;
 }
 
 message PnrResponse {

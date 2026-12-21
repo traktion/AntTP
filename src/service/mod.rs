@@ -68,7 +68,7 @@ pub fn validate_immutable_address(address: &str) -> Result<(), ChunkError> {
 /// An `A` record of an immutable zone needs an immutable address. A `TXT` record has no address.
 pub fn validate_immutable_record(record: &PnrRecord) -> Result<(), CreateError> {
     match record.content() {
-        Ok(PnrRecordContent::Address(address)) => validate_immutable_address(address).map_err(|e| CreateError::InvalidData(e.to_string())),
+        Ok(PnrRecordContent::Address(address) | PnrRecordContent::Identity(address)) => validate_immutable_address(address).map_err(|e| CreateError::InvalidData(e.to_string())),
         Ok(PnrRecordContent::Text(_)) => Ok(()),
         Err(e) => Err(CreateError::InvalidData(e.to_string())),
     }

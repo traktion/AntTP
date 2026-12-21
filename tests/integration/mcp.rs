@@ -114,6 +114,23 @@ async fn pnr_tools_take_an_optional_data_seed() {
 }
 
 #[tokio::test]
+async fn pnr_tools_take_id_records_in_immutable_zones() {
+    let mcp = mcp_client(server()).await;
+    let (d0, _) = crate::identity::identity_of_its_own(&crate::api()).await;
+    let name = unique_name("mcp-id");
+    let id = json!({ "address": d0, "record_type": "ID" });
+    let created = call_tool(&mcp, "create_immutable_pnr_zone", json!({ "name": name, "records": { "": id }, "store_type": "memory" })).await.unwrap();
+    assert_eq!(created["records"][""], json!({ "address": d0, "record_type": "ID", "ttl": 60 }));
+    assert!(created["personal_address"].is_null());
+
+    let fetched = call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": "", "store_type": "memory" })).await.unwrap();
+    assert_eq!((&fetched["identity"]["head"], &fetched["identity"]["key_status"]), (&json!(d0), &json!("current")));
+    // never in a mutable zone
+    let update = json!({ "name": name, "record": "id", "address": d0, "record_type": "ID", "ttl": 60, "store_type": "memory" });
+    assert!(call_tool(&mcp, "update_pnr_record", update).await.is_err());
+}
+
+#[tokio::test]
 async fn pnr_tools_take_text_records() {
     let mcp = mcp_client(server()).await;
     let name = unique_name("mcp-text");

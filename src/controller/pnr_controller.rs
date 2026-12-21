@@ -199,9 +199,11 @@ pub async fn put_pnr_record(
         ("record", description = "PNR record key"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
+        ("x-store-type", Header, description = "For an ID record: memory or disk only looks up the pointers of its identity in the local cache (default: network)",
+        example = "network"),
     ),
     responses(
-        (status = OK, description = "PNR record retrieved successfully", body = PnrRecord),
+        (status = OK, description = "PNR record retrieved successfully. An ID record has its identity too, resolved to the head of its chain, unless it could not be resolved", body = PnrRecord),
         (status = BAD_REQUEST, description = "x-data-seed was invalid"),
         (status = NOT_FOUND, description = "PNR zone or record not found")
     ),
@@ -215,6 +217,6 @@ pub async fn get_pnr_record(
 
     debug!("Getting PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?).await?
+        pnr_service.get_pnr_record(name, record_key, get_store_type(&request), pnr_data_seed(&request)?).await?
     ))
 }

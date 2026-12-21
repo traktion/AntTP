@@ -216,6 +216,8 @@ impl PnrService {
     /// address of an identity document, that the zone must be signed by.
     pub async fn get_pnr(&self, name: String, data_seed: DataSeed, store_type: StoreType, expected_signer: Option<String>) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
+        // an empty signer is no signer, as for a missing header
+        let expected_signer = expected_signer.map(|signer| signer.trim().to_string()).filter(|signer| !signer.is_empty());
         let (chain, zone) = self.read_named_zone(&name, data_seed).await?;
         let signature = match &zone.signature {
             Some(signature) => Some(self.verify_zone(signature, &chain.resolver_address, store_type, expected_signer.as_deref()).await),

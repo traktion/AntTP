@@ -2,6 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
 use log::debug;
 use crate::controller::{get_store_type, pnr_data_seed};
+use crate::error::CreateError;
 use crate::error::pointer_error::PointerError;
 use crate::model::pnr::{PnrZone, PnrRecord, PnrZoneRecord};
 use crate::service::pnr_service::PnrService;
@@ -162,7 +163,7 @@ pub async fn patch_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer and verification result in `signature`", body = PnrZone),
-        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
         (status = NOT_FOUND, description = "PNR zone not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
@@ -176,7 +177,7 @@ pub async fn get_pnr(
 
     debug!("Getting PNR zone");
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr(name, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)).await?
+        pnr_service.get_pnr(name, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
     ))
 }
 
@@ -232,7 +233,7 @@ pub async fn put_pnr_record(
     ),
     responses(
         (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone", body = PnrZoneRecord),
-        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
         (status = NOT_FOUND, description = "PNR zone or record not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
@@ -246,11 +247,43 @@ pub async fn get_pnr_record(
 
     debug!("Getting PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)).await?
+        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
     ))
 }
 
 /// The public key or identity document address that a signed zone must be signed by.
-fn signer_header(request: &HttpRequest) -> Option<String> {
-    request.headers().get("x-signer-public-key").and_then(|header| header.to_str().ok()).map(str::to_string)
+/// An empty header is treated as absent; a header that can't be read is refused, rather than
+/// skipping the check of who signed the zone.
+fn signer_header(request: &HttpRequest) -> Result<Option<String>, CreateError> {
+    let Some(header) = request.headers().get("x-signer-public-key") else {
+        return Ok(None);
+    };
+    let signer = header.to_str()
+        .map_err(|_| CreateError::InvalidData("x-signer-public-key must be a public key or an address, in hex".to_string()))?
+        .trim();
+    Ok((!signer.is_empty()).then(|| signer.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::http::header::HeaderValue;
+    use actix_web::test::TestRequest;
+
+    fn signer_of(value: HeaderValue) -> Result<Option<String>, CreateError> {
+        signer_header(&TestRequest::default().insert_header(("x-signer-public-key", value)).to_http_request())
+    }
+
+    #[test]
+    fn test_signer_header() {
+        assert_eq!(signer_header(&TestRequest::default().to_http_request()).unwrap(), None);
+        assert_eq!(signer_of(HeaderValue::from_static(" abcd ")).unwrap(), Some("abcd".to_string()));
+        assert_eq!(signer_of(HeaderValue::from_static("  ")).unwrap(), None);
+    }
+
+    #[test]
+    fn test_unreadable_signer_header_is_refused_not_ignored() {
+        let error = signer_of(HeaderValue::from_bytes(b"abcd\xff").unwrap()).unwrap_err();
+        assert!(matches!(error, CreateError::InvalidData(_)));
+    }
 }

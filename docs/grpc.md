@@ -30,7 +30,9 @@ Write responses carry `command_ids`, the IDs of the commands queued to send the 
 `GetCommands` returns a page of commands, with the same limits and filters as [REST](rest.md#listing-commands), and `GetQueues` [lists the queues](rest.md#listing-queues). A filter for an unspecified value returns `INVALID_ARGUMENT`.
 
 ### Signatures
-`CryptoService` (`proto/crypto.proto`) provides `Sign`, `Verify` and `GetPublicKey`, as in the [REST API](rest.md#signatures). `GetPublicKey` returns `NOT_FOUND` if no app private seed is configured.
+`CryptoService` (`proto/crypto.proto`) provides `Sign`, `Verify` and `GetPublicKey`, as in the [REST API](rest.md#signatures). `GetPublicKey` returns `NOT_FOUND` if no app private seed is configured. `Verify` takes the address of an identity document as `public_key` too, and then returns `pending`, `key_status`, `identity` and `head` with each item.
+
+`IdentityService` (`proto/identity.proto`) provides `CreateIdentity`, `RotateIdentity`, `ResolveIdentity` and `GetAppIdentity`, as in [Identity Documents](data_types/identity.md).
 
 ### Disabling gRPC
 If you do not require gRPC functionality, it can be disabled using the `--grpc-disabled` flag when starting AntTP.

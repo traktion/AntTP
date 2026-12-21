@@ -12,6 +12,10 @@ MCP and gRPC endpoints at the protocol level. They replace the former Postman/Ne
   - a cache directory (which also holds the queue directory) under `target/tmp`, wiped before each run
   - a random app private seed, so pointer and PNR names never clash with earlier runs
 
+  A test that needs a server of its own, e.g. with an app key of its own to rotate an identity to,
+  starts one with `start_server`, under a name of its own. Give it `--app-private-seed` to choose
+  its app key.
+
   It also provides `Api`, an HTTP client that sends the `x-store-type` header with every request,
   an MCP client (from `rmcp`) and a gRPC client (generated from `proto/`).
 - `integration/`: integration tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,

@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package identity;
+
+// Identity documents hold a signer's public key at an address, and can be rotated to a new key.
+service IdentityService {
+  // Creates an identity: a first document holding the app key, which commits to the next key.
+  // Only use a fresh app seed: never the next seed of an existing identity, which is rotated to
+  // with RotateIdentity. Creating with it would take the pointer the rotation needs, and break
+  // that identity's chain for good.
+  rpc CreateIdentity(CreateIdentityRequest) returns (IdentityResponse);
+  // Rotates an identity to the app key, which must be the next key of its head.
+  rpc RotateIdentity(RotateIdentityRequest) returns (IdentityResponse);
+  // Follows the chain of a document to its identity and head, and checks every link.
+  rpc ResolveIdentity(ResolveIdentityRequest) returns (IdentityResponse);
+  // The identity document of the app key, found from the pointer at its own address.
+  rpc GetAppIdentity(GetAppIdentityRequest) returns (IdentityResponse);
+}
+
+message CreateIdentityRequest {
+  // the next key, as an ML-DSA-65 public key as hex, or as its seed. Send one of them
+  optional string next_public_key = 1;
+  // only its public key is used: it is not stored
+  optional string next_seed = 2;
+  // what to share, by key, e.g. nickname = alice, email = alice@example.com or website = anttp://alice.
+  // It is public and can never be deleted
+  map<string, string> claims = 3;
+  // memory, disk or network (default)
+  optional string store_type = 4;
+}
+
+message RotateIdentityRequest {
+  // the identity, or any document of its chain
+  string address = 1;
+  optional string next_public_key = 2;
+  optional string next_seed = 3;
+  map<string, string> claims = 4;
+  // earlier documents of the chain whose keys must no longer be trusted
+  repeated string compromised = 5;
+  optional string store_type = 6;
+}
+
+message ResolveIdentityRequest {
+  // the identity, or any document of its chain
+  string address = 1;
+  // memory or disk only looks up pointers in the local cache (default: network)
+  optional string store_type = 2;
+}
+
+message GetAppIdentityRequest {
+  optional string store_type = 1;
+}
+
+message IdentityResponse {
+  // the first document of the chain, if it was followed back to it
+  optional string identity = 1;
+  // the requested document
+  string document = 2;
+  // the newest document of the chain, as far as it was followed
+  optional string head = 3;
+  // current, superseded, compromised or unresolved
+  string key_status = 4;
+  // every link that was followed is valid
+  bool valid = 5;
+  optional string invalid_reason = 6;
+  // the documents from the identity to the head, as far as they were followed
+  repeated string chain = 7;
+  // of the requested document
+  string public_key = 8;
+  string next_key_digest = 9;
+  optional string previous = 10;
+  repeated string compromised = 11;
+  map<string, string> claims = 12;
+  // the commands queued to write it to the network
+  repeated string command_ids = 13;
+}

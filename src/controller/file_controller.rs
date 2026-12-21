@@ -29,7 +29,9 @@ use crate::service::header_builder::HeaderBuilder;
 #[double]
 use crate::service::resolver_service::ResolverService;
 use crate::service::resolver_service::ResolvedAddress;
-use crate::service::crypto_service::CryptoService;
+use crate::controller::get_store_type;
+use crate::service::crypto_service::{Crypto, Verified};
+use crate::service::identity_service::IdentityService;
 #[double]
 use crate::service::public_data_service::PublicDataService;
 
@@ -41,10 +43,10 @@ pub async fn get_public_data(
     streaming_client_data: Data<StreamingClient>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
-    crypto_service_data: Data<CryptoService>,
+    identity_service_data: Data<IdentityService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, crypto_service_data, true).await
+                      conn, ant_tp_config_data, identity_service_data, true).await
 }
 
 pub async fn head_public_data(
@@ -55,10 +57,10 @@ pub async fn head_public_data(
     streaming_client_data: Data<StreamingClient>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
-    crypto_service_data: Data<CryptoService>,
+    identity_service_data: Data<IdentityService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, crypto_service_data, false).await
+                      conn, ant_tp_config_data, identity_service_data, false).await
 }
 
 async fn fetch_public_data(
@@ -69,13 +71,13 @@ async fn fetch_public_data(
     streaming_client_data: Data<StreamingClient>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
-    crypto_service_data: Data<CryptoService>,
+    identity_service_data: Data<IdentityService>,
     has_body: bool,
 ) -> Result<HttpResponse, ChunkError> {
     let ant_tp_config = ant_tp_config_data.get_ref().clone();
     let caching_client = caching_client_data.get_ref().clone();
     let streaming_client = streaming_client_data.get_ref().clone();
-    let crypto_service = crypto_service_data.get_ref().clone();
+    let identity_service = identity_service_data.get_ref().clone();
     let resolver_service = resolver_service_data.get_ref().clone();
 
     // reserved hosts are routed to AntTP's services first, but must never be looked up as names
@@ -109,7 +111,7 @@ async fn fetch_public_data(
 
                 match archive_info.action {
                     ArchiveAction::Data => {
-                        let signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &crypto_service);
+                        let signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &identity_service).await;
                         get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
@@ -120,7 +122,7 @@ async fn fetch_public_data(
                 debug!("Retrieving file from XOR [{}]", hex::encode(resolved_address.xor_name));
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
-                let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, &crypto_service);
+                let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, &identity_service).await;
                 get_data_xor(&request, &resolved_address, &header_builder, file_service, signature).await
             }
         },
@@ -132,14 +134,15 @@ async fn fetch_public_data(
 struct DataSignature {
     /// Signature from the index of the archive
     indexed: Option<String>,
-    /// `None` if there was nothing to verify
-    verified: Option<bool>,
+    /// `None` if there was nothing to verify. With an identity, it has its key status too
+    verified: Option<Crypto>,
 }
 
 impl DataSignature {
-    /// Verifies the signature in the request, or else the one in the index of the archive. The signed
-    /// address is that of the content: for a file in an archive, it is not the address of the archive.
-    fn verify(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<String>, crypto_service: &CryptoService) -> Self {
+    /// Verifies the signature in the request, or else the one in the index of the archive, with the
+    /// public key or identity document address in `x-signer-public-key`. The signed address is that
+    /// of the content: for a file in an archive, it is not the address of the archive.
+    async fn verify(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<String>, identity_service: &IdentityService) -> Self {
         let signature_hex = match request.headers().get("x-data-signature") {
             Some(data_signature_header) => data_signature_header.to_str().ok(),
             None => indexed.as_deref(),
@@ -147,7 +150,7 @@ impl DataSignature {
         let public_key_hex = request.headers().get("x-signer-public-key").and_then(|header| header.to_str().ok());
         let verified = match (public_key_hex, signature_hex, signed_address) {
             (Some(public_key_hex), Some(signature_hex), Some(signed_address)) =>
-                Some(crypto_service.verify(public_key_hex, signature_hex, &hex::encode(signed_address))),
+                Some(identity_service.verify(public_key_hex, signature_hex, &hex::encode(signed_address), get_store_type(request)).await),
             _ => None,
         };
         DataSignature { indexed, verified }
@@ -252,7 +255,13 @@ fn build_data_response(chunk_receiver: DataStream, range_props: &RangeProps, res
         builder
     };
     if let Some(verified) = signature.verified {
-        builder.insert_header(("x-data-signature-verified", verified.to_string()));
+        builder.insert_header(("x-data-signature-verified", verified.verified.unwrap_or(Verified::False).to_string()));
+        if let Some(identity) = verified.identity {
+            builder.insert_header(("x-signer-identity", identity));
+        }
+        if let Some(key_status) = verified.key_status {
+            builder.insert_header(("x-signer-key-status", key_status.to_string()));
+        }
     }
     if let Some(indexed) = signature.indexed {
         builder.insert_header(("x-data-signature", indexed));
@@ -301,8 +310,10 @@ mod tests {
     }
 
     fn verify(request: HttpRequest, signed_address: Option<&XorName>, indexed: Option<&str>) -> Option<bool> {
-        let crypto_service = CryptoService::new(AntTpConfig::parse_from(&["anttp"]));
-        DataSignature::verify(&request, signed_address, indexed.map(|signature| signature.to_string()), &crypto_service).verified
+        let identity_service = IdentityService::without_lookups(AntTpConfig::parse_from(&["anttp"]));
+        let signature = futures_util::FutureExt::now_or_never(
+            DataSignature::verify(&request, signed_address, indexed.map(|signature| signature.to_string()), &identity_service)).unwrap();
+        signature.verified.map(|crypto| crypto.verified == Some(Verified::True))
     }
 
     #[test]

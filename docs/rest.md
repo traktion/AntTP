@@ -34,6 +34,7 @@ The REST API supports all primary Autonomi data types:
 *   **Files:** `/file`
 *   **Pointers:** `/pointer`
 *   **Archives:** `/archive` and `/multipart/archive` (see [Archives](data_types/archives.md))
+*   **Identities:** `/identity` (see [Identity Documents](data_types/identity.md))
 
 ### Custom Storage Header (`x-store-type`)
 Developers can use the `x-store-type` header to control where data is stored. It accepts `memory`, `disk` or `network`:
@@ -162,6 +163,8 @@ Data can be signed with the app key (derived from `--app-private-seed`), so that
 *   `POST http://v1.rest.api/crypto/verify/{public_key}` checks a signature of each data item. `verified` is `false` if the key or signature is not valid.
 
 To check a signature while getting a public data file, send the signer's public key as `x-signer-public-key` and the signature of the file's address as `x-data-signature`. The response then has `x-data-signature-verified`, which is `true` or `false`.
+
+Instead of a public key, both take the address of an [identity document](data_types/identity.md), which holds the signer's key and can be rotated. The key and its chain are checked too: `verified` (and `x-data-signature-verified`) can then also be `pending`, when the status of the key could not be found, and the response has `key_status`, `identity` and `head` (`x-signer-key-status` and `x-signer-identity` on files). Identities are created, rotated and resolved with `/identity` (see [Identity Documents](data_types/identity.md)).
 
 Files in an [archive](archive.md#the-index) are signed when AntTP creates it, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`. AntTP does not check that the file's content matches its `xorname`, so `true` shows that the signer signed that `xorname`, not that the archive can be trusted. To be sure of the content, compare its hash with the `xorname` too.
 

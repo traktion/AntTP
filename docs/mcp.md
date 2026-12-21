@@ -46,7 +46,9 @@ Tools that write return `command_ids`, the IDs of the commands queued to send th
 
 `get_commands` returns a page of commands (100 by default), with the same limits and filters as [REST](rest.md#listing-commands). Filters that take several values are arrays, e.g. `{"state": ["FAILED", "ABORTED"]}`. `get_queues` [lists the queues](rest.md#listing-queues).
 
-`create_signatures`, `verify_signatures` and `get_public_key` sign data and check signatures, as in the [REST API](rest.md#signatures).
+`create_signatures`, `verify_signatures` and `get_public_key` sign data and check signatures, as in the [REST API](rest.md#signatures). `verify_signatures` takes the address of an identity document as `public_key` too.
+
+`create_identity`, `rotate_identity`, `resolve_identity` and `get_app_identity` manage [identity documents](data_types/identity.md).
 
 For more information on the Model Context Protocol, visit [modelcontextprotocol.io](https://modelcontextprotocol.io/).
 

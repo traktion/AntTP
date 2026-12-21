@@ -1,8 +1,9 @@
 //! Test harness that runs AntTP (as a library) in the background on free local ports, so that
 //! the REST, MCP and gRPC endpoints can be tested at the protocol level.
 //!
-//! One server is started per test binary (AntTP keeps its server handles in process-wide
-//! statics) and shared by all tests in that binary. It runs on its own thread and actix system,
+//! One server is shared by all tests in a test binary. A test that needs a server of its own, e.g.
+//! with an app key of its own, starts one with [`start_server`]. Servers run until the test binary
+//! exits. It runs on its own thread and actix system,
 //! so it outlives the runtime of any single test. The cache directory is wiped before the
 //! server starts, so every run begins with an empty cache.
 #![allow(dead_code)]
@@ -25,6 +26,8 @@ use anttp::grpc::command_handler::command_proto::command_service_client::Command
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::crypto_handler::crypto_proto::crypto_service_client::CryptoServiceClient;
 #[cfg(not(grpc_disabled))]
+use anttp::grpc::identity_handler::identity_proto::identity_service_client::IdentityServiceClient;
+#[cfg(not(grpc_disabled))]
 use anttp::grpc::pointer_handler::pointer_proto::pointer_service_client::PointerServiceClient;
 #[cfg(not(grpc_disabled))]
 use anttp::grpc::pnr_handler::pnr_proto::pnr_service_client::PnrServiceClient;
@@ -43,7 +46,8 @@ static SERVER: OnceLock<TestServer> = OnceLock::new();
 pub struct ServerOptions {
     /// Name for the cache directory, unique per test binary.
     pub name: &'static str,
-    /// Extra command line arguments, e.g. a wallet key for network tests.
+    /// Extra command line arguments, e.g. a wallet key for network tests. Without an
+    /// `--app-private-seed`, a random one is used.
     pub extra_args: Vec<String>,
 }
 
@@ -52,7 +56,8 @@ pub fn server(options: impl FnOnce() -> ServerOptions) -> &'static TestServer {
     SERVER.get_or_init(|| start_server(options()))
 }
 
-fn start_server(options: ServerOptions) -> TestServer {
+/// Starts a server of its own, which is not shared. Its name must be unique in the test binary.
+pub fn start_server(options: ServerOptions) -> TestServer {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let listen_address = free_local_address();
@@ -71,9 +76,11 @@ fn start_server(options: ServerOptions) -> TestServer {
         "--immutable-disk-cache-size".into(), "64".into(),
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)
         "--immutable-memory-cache-size".into(), "4096".into(),
-        // random per run, so pointer/PNR names never clash with earlier runs
-        "--app-private-seed".into(), format!("anttp-integration-tests-{}", uuid::Uuid::new_v4()),
     ];
+    if !options.extra_args.iter().any(|arg| arg == "--app-private-seed") {
+        // random per run, so pointer/PNR names never clash with earlier runs
+        args.extend(["--app-private-seed".into(), format!("anttp-integration-tests-{}", uuid::Uuid::new_v4())]);
+    }
     args.extend(options.extra_args);
     let config = AntTpConfig::try_parse_from(args).expect("invalid test server config");
 
@@ -160,6 +167,12 @@ pub async fn grpc_command_client(server: &TestServer) -> CommandServiceClient<to
 #[cfg(not(grpc_disabled))]
 pub async fn grpc_crypto_client(server: &TestServer) -> CryptoServiceClient<tonic::transport::Channel> {
     CryptoServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
+}
+
+/// gRPC client for the identity service.
+#[cfg(not(grpc_disabled))]
+pub async fn grpc_identity_client(server: &TestServer) -> IdentityServiceClient<tonic::transport::Channel> {
+    IdentityServiceClient::connect(server.grpc_url.clone()).await.expect("failed to connect to the gRPC listener")
 }
 
 /// gRPC client for the pointer service.

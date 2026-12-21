@@ -70,7 +70,8 @@ use crate::service::bookmark_resolver::BookmarkResolver;*/
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
-use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey};
+use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
+use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
@@ -99,10 +100,15 @@ use crate::grpc::public_data_handler::{PublicDataHandler, PublicServiceServer};
 use crate::grpc::resolver_handler::{ResolverHandler, ResolverServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
-
-static ACTIX_SERVER_HANDLE: Lazy<Mutex<Option<ServerHandle>>> = Lazy::new(|| Mutex::new(None));
 #[cfg(not(grpc_disabled))]
-static TONIC_SERVER_SHUTDOWN_TX: Lazy<Mutex<Option<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(None));
+use crate::grpc::identity_handler::{IdentityHandler, IdentityServiceServer};
+
+/// Handles of the servers started in this process, for `stop_server`. A list, as a process can run
+/// more than one server, e.g. in tests.
+static ACTIX_SERVER_HANDLES: Lazy<Mutex<Vec<ServerHandle>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// Dropping a sender stops its gRPC server, so each is kept until `stop_server`.
+#[cfg(not(grpc_disabled))]
+static TONIC_SERVER_SHUTDOWN_TXS: Lazy<Mutex<Vec<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
@@ -146,11 +152,16 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         crypto_controller::get_public_key,
         crypto_controller::post_verify,
         crypto_controller::post_sign,
+        identity_controller::post_identity,
+        identity_controller::put_identity,
+        identity_controller::get_identity,
+        identity_controller::get_app_identity,
         /*crypto_controller::post_encrypt,
         crypto_controller::post_decrypt*/
     ),
     components(
-        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey,
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey, Verified,
+            Identity, IdentityRequest, KeyStatus,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
@@ -179,6 +190,8 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/crypto/public_key", web::get().to(crypto_controller::get_public_key))
         .route("/crypto/verify/{public_key}", web::post().to(crypto_controller::post_verify))
         .route("/crypto/sign", web::post().to(crypto_controller::post_sign))
+        .route("/identity", web::get().to(identity_controller::get_app_identity))
+        .route("/identity/{address}", web::get().to(identity_controller::get_identity))
         //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
@@ -190,6 +203,8 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         .route("/binary/chunk", web::post().to(chunk_controller::post_chunk_binary))
         .route("/pointer", web::post().to(pointer_controller::post_pointer))
         .route("/pointer/{address}", web::put().to(pointer_controller::put_pointer))
+        .route("/identity", web::post().to(identity_controller::post_identity))
+        .route("/identity/{address}", web::put().to(identity_controller::put_identity))
         .route("/multipart/archive", web::post().to(archive_controller::post_archive_root))
         .route("/multipart/archive/{path:.*}", web::post().to(archive_controller::post_archive))
         .route("/multipart/archive/{address}", web::put().to(archive_controller::put_archive_root))
@@ -325,6 +340,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     ));
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
+    let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -335,7 +351,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         pointer_service_data.clone(),
         archive_service_data.clone(),
         resolver_service_data.clone(),
-        crypto_service_data.clone()
+        crypto_service_data.clone(),
+        identity_service_data.clone(),
     );
     let mcp_tool_service = StreamableHttpService::builder()
         .service_factory(Arc::new(move || { Ok(mcp_tool.clone()) }))
@@ -354,13 +371,11 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let public_data_handler = PublicDataHandler::new(public_data_service_data.clone());
         let archive_handler = ArchiveHandler::new(archive_service_data.clone());
         let resolver_handler = ResolverHandler::new(resolver_service_data.clone());
-        let crypto_handler = CryptoHandler::new(crypto_service_data.clone());
+        let crypto_handler = CryptoHandler::new(crypto_service_data.clone(), identity_service_data.clone());
+        let identity_handler = IdentityHandler::new(identity_service_data.clone());
 
         let (tx, rx) = oneshot::channel::<()>();
-        {
-            let mut guard = TONIC_SERVER_SHUTDOWN_TX.lock().await;
-            *guard = Some(tx);
-        }
+        TONIC_SERVER_SHUTDOWN_TXS.lock().await.push(tx);
 
         info!("Starting Tonic (gRPC) listener on port {}", grpc_listen_address);
         tokio::task::spawn(async move {
@@ -373,6 +388,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                 .add_service(ArchiveServiceServer::new(archive_handler))
                 .add_service(ResolverServiceServer::new(resolver_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
+                .add_service(IdentityServiceServer::new(identity_handler))
                 .serve_with_shutdown(grpc_listen_address, async {
                     rx.await.ok();
                 })
@@ -448,6 +464,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
             .app_data(chunk_service_data.clone())
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
+            .app_data(identity_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())
             .app_data(resolver_service_data.clone())
@@ -469,8 +486,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         .bind_rustls_0_23(https_listen_address, rustls_config())?
         .run();
 
-    let mut guard = ACTIX_SERVER_HANDLE.lock().await;
-    *guard = Some(actix_server.handle());
+    // not held while the server runs, or stop_server could never take it
+    ACTIX_SERVER_HANDLES.lock().await.push(actix_server.handle());
 
     info!("Starting Actix (HTTP) listener");
     actix_server.await
@@ -590,29 +607,25 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     }
 }
 
+/// Stops every server started in this process.
 pub async fn stop_server() -> Result<(), String> {
-    let actix_handle_opt = {
-        let mut guard = ACTIX_SERVER_HANDLE.lock().await;
-        guard.take()
-    };
+    let actix_handles: Vec<ServerHandle> = ACTIX_SERVER_HANDLES.lock().await.drain(..).collect();
 
     #[cfg(not(grpc_disabled))]
-    {
-        let mut guard = TONIC_SERVER_SHUTDOWN_TX.lock().await;
-        if let Some(tx) = guard.take() {
-            info!("Stopping gRPC server...");
-            let _ = tx.send(());
-        }
+    for tx in TONIC_SERVER_SHUTDOWN_TXS.lock().await.drain(..) {
+        info!("Stopping gRPC server...");
+        let _ = tx.send(());
     }
 
-    if let Some(handle) = actix_handle_opt {
+    if actix_handles.is_empty() {
+        return Err("Actix server handle not found or already stopped".to_string());
+    }
+    for handle in actix_handles {
         info!("Stopping Actix server gracefully...");
         handle.stop(true).await;
         info!("Actix server stopped");
-        Ok(())
-    } else {
-        Err("Actix server handle not found or already stopped".to_string())
     }
+    Ok(())
 }
 
 fn rustls_config() -> rustls::ServerConfig {

@@ -1,8 +1,12 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
 use std::collections::HashMap;
 use crate::error::crypto_error::CryptoError;
+use crate::controller::get_store_type;
 use crate::service::crypto_service::{CryptoService, Crypto, PublicKey};
+use crate::service::identity_service::IdentityService;
+#[cfg(test)]
+use crate::service::crypto_service::Verified;
 
 #[utoipa::path(
     get,
@@ -20,7 +24,9 @@ pub async fn get_public_key(crypto_service: Data<CryptoService>) -> Result<HttpR
     post,
     path = "/crypto/verify/{public_key}",
     params(
-        ("public_key" = String, Path, description = "ML-DSA-65 public key as hex string (3,904 characters)"),
+        ("public_key" = String, Path, description = "ML-DSA-65 public key as hex string (3,904 characters), or the address of an identity document (64 characters), whose key and chain are checked as well"),
+        ("x-store-type", Header, description = "memory or disk only looks up the pointers of an identity in the local cache (default: network)",
+        example = "network"),
     ),
     request_body(
         content = HashMap<String, Crypto>,
@@ -32,16 +38,18 @@ pub async fn get_public_key(crypto_service: Data<CryptoService>) -> Result<HttpR
         })
     ),
     responses(
-        (status = OK, description = "Verification results", body = HashMap<String, Crypto>),
+        (status = OK, description = "Verification results. With an identity, verified is true only if the signature and the chain are valid and the key is current or superseded, \
+            and pending if its key status is unresolved. key_status, identity and head are set too", body = HashMap<String, Crypto>),
     )
 )]
 pub async fn post_verify(
     path: web::Path<String>,
-    crypto_service: Data<CryptoService>,
+    identity_service: Data<IdentityService>,
     data_map: web::Json<HashMap<String, Crypto>>,
+    request: HttpRequest,
 ) -> HttpResponse {
     let public_key = path.into_inner();
-    let result = crypto_service.verify_map(public_key, data_map.into_inner());
+    let result = identity_service.verify_map(public_key, data_map.into_inner(), get_store_type(&request)).await;
     HttpResponse::Ok().json(result)
 }
 
@@ -134,9 +142,11 @@ mod tests {
     #[actix_web::test]
     async fn test_post_sign_then_post_verify_success() {
         let data_hex = hex::encode(b"hello world");
+        let identity_service = Data::new(IdentityService::without_lookups(AntTpConfig::parse_from(["anttp"])));
         let app = test::init_service(
             App::new()
                 .app_data(create_crypto_service(&["--app-private-seed", "my long private app seed"]))
+                .app_data(identity_service)
                 .route("/crypto/public_key", web::get().to(get_public_key))
                 .route("/crypto/sign", web::post().to(post_sign))
                 .route("/crypto/verify/{public_key}", web::post().to(post_verify))
@@ -145,10 +155,10 @@ mod tests {
         let req = test::TestRequest::get().uri("/crypto/public_key").to_request();
         let public_key: PublicKey = test::call_and_read_body_json(&app, req).await;
 
-        let data_map = HashMap::from([(data_hex.clone(), Crypto { signature: None, verified: None })]);
+        let data_map = HashMap::from([(data_hex.clone(), Crypto::new(None))]);
         let req = test::TestRequest::post().uri("/crypto/sign").set_json(&data_map).to_request();
         let mut signed: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
-        assert_eq!(signed[&data_hex].verified, Some(true));
+        assert_eq!(signed[&data_hex].verified, Some(Verified::True));
         assert!(signed[&data_hex].signature.is_some());
 
         signed.get_mut(&data_hex).unwrap().verified = None;
@@ -157,7 +167,7 @@ mod tests {
             .set_json(&signed)
             .to_request();
         let verified: HashMap<String, Crypto> = test::call_and_read_body_json(&app, req).await;
-        assert_eq!(verified[&data_hex].verified, Some(true));
+        assert_eq!(verified[&data_hex].verified, Some(Verified::True));
     }
 
     #[actix_web::test]

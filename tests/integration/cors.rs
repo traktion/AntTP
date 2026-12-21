@@ -44,7 +44,7 @@ async fn suffix_range_is_preflighted_then_read_from_any_origin() {
     assert_eq!(allowed_origin(&response), Some(OTHER_ORIGIN));
     assert_eq!(header(&response, "access-control-allow-credentials"), None);
     let exposed = header_list(&response, "access-control-expose-headers");
-    for name in ["content-range", "accept-ranges", "content-length", "etag", "x-data-signature", "x-data-signature-verified"] {
+    for name in ["content-range", "accept-ranges", "content-length", "etag", "x-data-signature", "x-data-signature-verified", "x-signer-identity", "x-signer-key-status"] {
         assert!(exposed.contains(&name.to_string()), "{} is not in {:?}", name, exposed);
     }
     assert_eq!(response.bytes().await.unwrap().as_ref(), &CONTENT.as_bytes()[CONTENT.len() - 6..]);

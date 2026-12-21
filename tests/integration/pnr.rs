@@ -369,7 +369,10 @@ mod text_records {
             }
             send(api.get(&format!("{}/missing", zone_url(&name))), 404).await;
         }
-        send(api.get(&format!("{}/note", zone_url(&unique_name("pnr-no-zone")))), 404).await;
+        // a name is looked up on the network: not found if it answers, or 502 if it can't be
+        // reached (e.g. in CI), as an unreachable network doesn't show there is no zone
+        let status = api.get(&format!("{}/note", zone_url(&unique_name("pnr-no-zone")))).send().await.unwrap().status().as_u16();
+        assert!(status == 404 || status == 502, "expected 404 or 502, got {}", status);
     }
 
     #[tokio::test]

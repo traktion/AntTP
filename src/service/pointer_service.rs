@@ -139,19 +139,45 @@ impl PointerService {
 
     pub async fn get_pointer(&self, address: String, data_seed: DataSeed) -> Result<Pointer, PointerError> {
         let pointer_address = self.resolve_address(address, data_seed).await?;
+        self.get_pointer_at(&pointer_address).await
+    }
 
+    /// Gets the pointer at an address. A pointer the network doesn't have is `RecordNotFound`, and
+    /// a failure to look it up is another error.
+    pub async fn get_pointer_at(&self, pointer_address: &XorName) -> Result<Pointer, PointerError> {
         info!("Get pointer with resolved_address [{}]", hex::encode(pointer_address));
-        let record = self.pointer_caching_client.pointer_get(&pointer_address).await?;
+        let record = self.pointer_caching_client.pointer_get(pointer_address).await?;
         let pointer = Pointer::from_record(None, &record);
         info!("Retrieved pointer at address [{}] value [{}] kind [{:?}]", hex::encode(pointer_address), pointer.content, pointer.target_kind);
         Ok(pointer)
     }
 
+    /// Gets the pointer at an address, refreshing it from the network first if its cache entry has
+    /// expired, so the answer is never older than the cache TTL.
+    pub async fn get_fresh_pointer_at(&self, pointer_address: &XorName) -> Result<Pointer, PointerError> {
+        let record = self.pointer_caching_client.pointer_get_fresh(pointer_address).await?;
+        Ok(Pointer::from_record(None, &record))
+    }
+
     /// Gets a pointer from the cache only, without looking it up on the network.
     pub async fn get_cached_pointer(&self, address: String, data_seed: DataSeed) -> Result<Option<Pointer>, PointerError> {
         let pointer_address = self.resolve_address(address, data_seed).await?;
-        Ok(self.pointer_caching_client.pointer_get_cached(&pointer_address).await?
+        self.get_cached_pointer_at(&pointer_address).await
+    }
+
+    /// Gets the pointer at an address from the cache only, without looking it up on the network.
+    pub async fn get_cached_pointer_at(&self, pointer_address: &XorName) -> Result<Option<Pointer>, PointerError> {
+        Ok(self.pointer_caching_client.pointer_get_cached(pointer_address).await?
             .map(|record| Pointer::from_record(None, &record)))
+    }
+
+    /// Creates a final pointer to a chunk, owned by `owner` itself rather than by a key derived from
+    /// a name, so that it is at `pointer_address(owner)`. Identity documents are linked this way.
+    pub async fn finalize_pointer_with_key(&self, secret_key: &MlDsaSecretKey, owner: &MlDsaPublicKey, target: XorName, store_type: StoreType) -> Result<Pointer, PointerError> {
+        info!("Create final pointer at [{}] for target [{}]", hex::encode(pointer_address(owner)), hex::encode(target));
+        let record = self.pointer_caching_client
+            .pointer_finalize(secret_key, owner, PointerTarget::new(PointerTargetKind::Chunk, target), store_type).await?;
+        Ok(Pointer::from_record(None, &record.value).with_command_ids(&record.command_ids))
     }
 
     /// Address of the pointer named `name` that is owned by the key of the data seed.

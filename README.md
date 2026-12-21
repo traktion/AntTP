@@ -30,6 +30,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
     *   [Pointers](docs/data_types/pointers.md)
     *   [Archives](docs/data_types/archives.md)
     *   [PNR](docs/data_types/pnr.md)
+    *   [Identity Documents](docs/data_types/identity.md)
 
 ## Testing
 

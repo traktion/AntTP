@@ -2,7 +2,9 @@ use tonic::{Request, Response, Status};
 use actix_web::web::Data;
 use std::collections::HashMap;
 use crate::error::crypto_error::CryptoError;
-use crate::service::crypto_service::{CryptoService, Crypto as ServiceCrypto/*, CryptoContent as ServiceCryptoContent*/};
+use crate::controller::StoreType;
+use crate::service::crypto_service::{CryptoService, Crypto as ServiceCrypto, Verified/*, CryptoContent as ServiceCryptoContent*/};
+use crate::service::identity_service::IdentityService;
 
 pub mod crypto_proto {
     tonic::include_proto!("crypto");
@@ -14,20 +16,18 @@ use crypto_proto::{Crypto, CryptoRequest, CryptoResponse, GetPublicKeyRequest, P
 
 pub struct CryptoHandler {
     crypto_service: Data<CryptoService>,
+    identity_service: Data<IdentityService>,
 }
 
 impl CryptoHandler {
-    pub fn new(crypto_service: Data<CryptoService>) -> Self {
-        Self { crypto_service }
+    pub fn new(crypto_service: Data<CryptoService>, identity_service: Data<IdentityService>) -> Self {
+        Self { crypto_service, identity_service }
     }
 
     fn build_crypto_data_map(&self, crypto: Vec<Crypto>) -> HashMap<String, ServiceCrypto> {
         let mut data_map = HashMap::new();
         for v in crypto {
-            data_map.insert(v.data, ServiceCrypto {
-                signature: v.signature,
-                verified: None,
-            });
+            data_map.insert(v.data, ServiceCrypto::new(v.signature));
         }
         data_map
     }
@@ -41,6 +41,20 @@ impl CryptoHandler {
         }
         data_map
     }*/
+}
+
+impl Crypto {
+    fn from_service(data: String, crypto: ServiceCrypto) -> Self {
+        Crypto {
+            data,
+            signature: crypto.signature,
+            verified: crypto.verified == Some(Verified::True),
+            pending: crypto.verified == Some(Verified::Pending),
+            key_status: crypto.key_status.map(|key_status| key_status.to_string()),
+            identity: crypto.identity,
+            head: crypto.head,
+        }
+    }
 }
 
 impl From<CryptoError> for Status {
@@ -62,15 +76,10 @@ impl CryptoServiceTrait for CryptoHandler {
         
         let data_map = self.build_crypto_data_map(req.crypto);
 
-        let result_map = self.crypto_service.verify_map(public_key, data_map);
+        let store_type = StoreType::from(req.store_type.unwrap_or_default());
+        let result_map = self.identity_service.verify_map(public_key, data_map, store_type).await;
 
-        let crypto_results = result_map.into_iter().map(|(data, v)| {
-            Crypto {
-                data,
-                signature: v.signature,
-                verified: v.verified.unwrap_or(false),
-            }
-        }).collect();
+        let crypto_results = result_map.into_iter().map(|(data, v)| Crypto::from_service(data, v)).collect();
 
         Ok(Response::new(CryptoResponse {
             public_key: req.public_key,
@@ -88,13 +97,7 @@ impl CryptoServiceTrait for CryptoHandler {
 
         let result_map = self.crypto_service.sign_map(data_map);
 
-        let crypto_results = result_map.into_iter().map(|(data, v)| {
-            Crypto {
-                data,
-                signature: v.signature,
-                verified: v.verified.unwrap_or(false),
-            }
-        }).collect();
+        let crypto_results = result_map.into_iter().map(|(data, v)| Crypto::from_service(data, v)).collect();
 
         Ok(Response::new(CryptoResponse {
             public_key: None, // public_key not relevant for sign in response usually, or we could return app public key
@@ -165,7 +168,8 @@ mod tests {
     use crate::config::anttp_config::AntTpConfig;
 
     fn create_handler(args: &[&str]) -> CryptoHandler {
-        CryptoHandler::new(Data::new(CryptoService::new(AntTpConfig::parse_from([&["anttp"], args].concat()))))
+        let config = AntTpConfig::parse_from([&["anttp"], args].concat());
+        CryptoHandler::new(Data::new(CryptoService::new(config.clone())), Data::new(IdentityService::without_lookups(config)))
     }
 
     #[tokio::test]
@@ -176,7 +180,8 @@ mod tests {
 
         let signed = handler.sign(Request::new(CryptoRequest {
             public_key: None,
-            crypto: vec![Crypto { data: data_hex.clone(), signature: None, verified: false }],
+            crypto: vec![Crypto { data: data_hex.clone(), ..Default::default() }],
+            store_type: None,
         })).await.unwrap().into_inner();
         assert_eq!(signed.crypto.len(), 1);
         assert!(signed.crypto[0].verified);
@@ -185,6 +190,7 @@ mod tests {
         let verified = handler.verify(Request::new(CryptoRequest {
             public_key: Some(public_key.clone()),
             crypto: vec![Crypto { verified: false, ..signed.crypto[0].clone() }],
+            store_type: None,
         })).await.unwrap().into_inner();
         assert_eq!(verified.public_key, Some(public_key));
         assert_eq!(verified.crypto.len(), 1);

@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tonic_build::compile_protos("proto/archive.proto")?;
             tonic_build::compile_protos("proto/resolver.proto")?;
             tonic_build::compile_protos("proto/crypto.proto")?;
+            tonic_build::compile_protos("proto/identity.proto")?;
         } else {
             println!("cargo:warning=protoc not found, disabling gRPC support");
             println!("cargo:rustc-cfg=grpc_disabled");

@@ -33,6 +33,7 @@ mod tests {
     use crate::error::chunk_error::ChunkError;
     use crate::error::pointer_error::PointerError;
     use crate::error::CreateError;
+    use crate::error::identity_error::IdentityError;
     use tonic::{Code, Status};
 
     #[test]
@@ -44,5 +45,15 @@ mod tests {
         assert_eq!(Status::from(ChunkError::from(too_large())).code(), Code::ResourceExhausted);
         assert_eq!(Status::from(PointerError::from(too_large())).code(), Code::ResourceExhausted);
         assert_eq!(Status::from(ChunkError::from(CreateError::Encryption("bad".to_string()))).code(), Code::Internal);
+    }
+
+    #[test]
+    fn test_refused_signing_keeps_the_code_of_its_identity_error() {
+        let refused = |error: IdentityError| Status::from(PointerError::from(error)).code();
+        assert_eq!(refused(IdentityError::KeyMismatch("rotated".to_string())), Code::PermissionDenied);
+        assert_eq!(refused(IdentityError::InvalidChain("invalid".to_string())), Code::FailedPrecondition);
+        assert_eq!(refused(IdentityError::AppKeyMissing("missing".to_string())), Code::FailedPrecondition);
+        assert_eq!(refused(IdentityError::NoAppIdentity("none".to_string())), Code::NotFound);
+        assert_eq!(refused(IdentityError::Unresolved("unresolved".to_string())), Code::Unavailable);
     }
 }

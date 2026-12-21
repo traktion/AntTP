@@ -77,12 +77,12 @@ sequenceDiagram
 *   `PUT v1.rest.api/pnr/{name}`: Replace the records of a mutable zone.
 *   `PATCH v1.rest.api/pnr/{name}`: Add or replace records in a mutable zone.
 *   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
-*   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name.
-*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone.
+*   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name, verifying its signature if it is signed.
+*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone, with the version and signature of the zone.
 
 A record is either of the type `A`, with an `address`, or `TXT`, with a `text` that is stored in the zone. See [Records and Sub-names](../pnr.md#records-and-sub-names). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
 
-All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`).
+All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`), and the zone's `is_signed`, see [Signed Zones](#signed-zones).
 
 All endpoints accept the `x-data-seed` header, which chooses the namespace of the name: `resolver` (default), `personal` or a custom seed. Use `data_seed` in gRPC and MCP requests. See [Namespaces](../pnr.md#namespaces).
 
@@ -101,6 +101,71 @@ All endpoints accept the `x-data-seed` header, which chooses the namespace of th
 *   `UpdatePnrRecord`: Add or replace a record in a mutable zone.
 *   `GetPnr`: Retrieve the zone for a name.
 *   `GetPnrRecord`: Retrieve a single record of a zone.
+
+## Signed Zones
+
+Owning a name doesn't show who the owner is: each name has a pointer key of its own, which can't be linked to a person, or to their other names. An immutable zone isn't signed by its author at all. A zone can be signed with the app key, referring to its [identity document](identity.md), so that anyone can check which identity wrote it, link the zones of one author, and trust its TXT records, e.g. the hash of a release.
+
+Signing publicly links the names that you sign, so a zone is only signed if you ask for it: set `"is_signed": true` when creating or updating it. The app key needs an identity, which is current: signing is refused before anything is paid for if it has none, if its identity was rotated to another key, or if it is marked as compromised. An update keeps a signed zone signed, including one that only changes a record, unless `is_signed` is `false`.
+
+```json
+{
+  "name": "my-site",
+  "records": { "": { "address": "…", "record_type": "A", "ttl": 60 } },
+  "is_signed": true
+}
+```
+
+### What is signed
+
+Every zone chunk, signed or not, holds its content as text, and the signature of that exact text, as identity documents do, so no canonical form of JSON is needed to check it. A zone that isn't signed has no `signer` and a `null` signature:
+
+```json
+{"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"my-site\",\"resolver_address\":\"…\",\"signer\":\"…\",\"records\":{…}}","signature":"…"}
+{"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"my-site\",\"resolver_address\":\"…\",\"signer\":null,\"records\":{…}}","signature":null}
+```
+
+| Field | What it is |
+|---|---|
+| `type` | `anttp.pnr.zone.v1`, also the ML-DSA context of the signature, so a signature from `/crypto/sign`, or of an identity document, can't be used for a zone |
+| `name` | The name of the zone |
+| `resolver_address` | The pointer that the name is derived to in its namespace, so a signed zone can't be copied to another name, or to the same name in another namespace |
+| `signer` | The address of the identity document holding the key, so a signature can't be moved to another identity that holds the same key. `null` if the zone isn't signed; a zone with a signer and no signature, or a signature and no signer, is refused |
+| `records` | The records. Their keys are unique: a zone that repeats one is refused |
+
+The signature and the document address add about 6.7 KB to the zone, which counts towards its 4 MiB limit.
+
+The version of a zone is not signed: it is the counter of the pointer that leads to the zone, which its owner signs already. The zone chunk is written before that pointer, so the counter isn't known when the zone is signed. A copy of a zone on its own has no version.
+
+### Verifying
+
+`GET v1.rest.api/pnr/{name}` and `GET v1.rest.api/pnr/{name}/{record}` report every zone's `is_signed` and `version`. A signed zone also has a `signature`, verified with the key of the identity document it refers to, as [identity signatures](identity.md#verifying-signatures) are:
+
+```json
+{
+  "name": "my-site",
+  "records": { … },
+  "is_signed": true,
+  "version": 3,
+  "signature": {
+    "document": "…",
+    "identity": "…",
+    "head": "…",
+    "verified": true,
+    "key_status": "current"
+  }
+}
+```
+
+`verified` is `true`, `false` or `pending`, and `key_status` is `current`, `superseded`, `compromised` or `unresolved`, as in [identity documents](identity.md). A zone signed before its identity was rotated still verifies, with its key `superseded`, unless the key is marked as compromised. `invalid_reason` says why a zone is not verified, e.g. because its records were changed without signing it again, or it was copied to another name. A zone that isn't signed is returned as before, with `is_signed: false`, rather than as invalid.
+
+Send the signer you expect in `x-signer-public-key`: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else. `x-store-type: memory` or `disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
+
+Hosts are resolved from signed zones as from any other, without checking the signature: whether to refuse a host whose zone isn't verified is left for later.
+
+### What a signature doesn't prove
+
+A valid signature shows that the holder of a key signed the zone, not who they are. Without `x-signer-public-key`, a zone is verified with the identity it names itself, so an impostor's zone verifies with their own identity. Check the identity against one published somewhere that you already trust, e.g. the author's website or GitHub profile, and don't describe a zone as being from a named person because its signature is valid. The limits of [key status](identity.md#what-a-signature-doesnt-prove) apply too.
 
 ## Ownership and Chains
 PNR names can be transferred between owners. Each transfer adds a final pointer to the chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.

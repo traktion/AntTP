@@ -1,4 +1,5 @@
 use crate::error::{CheckError, CreateError, GetError, UpdateError};
+use crate::error::identity_error::IdentityError;
 use actix_http::StatusCode;
 use actix_web::http::header::ContentType;
 use actix_web::HttpResponse;
@@ -15,6 +16,15 @@ pub enum PointerError {
     GetError(GetError),
     #[error("check error: {0}")]
     CheckError(CheckError),
+    /// The identity of the app key can't sign, e.g. for a PNR zone
+    #[error("identity error: {0}")]
+    IdentityError(Box<IdentityError>),
+}
+
+impl From<IdentityError> for PointerError {
+    fn from(value: IdentityError) -> Self {
+        Self::IdentityError(Box::new(value))
+    }
 }
 
 impl From<CreateError> for PointerError {
@@ -79,6 +89,7 @@ impl actix_web::ResponseError for PointerError {
             PointerError::CreateError(v) => v.status_code(),
             PointerError::UpdateError(v) => v.status_code(),
             PointerError::CheckError(v) => v.status_code(),
+            PointerError::IdentityError(v) => v.status_code(),
         }
     }
 

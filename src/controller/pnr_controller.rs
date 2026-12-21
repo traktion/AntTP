@@ -2,8 +2,9 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
 use log::debug;
 use crate::controller::{get_store_type, pnr_data_seed};
+use crate::error::CreateError;
 use crate::error::pointer_error::PointerError;
-use crate::model::pnr::{PnrZone, PnrRecord};
+use crate::model::pnr::{PnrZone, PnrRecord, PnrZoneRecord};
 use crate::service::pnr_service::PnrService;
 
 #[utoipa::path(
@@ -15,7 +16,12 @@ use crate::service::pnr_service::PnrService;
     responses(
         (status = CREATED, description = "PNR zone created successfully", body = PnrZone),
         (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
-        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
+        (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
+        (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
+        (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -44,7 +50,12 @@ pub async fn post_mutable_pnr(
     responses(
         (status = CREATED, description = "Immutable PNR zone created successfully", body = PnrZone),
         (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
-        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
+        (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
+        (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
+        (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
@@ -80,7 +91,12 @@ pub async fn post_immutable_pnr(
     responses(
         (status = OK, description = "PNR zone updated successfully", body = PnrZone),
         (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
-        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
+        (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
+        (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
+        (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn put_pnr(
@@ -113,7 +129,12 @@ pub async fn put_pnr(
     responses(
         (status = OK, description = "PNR zone records appended/replaced successfully", body = PnrZone),
         (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
-        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
+        (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
+        (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
+        (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn patch_pnr(
@@ -137,11 +158,14 @@ pub async fn patch_pnr(
         ("name", description = "PNR name"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
+        ("x-signer-public-key", Header, description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity. Without it, a signed zone is verified with the identity document it refers to, which shows who signed it, but not that they are who you expect"),
+        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)", example = "network"),
     ),
     responses(
-        (status = OK, description = "PNR zone retrieved successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
-        (status = NOT_FOUND, description = "PNR zone not found")
+        (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer and verification result in `signature`", body = PnrZone),
+        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
+        (status = NOT_FOUND, description = "PNR zone not found"),
+        (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
 )]
 pub async fn get_pnr(
@@ -153,7 +177,7 @@ pub async fn get_pnr(
 
     debug!("Getting PNR zone");
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr(name, pnr_data_seed(&request)?).await?
+        pnr_service.get_pnr(name, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
     ))
 }
 
@@ -174,7 +198,12 @@ pub async fn get_pnr(
     responses(
         (status = OK, description = "PNR record added/updated successfully", body = PnrZone),
         (status = BAD_REQUEST, description = "PNR record body or x-data-seed was invalid"),
-        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)")
+        (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
+        (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
+        (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
+        (status = FORBIDDEN, description = "The zone is to be signed, but the app key's identity document was rotated to another key, or is marked as compromised"),
+        (status = CONFLICT, description = "The zone is to be signed, but the identity of the app key is not valid"),
+        (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
 )]
 pub async fn put_pnr_record(
@@ -199,11 +228,14 @@ pub async fn put_pnr_record(
         ("record", description = "PNR record key"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
+        ("x-signer-public-key", Header, description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity. Without it, a signed zone is verified with the identity document it refers to, which shows who signed it, but not that they are who you expect"),
+        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)", example = "network"),
     ),
     responses(
-        (status = OK, description = "PNR record retrieved successfully", body = PnrRecord),
-        (status = BAD_REQUEST, description = "x-data-seed was invalid"),
-        (status = NOT_FOUND, description = "PNR zone or record not found")
+        (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone", body = PnrZoneRecord),
+        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
+        (status = NOT_FOUND, description = "PNR zone or record not found"),
+        (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
 )]
 pub async fn get_pnr_record(
@@ -215,6 +247,43 @@ pub async fn get_pnr_record(
 
     debug!("Getting PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?).await?
+        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
     ))
+}
+
+/// The public key or identity document address that a signed zone must be signed by.
+/// An empty header is treated as absent; a header that can't be read is refused, rather than
+/// skipping the check of who signed the zone.
+fn signer_header(request: &HttpRequest) -> Result<Option<String>, CreateError> {
+    let Some(header) = request.headers().get("x-signer-public-key") else {
+        return Ok(None);
+    };
+    let signer = header.to_str()
+        .map_err(|_| CreateError::InvalidData("x-signer-public-key must be a public key or an address, in hex".to_string()))?
+        .trim();
+    Ok((!signer.is_empty()).then(|| signer.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::http::header::HeaderValue;
+    use actix_web::test::TestRequest;
+
+    fn signer_of(value: HeaderValue) -> Result<Option<String>, CreateError> {
+        signer_header(&TestRequest::default().insert_header(("x-signer-public-key", value)).to_http_request())
+    }
+
+    #[test]
+    fn test_signer_header() {
+        assert_eq!(signer_header(&TestRequest::default().to_http_request()).unwrap(), None);
+        assert_eq!(signer_of(HeaderValue::from_static(" abcd ")).unwrap(), Some("abcd".to_string()));
+        assert_eq!(signer_of(HeaderValue::from_static("  ")).unwrap(), None);
+    }
+
+    #[test]
+    fn test_unreadable_signer_header_is_refused_not_ignored() {
+        let error = signer_of(HeaderValue::from_bytes(b"abcd\xff").unwrap()).unwrap_err();
+        assert!(matches!(error, CreateError::InvalidData(_)));
+    }
 }

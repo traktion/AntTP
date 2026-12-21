@@ -69,7 +69,7 @@ use crate::service::bookmark_resolver::BookmarkResolver;*/
 #[double]
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
-use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
+use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
 use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
@@ -161,7 +161,7 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         crypto_controller::post_decrypt*/
     ),
     components(
-        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, Resolve, Crypto, CryptoContent, PublicKey, Verified,
+        schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, PnrSignature, PnrZoneRecord, Resolve, Crypto, CryptoContent, PublicKey, Verified,
             Identity, IdentityRequest, KeyStatus,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
@@ -339,10 +339,10 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         resolver_service_data.get_ref().clone(),
         ant_tp_config.clone()
     ));
-    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
     let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
+    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone()));
 
     // MCP
     let mcp_tool = McpTool::new(

@@ -56,6 +56,10 @@ impl From<ServicePointer> for Pointer {
 impl From<PointerError> for Status {
     fn from(pointer_error: PointerError) -> Self {
         use actix_web::ResponseError;
+        if let PointerError::IdentityError(identity_error) = pointer_error {
+            // e.g. signing a PNR zone was refused, as the app key's identity isn't current
+            return Status::from(*identity_error);
+        }
         match pointer_error.status_code().as_u16() {
             400 => Status::invalid_argument(pointer_error.to_string()),
             404 => Status::not_found(pointer_error.to_string()),

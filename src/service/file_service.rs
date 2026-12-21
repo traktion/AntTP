@@ -93,6 +93,7 @@ mock! {
         pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(DataStream, RangeProps), ChunkError>;
         pub async fn download_data_request(&self, request: &HttpRequest, path_str: String, xor_name: XorName, offset_modifier: u64, size_modifier: u64) -> Result<(DataStream, RangeProps), ChunkError>;
         pub async fn download_data_bytes(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<BytesMut, ChunkError>;
+        pub async fn download_data_stream(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<DataStream, ChunkError>;
     }
     impl Clone for FileService {
         fn clone(&self) -> Self;
@@ -244,6 +245,11 @@ impl FileService {
             }
             Err(e) => Err(e)
         }
+    }
+
+    /// Streams `size_modifier` bytes of the data at `xor_name`, starting at `range_from`.
+    pub async fn download_data_stream(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<DataStream, ChunkError> {
+        self.download_data(xor_name, range_from, size_modifier).await
     }
 
     // todo: refactor/merge with download_data_request above

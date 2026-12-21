@@ -195,6 +195,64 @@ async fn archive_file_signature_is_verified() {
 }
 
 #[tokio::test]
+async fn archive_file_range_is_verified_once_hashed() {
+    let api = api();
+    let address = create_archive(&api, &[("data.txt", CONTENT)]).await;
+    let public_key = public_key(&api).await;
+    let url = format!("/{}/data.txt", address);
+
+    // the content of a range is not hashed, so nothing is known yet
+    let response = send(api.get(&url).header("x-signer-public-key", &public_key).header("range", "bytes=10-19"), 206).await;
+    assert!(!response.headers().contains_key("x-data-signature-verified"));
+
+    send(api.head(&url).header("x-signer-public-key", &public_key), 200).await;
+    let response = send(api.get(&url).header("x-signer-public-key", &public_key).header("range", "bytes=10-19"), 206).await;
+    assert_eq!(response.headers()["x-data-signature-verified"], "true");
+}
+
+/// A tar whose index pairs `data.txt` with the `xorname` and signature of other content.
+fn tar_with_index(content: &str, index_line: impl Fn(u64, u64) -> String) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "data.txt", content.as_bytes()).unwrap();
+    // the content follows the header of the first entry
+    let index = index_line(512, content.len() as u64);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(index.len() as u64);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "archive.tar.idx", index.as_bytes()).unwrap();
+    builder.into_inner().unwrap()
+}
+
+#[tokio::test]
+async fn archive_file_with_other_content_is_not_verified() {
+    let api = api();
+    let public_key = public_key(&api).await;
+    let signed_xorname = hex::encode(xor_name::XorName::from_content(CONTENT.as_bytes()).0);
+    let signature = sign(&api, &signed_xorname).await;
+    let other_content = "this is not the content that was signed";
+
+    for (content, verified) in [(CONTENT, "true"), (other_content, "false")] {
+        let tar = tar_with_index(content, |offset, size| format!("data.txt {} {} {} {}\n", offset, size, signed_xorname, signature));
+        let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(tar), 201).await;
+        let url = format!("/{}/data.txt", str_field(&created, "address"));
+
+        for request in [api.head(&url), api.get(&url)] {
+            let response = send(request.header("x-signer-public-key", &public_key), 200).await;
+            assert_eq!(response.headers()["x-data-signature-verified"], verified, "{}", content);
+            // the content is still sent, for the client to decide what to do
+            if let Some(length) = response.content_length().filter(|length| *length > 0) {
+                assert_eq!(length, content.len() as u64);
+            }
+        }
+        let response = send(api.get(&url).header("x-signer-public-key", &public_key), 200).await;
+        assert_eq!(response.bytes().await.unwrap().as_ref(), content.as_bytes());
+    }
+}
+
+#[tokio::test]
 async fn missing_file_in_archive_is_not_found() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", CONTENT)]).await;

@@ -166,7 +166,25 @@ To check a signature while getting a public data file, send the signer's public 
 
 Instead of a public key, both take the address of an [identity document](data_types/identity.md), which holds the signer's key and can be rotated. The key and its chain are checked too: `verified` (and `x-data-signature-verified`) can then also be `pending`, when the status of the key could not be found, and the response has `key_status`, `identity` and `head` (`x-signer-key-status` and `x-signer-identity` on files). Identities are created, rotated and resolved with `/identity` (see [Identity Documents](data_types/identity.md)).
 
-Files in an [archive](archive.md#the-index) are signed when AntTP creates it, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`. AntTP does not check that the file's content matches its `xorname`, so `true` shows that the signer signed that `xorname`, not that the archive can be trusted. To be sure of the content, compare its hash with the `xorname` too.
+Files in an [archive](archive.md#the-index) are signed when AntTP creates it, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`.
+
+The `xorname` is the hash of the file's content, so AntTP hashes the content to check that it matches. As headers are sent before the body, the response waits for the file to be downloaded and hashed, for up to `--signature-hash-timeout` seconds (`25` by default) from when the request arrived. Only requests with `x-signer-public-key` wait, and not if the signature is not valid, as `false` is then known without the content. A hash is remembered in the cache, so a file is not hashed again when it is next asked for:
+
+| `x-data-signature-verified` | Meaning |
+|---|---|
+| `true` | The signer signed exactly this content |
+| `false` | The signature is not valid, or the content does not match the `xorname` |
+| `pending` | Not known yet: the time limit was reached, or the status of an identity's key could not be found. For a file still being hashed, send a `HEAD` later for the result |
+| No header | Nothing was checked |
+
+*   If the time limit is reached, the file is sent with `pending`, and hashing carries on in the background. After a `HEAD`, or once all of the file has been sent, it carries on until the file has been downloaded and hashed, or the download fails, however long that takes. A later `HEAD` then gets the result. It stops if the client goes away before the file is sent, unless another request is waiting for it.
+*   A range request does not wait for hashing, so it has no `x-data-signature-verified` unless the file was hashed before.
+*   The content is sent even if it does not match, so that the client can decide what to do.
+*   If the file can't be downloaded while it is hashed, the error is returned rather than `false`.
+*   With both caches disabled, a hash can't be remembered, so a `HEAD` may return `pending` each time.
+*   This does not prove the path: a signed file could still be given another name in another archive.
+
+Other public data needs no hashing, as its address is the hash of its content.
 
 ### Cross-Origin Requests (CORS)
 Browsers limit what a page can do with data from another origin (scheme, host and port):

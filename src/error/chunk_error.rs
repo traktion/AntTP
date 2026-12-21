@@ -5,7 +5,7 @@ use thiserror::Error;
 use serde::Serialize;
 use crate::error::{CreateError, GetError, GetStreamError};
 
-#[derive(Error, Debug, Serialize)]
+#[derive(Error, Debug, Serialize, Clone)]
 pub enum ChunkError {
     #[error("create error: {0}")]
     CreateError(CreateError),

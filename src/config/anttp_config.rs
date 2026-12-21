@@ -98,6 +98,12 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value_t = 30)]
     pub idle_disconnect: u64,
 
+    /// Most seconds to wait for the content of an archive file to be hashed, when its signature is
+    /// verified, counted from when the request arrived. The file is then sent with
+    /// `x-data-signature-verified: pending`, and hashing carries on until it is done
+    #[arg(long, default_value_t = 25)]
+    pub signature_hash_timeout: u64,
+
     #[arg(long, default_value_t = 128)]
     pub command_buffer_size: usize,
 
@@ -150,6 +156,7 @@ impl AntTpConfig {
         info!("Immutable memory cache size (slots): {:?}", ant_tp_config.immutable_memory_cache_size);
         info!("ant-core chunk cache size (chunks): {:?}", ant_tp_config.ant_core_chunk_cache_size);
         info!("Idle disconnect from Autonomi (seconds): {:?}", ant_tp_config.idle_disconnect);
+        info!("Signature hash timeout (seconds): {:?}", ant_tp_config.signature_hash_timeout);
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Command threads: [{}]", ant_tp_config.command_threads);
         info!("Chunk batch size: [{}]", ant_tp_config.chunk_batch_size);

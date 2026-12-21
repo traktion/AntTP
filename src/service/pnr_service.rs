@@ -331,10 +331,9 @@ impl PnrService {
     /// Writes the zone chunk, signed by `signer` if given, and returns its address and the IDs of
     /// the commands queued to write it. `resolver_address` is the pointer the name is derived to.
     async fn put_zone(&self, pnr_zone: &PnrZone, resolver_address: &str, signer: Option<&Signer>, store_type: StoreType) -> Result<(String, Vec<String>), PointerError> {
-        let zone_bytes = match signer {
-            Some(signer) => ZoneChunk::signed(&signer.secret_key, &pnr_zone.name, &pnr_zone.records, resolver_address, &signer.identity.document),
-            None => ZoneChunk::unsigned(&pnr_zone.name, &pnr_zone.records),
-        }.map_err(CreateError::Serialization)?;
+        let signer = signer.map(|signer| (&signer.secret_key, signer.identity.document.as_str()));
+        let zone_bytes = ZoneChunk::write(&pnr_zone.name, &pnr_zone.records, resolver_address, signer)
+            .map_err(CreateError::Serialization)?;
         if zone_bytes.len() > MAX_CHUNK_SIZE {
             return Err(CreateError::TooLarge(format!(
                 "PNR zone [{}] would be [{}] bytes as JSON, but a zone can be [{}] at most", pnr_zone.name, zone_bytes.len(), MAX_CHUNK_SIZE)).into());
@@ -626,7 +625,7 @@ mod tests {
     #[tokio::test]
     async fn test_zone_can_fill_a_chunk_but_not_more() {
         let zone = |text: usize| PnrZone::new("mycat".to_string(), HashMap::from([("".to_string(), PnrRecord::txt("a".repeat(text), 60))]), None, None);
-        let room = MAX_CHUNK_SIZE - serde_json::to_vec(&zone(0)).unwrap().len();
+        let room = MAX_CHUNK_SIZE - ZoneChunk::write("mycat", &zone(0).records, &"0".repeat(64), None).unwrap().len();
         let mut service = read_only_service(&config("the seed of the creator"), vec![]);
         // the mocks panic on a write
         let refused = service.create_mutable_pnr(zone(room + 1), StoreType::Network, DataSeed::Resolver).await;

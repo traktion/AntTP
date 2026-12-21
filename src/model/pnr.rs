@@ -1,12 +1,14 @@
-//! PNR zones, stored as JSON in a chunk. A zone that isn't signed is stored as a [`PnrZone`]. A
-//! signed zone (#333) holds the exact text that was signed and its signature, as identity
-//! documents do, so that no canonical form of JSON is needed to check it:
+//! PNR zones, stored as JSON in a chunk. Every zone, signed or not, has the same format: the
+//! content as text, and its signature, which is `null` when the zone isn't signed. A signature is
+//! checked against the exact text, as for identity documents, so no canonical form of JSON is needed:
 //!
 //! ```json
 //! {"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"…\",\"resolver_address\":\"…\",\"signer\":\"…\",\"records\":{…}}","signature":"…"}
+//! {"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"…\",\"resolver_address\":\"…\",\"signer\":null,\"records\":{…}}","signature":null}
 //! ```
 //!
-//! It is signed by the key of the identity document at `signer`, with an ML-DSA context of its own.
+//! A signed zone is signed by the key of the identity document at `signer`, with an ML-DSA context
+//! of its own.
 
 use std::collections::{BTreeMap, HashMap};
 use ant_core::data::{ml_dsa_65, MlDsaPublicKey, MlDsaSecretKey};
@@ -158,28 +160,28 @@ pub struct PnrZoneRecord {
     pub signature: Option<PnrSignature>,
 }
 
-/// The signed content of a zone.
+/// The content of a zone, which is signed for a signed zone.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
-struct SignedZoneContent {
+struct ZoneContent {
     #[serde(rename = "type")]
     zone_type: String,
     name: String,
     /// Pointer that the name is derived to in its namespace, so the zone can't be copied to another name
     resolver_address: String,
-    /// Address of the identity document whose key signs the zone
-    signer: String,
+    /// Address of the identity document whose key signs the zone, or `None` if it isn't signed
+    signer: Option<String>,
     #[serde(deserialize_with = "unique_records")]
     records: BTreeMap<String, PnrRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedZoneChunk {
+struct StoredZone {
     /// The content, as the exact text that was signed
     content: String,
-    /// ML-DSA-65 signature of the content, as hex
-    signature: String,
+    /// ML-DSA-65 signature of the content, as hex, or `None` (or empty) if the zone isn't signed
+    signature: Option<String>,
 }
 
 /// Reads records, refusing a key that is repeated: a signed zone must mean one thing to every reader.
@@ -242,48 +244,44 @@ pub struct ZoneChunk {
 impl ZoneChunk {
     /// Reads a zone chunk, signed or not. A signature is not checked.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if let Ok(chunk) = serde_json::from_slice::<SignedZoneChunk>(bytes) {
-            let content: SignedZoneContent = serde_json::from_str(&chunk.content)
-                .map_err(|e| format!("the signed content of the zone is invalid: {}", e))?;
-            if content.zone_type != PNR_ZONE_TYPE {
-                return Err(format!("the type of the signed zone is [{}], not [{}]", content.zone_type, PNR_ZONE_TYPE));
-            }
-            let signature = hex::decode(&chunk.signature).ok()
-                .and_then(|bytes| MlDsaSignature::from_bytes(MlDsaVariant::MlDsa65, &bytes).ok())
-                .ok_or_else(|| "the signature of the zone is not an ML-DSA-65 signature".to_string())?;
-            return Ok(ZoneChunk {
-                name: content.name,
-                records: content.records.into_iter().collect(),
-                signature: Some(ZoneSignature {
-                    resolver_address: content.resolver_address, signer: content.signer, signed_content: chunk.content, signature,
-                }),
-            });
+        let chunk: StoredZone = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let content: ZoneContent = serde_json::from_str(&chunk.content)
+            .map_err(|e| format!("the content of the zone is invalid: {}", e))?;
+        if content.zone_type != PNR_ZONE_TYPE {
+            return Err(format!("the type of the zone is [{}], not [{}]", content.zone_type, PNR_ZONE_TYPE));
         }
-        let zone: PnrZone = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        Ok(ZoneChunk { name: zone.name, records: zone.records, signature: None })
+        let signature = match (content.signer, chunk.signature.filter(|signature| !signature.is_empty())) {
+            (None, None) => None,
+            (Some(signer), Some(signature)) => {
+                let signature = hex::decode(&signature).ok()
+                    .and_then(|bytes| MlDsaSignature::from_bytes(MlDsaVariant::MlDsa65, &bytes).ok())
+                    .ok_or_else(|| "the signature of the zone is not an ML-DSA-65 signature".to_string())?;
+                Some(ZoneSignature { resolver_address: content.resolver_address, signer, signed_content: chunk.content, signature })
+            }
+            (Some(_), None) => return Err("the zone names a signer, but has no signature".to_string()),
+            (None, Some(_)) => return Err("the zone has a signature, but names no signer".to_string()),
+        };
+        Ok(ZoneChunk { name: content.name, records: content.records.into_iter().collect(), signature })
     }
 
-    /// The bytes of the chunk of a zone that isn't signed.
-    pub fn unsigned(name: &str, records: &HashMap<String, PnrRecord>) -> Result<Bytes, String> {
-        let zone = PnrZone::new(name.to_string(), records.clone(), None, None);
-        serde_json::to_vec(&zone).map(Bytes::from).map_err(|e| e.to_string())
-    }
-
-    /// The bytes of the chunk of a zone signed by `secret_key`, the key of the identity document at
-    /// `signer`. `resolver_address` is the pointer that the name is derived to in its namespace.
-    pub fn signed(secret_key: &MlDsaSecretKey, name: &str, records: &HashMap<String, PnrRecord>, resolver_address: &str, signer: &str) -> Result<Bytes, String> {
-        let content = SignedZoneContent {
+    /// The bytes of the chunk of a zone, signed if `signer` is given: the secret key of the identity
+    /// document, and its address. `resolver_address` is the pointer that the name is derived to in
+    /// its namespace.
+    pub fn write(name: &str, records: &HashMap<String, PnrRecord>, resolver_address: &str, signer: Option<(&MlDsaSecretKey, &str)>) -> Result<Bytes, String> {
+        let content = ZoneContent {
             zone_type: PNR_ZONE_TYPE.to_string(),
             name: name.to_string(),
             resolver_address: resolver_address.to_string(),
-            signer: signer.to_string(),
+            signer: signer.map(|(_, signer)| signer.to_string()),
             records: records.iter().map(|(key, record)| (key.clone(), record.clone())).collect(),
         };
-        let signed_content = serde_json::to_string(&content).map_err(|e| format!("cannot serialise the zone: {}", e))?;
-        let signature = ml_dsa_65().sign_with_context(secret_key, signed_content.as_bytes(), PNR_ZONE_TYPE.as_bytes())
-            .map_err(|e| format!("cannot sign the zone: {}", e))?;
-        let chunk = SignedZoneChunk { content: signed_content, signature: hex::encode(signature.to_bytes()) };
-        serde_json::to_vec(&chunk).map(Bytes::from).map_err(|e| format!("cannot serialise the zone: {}", e))
+        let content = serde_json::to_string(&content).map_err(|e| format!("cannot serialise the zone: {}", e))?;
+        let signature = match signer {
+            Some((secret_key, _)) => Some(hex::encode(ml_dsa_65().sign_with_context(secret_key, content.as_bytes(), PNR_ZONE_TYPE.as_bytes())
+                .map_err(|e| format!("cannot sign the zone: {}", e))?.to_bytes())),
+            None => None,
+        };
+        serde_json::to_vec(&StoredZone { content, signature }).map(Bytes::from).map_err(|e| format!("cannot serialise the zone: {}", e))
     }
 }
 
@@ -305,7 +303,7 @@ mod tests {
     #[test]
     fn test_signed_zone_round_trip() {
         let (public_key, secret_key) = keypair(1);
-        let bytes = ZoneChunk::signed(&secret_key, "mycat", &records(), RESOLVER, SIGNER).unwrap();
+        let bytes = ZoneChunk::write("mycat", &records(), RESOLVER, Some((&secret_key, SIGNER))).unwrap();
         // the records are only in the signed content
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["content", "signature"]);
@@ -321,28 +319,55 @@ mod tests {
 
     #[test]
     fn test_unsigned_zone_round_trip() {
-        let zone = ZoneChunk::parse(&ZoneChunk::unsigned("mycat", &records()).unwrap()).unwrap();
+        let bytes = ZoneChunk::write("mycat", &records(), RESOLVER, None).unwrap();
+        // the same format as a signed zone, with no signer or signature
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["content", "signature"]);
+        assert!(json["signature"].is_null());
+        let content: serde_json::Value = serde_json::from_str(json["content"].as_str().unwrap()).unwrap();
+        assert_eq!((content["type"].as_str(), content["resolver_address"].as_str()), (Some(PNR_ZONE_TYPE), Some(RESOLVER)));
+        assert!(content["signer"].is_null());
+
+        let zone = ZoneChunk::parse(&bytes).unwrap();
         assert_eq!((zone.name.as_str(), zone.records.len(), zone.signature.is_none()), ("mycat", 2, true));
+        assert_eq!(zone.records["about"].text.as_deref(), Some("hello"));
+        // an empty signature is no signature
+        let empty = serde_json::to_vec(&StoredZone { content: json["content"].as_str().unwrap().to_string(), signature: Some(String::new()) }).unwrap();
+        assert!(ZoneChunk::parse(&empty).unwrap().signature.is_none());
+    }
+
+    #[test]
+    fn test_signer_and_signature_go_together() {
+        let (_, secret_key) = keypair(1);
+        let signed: StoredZone = serde_json::from_slice(&ZoneChunk::write("mycat", &records(), RESOLVER, Some((&secret_key, SIGNER))).unwrap()).unwrap();
+        let unsigned: StoredZone = serde_json::from_slice(&ZoneChunk::write("mycat", &records(), RESOLVER, None).unwrap()).unwrap();
+        let no_signature = serde_json::to_vec(&StoredZone { content: signed.content, signature: None }).unwrap();
+        assert!(ZoneChunk::parse(&no_signature).unwrap_err().contains("no signature"));
+        let no_signer = serde_json::to_vec(&StoredZone { content: unsigned.content, signature: signed.signature }).unwrap();
+        assert!(ZoneChunk::parse(&no_signer).unwrap_err().contains("no signer"));
+    }
+
+    #[test]
+    fn test_old_unsigned_format_is_refused() {
         // as stored before zones could be signed
-        let zone = ZoneChunk::parse(br#"{"name":"mycat","records":{"":{"address":"ab","record_type":"A","ttl":1}},"resolver_address":null,"personal_address":null}"#).unwrap();
-        assert_eq!((zone.records.len(), zone.signature.is_none()), (1, true));
+        assert!(ZoneChunk::parse(br#"{"name":"mycat","records":{"":{"address":"ab","record_type":"A","ttl":1}},"resolver_address":null,"personal_address":null}"#).is_err());
     }
 
     fn resigned(bytes: &[u8], change: impl FnOnce(&mut serde_json::Value), sign: impl FnOnce(&str) -> String) -> Vec<u8> {
-        let chunk: SignedZoneChunk = serde_json::from_slice(bytes).unwrap();
+        let chunk: StoredZone = serde_json::from_slice(bytes).unwrap();
         let mut content: serde_json::Value = serde_json::from_str(&chunk.content).unwrap();
         change(&mut content);
         let content = content.to_string();
         let signature = sign(&content);
-        serde_json::to_vec(&SignedZoneChunk { content, signature }).unwrap()
+        serde_json::to_vec(&StoredZone { content, signature: Some(signature) }).unwrap()
     }
 
     #[test]
     fn test_changed_records_are_not_signed() {
         let (public_key, secret_key) = keypair(1);
-        let bytes = ZoneChunk::signed(&secret_key, "mycat", &records(), RESOLVER, SIGNER).unwrap();
-        let original: SignedZoneChunk = serde_json::from_slice(&bytes).unwrap();
-        let changed = resigned(&bytes, |content| content["records"]["about"]["text"] = "bye".into(), |_| original.signature.clone());
+        let bytes = ZoneChunk::write("mycat", &records(), RESOLVER, Some((&secret_key, SIGNER))).unwrap();
+        let original: StoredZone = serde_json::from_slice(&bytes).unwrap();
+        let changed = resigned(&bytes, |content| content["records"]["about"]["text"] = "bye".into(), |_| original.signature.clone().unwrap());
         let zone = ZoneChunk::parse(&changed).unwrap();
         assert_eq!(zone.records["about"].text.as_deref(), Some("bye"));
         assert!(!zone.signature.unwrap().is_signed_by(&public_key));
@@ -351,7 +376,7 @@ mod tests {
     #[test]
     fn test_signature_from_another_context_is_not_valid() {
         let (public_key, secret_key) = keypair(1);
-        let bytes = ZoneChunk::signed(&secret_key, "mycat", &records(), RESOLVER, SIGNER).unwrap();
+        let bytes = ZoneChunk::write("mycat", &records(), RESOLVER, Some((&secret_key, SIGNER))).unwrap();
         // as `/crypto/sign` signs, without a context, and as identity documents are signed
         let without_context = resigned(&bytes, |_| {}, |content| hex::encode(ml_dsa_65().sign(&secret_key, content.as_bytes()).unwrap().to_bytes()));
         assert!(!ZoneChunk::parse(&without_context).unwrap().signature.unwrap().is_signed_by(&public_key));
@@ -363,7 +388,7 @@ mod tests {
     #[test]
     fn test_invalid_signed_zones_are_refused() {
         let (_, secret_key) = keypair(1);
-        let bytes = ZoneChunk::signed(&secret_key, "mycat", &records(), RESOLVER, SIGNER).unwrap();
+        let bytes = ZoneChunk::write("mycat", &records(), RESOLVER, Some((&secret_key, SIGNER))).unwrap();
         let sign = |content: &str| hex::encode(ml_dsa_65().sign_with_context(&secret_key, content.as_bytes(), PNR_ZONE_TYPE.as_bytes()).unwrap().to_bytes());
         let other_type = resigned(&bytes, |content| content["type"] = "anttp.identity.document.v1".into(), sign);
         assert!(ZoneChunk::parse(&other_type).is_err());
@@ -371,12 +396,12 @@ mod tests {
         assert!(ZoneChunk::parse(&unknown_field).is_err());
 
         // a repeated record would mean different things to different readers
-        let chunk: SignedZoneChunk = serde_json::from_slice(&bytes).unwrap();
+        let chunk: StoredZone = serde_json::from_slice(&bytes).unwrap();
         let repeated = chunk.content.replacen(r#""records":{"#, r#""records":{"about":{"text":"bye","record_type":"TXT","ttl":1},"#, 1);
-        let repeated = serde_json::to_vec(&SignedZoneChunk { signature: sign(&repeated), content: repeated }).unwrap();
+        let repeated = serde_json::to_vec(&StoredZone { signature: Some(sign(&repeated)), content: repeated }).unwrap();
         assert!(ZoneChunk::parse(&repeated).unwrap_err().contains("repeated"));
 
-        let bad_signature = serde_json::to_vec(&SignedZoneChunk { content: chunk.content.clone(), signature: "ab".to_string() }).unwrap();
+        let bad_signature = serde_json::to_vec(&StoredZone { content: chunk.content.clone(), signature: Some("ab".to_string()) }).unwrap();
         assert!(ZoneChunk::parse(&bad_signature).is_err());
     }
 

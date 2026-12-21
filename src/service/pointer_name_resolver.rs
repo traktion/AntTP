@@ -305,7 +305,7 @@ mod tests {
     use crate::error::chunk_error::ChunkError;
     use crate::error::pointer_error::PointerError;
     use crate::error::GetError;
-    use crate::model::pnr::{PnrRecord, PnrZone};
+    use crate::model::pnr::PnrRecord;
     use ant_core::data::{ml_dsa_65, pointer_address, DataChunk, MlDsaPublicKey, Pointer, PointerTarget, FINAL_COUNTER};
     use bytes::Bytes;
     use std::collections::HashMap;
@@ -325,8 +325,7 @@ mod tests {
     }
 
     fn zone_chunk(records: HashMap<String, PnrRecord>) -> DataChunk {
-        let zone = PnrZone::new("zone".to_string(), records, None, None);
-        DataChunk::from_content(Bytes::from(serde_json::to_vec(&zone).unwrap()))
+        DataChunk::from_content(ZoneChunk::write("zone", &records, &"0".repeat(64), None).unwrap())
     }
 
     /// Mock pointer client serving the given records by address (anything else is not found).
@@ -453,7 +452,7 @@ mod tests {
     async fn test_resolve_signed_zone() {
         // hosts are resolved without checking the signature, which the API reports
         let records = HashMap::from([("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60))]);
-        let bytes = ZoneChunk::signed(&resolver_key(), "zone", &records, &"0".repeat(64), &"1".repeat(64)).unwrap();
+        let bytes = ZoneChunk::write("zone", &records, &"0".repeat(64), Some((&resolver_key(), &"1".repeat(64)))).unwrap();
         let chunk = DataChunk::from_content(bytes);
         let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
 

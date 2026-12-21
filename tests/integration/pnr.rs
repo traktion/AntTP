@@ -318,7 +318,9 @@ mod data_seed {
         let home = create_chunk(&api, "pnr owned").await;
         // a public pointer to a pointer that isn't made with this app seed, as another instance makes
         let pointer = |seed: &str, body: Value| with_seed(api.post("http://v1.rest.api/pointer"), seed).json(&body);
-        let zone = create_chunk(&api, &json!({ "name": name, "records": { "": record(&home) } }).to_string()).await;
+        // an unsigned zone chunk, as AntTP writes it
+        let content = json!({ "type": "anttp.pnr.zone.v1", "name": name, "resolver_address": "0".repeat(64), "signer": null, "records": { "": record(&home) } });
+        let zone = create_chunk(&api, &json!({ "content": content.to_string(), "signature": null }).to_string()).await;
         let owned = send_json(pointer("someone-else", json!({ "name": name, "content": zone })), 201).await;
         send_json(pointer("my-recipes", json!({ "name": name, "content": owned["address"], "target_kind": "pointer", "is_final": true })), 201).await;
 

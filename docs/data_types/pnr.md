@@ -118,10 +118,11 @@ Signing publicly links the names that you sign, so a zone is only signed if you 
 
 ### What is signed
 
-A signed zone chunk holds the exact text that was signed, and its signature, as identity documents do, so no canonical form of JSON is needed to check it:
+Every zone chunk, signed or not, holds its content as text, and the signature of that exact text, as identity documents do, so no canonical form of JSON is needed to check it. A zone that isn't signed has no `signer` and a `null` signature:
 
 ```json
 {"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"my-site\",\"resolver_address\":\"…\",\"signer\":\"…\",\"records\":{…}}","signature":"…"}
+{"content":"{\"type\":\"anttp.pnr.zone.v1\",\"name\":\"my-site\",\"resolver_address\":\"…\",\"signer\":null,\"records\":{…}}","signature":null}
 ```
 
 | Field | What it is |
@@ -129,7 +130,7 @@ A signed zone chunk holds the exact text that was signed, and its signature, as 
 | `type` | `anttp.pnr.zone.v1`, also the ML-DSA context of the signature, so a signature from `/crypto/sign`, or of an identity document, can't be used for a zone |
 | `name` | The name of the zone |
 | `resolver_address` | The pointer that the name is derived to in its namespace, so a signed zone can't be copied to another name, or to the same name in another namespace |
-| `signer` | The address of the identity document holding the key, so a signature can't be moved to another identity that holds the same key |
+| `signer` | The address of the identity document holding the key, so a signature can't be moved to another identity that holds the same key. `null` if the zone isn't signed; a zone with a signer and no signature, or a signature and no signer, is refused |
 | `records` | The records. Their keys are unique: a zone that repeats one is refused |
 
 The signature and the document address add about 6.7 KB to the zone, which counts towards its 4 MiB limit.

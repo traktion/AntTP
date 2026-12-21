@@ -19,6 +19,32 @@ message PnrZone {
   optional string personal_address = 4;
   // IDs of the commands queued to send a write to the network. Empty when reading.
   repeated string command_ids = 5;
+  // Set to true to sign the zone with the app key, which needs an identity for the app key. A zone
+  // isn't signed when created without it, and an update keeps whether the zone is signed unless it
+  // is set. Always set in responses.
+  optional bool is_signed = 6;
+  // Version of the zone: the counter of the pointer that leads to it. Only set in responses.
+  optional uint64 version = 7;
+  // Who signed the zone, and whether the signature is verified. Only set in responses, for a signed zone.
+  optional PnrSignature signature = 8;
+}
+
+// Who signed a zone. A valid signature shows that the holder of the key signed the zone, not who
+// they are: check that the identity is published somewhere you already trust.
+message PnrSignature {
+  // Address of the identity document whose key signed the zone.
+  string document = 1;
+  // Address of the first document of the signer's identity, if its chain could be followed back to it.
+  optional string identity = 2;
+  // Address of the newest document of the signer's identity, as far as it could be followed.
+  optional string head = 3;
+  // "true", "false" or "pending" (the signature and the chain are valid, but the key status
+  // could not be found). Not set when writing.
+  optional string verified = 4;
+  // current, superseded, compromised or unresolved.
+  string key_status = 5;
+  // Why the zone is not verified.
+  optional string invalid_reason = 6;
 }
 
 message PnrRecord {
@@ -70,6 +96,11 @@ message GetPnrRequest {
   string name = 1;
   // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
   optional string data_seed = 2;
+  // Public key, or address of an identity document, that a signed zone must be signed by. An
+  // identity document address matches zones signed by any document of the same identity.
+  optional string signer_public_key = 3;
+  // memory or disk only looks up the pointers of the signer's identity in the local cache (default: network).
+  optional string store_type = 4;
 }
 
 message GetPnrRecordRequest {
@@ -78,15 +109,25 @@ message GetPnrRecordRequest {
   string record = 2;
   // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
   optional string data_seed = 3;
-  // For an ID record: memory or disk only looks up the pointers of its identity in the local cache (default: network).
-  optional string store_type = 4;
+  // Public key, or address of an identity document, that a signed zone must be signed by. An
+  // identity document address matches zones signed by any document of the same identity.
+  optional string signer_public_key = 4;
+  // memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID
+  // record, in the local cache (default: network).
+  optional string store_type = 5;
 }
 
 message PnrRecordResponse {
   PnrRecord pnr_record = 1;
+  // Whether the zone of the record is signed.
+  bool is_signed = 2;
+  // Version of the zone: the counter of the pointer that leads to it.
+  optional uint64 version = 3;
+  // Who signed the zone, and whether the signature is verified, for a signed zone.
+  optional PnrSignature signature = 4;
   // For an ID record: its identity, resolved to the head of its chain, so document, public_key and
   // key_status are those of the head. Not set if it could not be resolved.
-  optional identity.IdentityResponse identity = 2;
+  optional identity.IdentityResponse identity = 5;
 }
 
 message PnrResponse {

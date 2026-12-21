@@ -3,7 +3,7 @@ use actix_web::web::Data;
 use crate::service::pnr_service::PnrService;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::pointer_error::PointerError;
-use crate::model::pnr::{PnrZone as ServicePnrZone, PnrRecord as ServicePnrRecord, PnrRecordType as ServicePnrRecordType};
+use crate::model::pnr::{PnrZone as ServicePnrZone, PnrRecord as ServicePnrRecord, PnrRecordType as ServicePnrRecordType, PnrSignature as ServicePnrSignature};
 
 pub mod pnr_proto {
     tonic::include_proto!("pnr");
@@ -16,7 +16,7 @@ mod identity {
 
 use pnr_proto::pnr_service_server::PnrService as PnrServiceTrait;
 pub use pnr_proto::pnr_service_server::PnrServiceServer;
-use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest, GetPnrRecordRequest, PnrRecordResponse};
+use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrSignature, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest, GetPnrRecordRequest, PnrRecordResponse};
 
 pub struct PnrHandler {
     pnr_service: Data<PnrService>,
@@ -54,8 +54,7 @@ impl TryFrom<PnrRecord> for ServicePnrRecord {
     fn try_from(r: PnrRecord) -> Result<Self, Status> {
         let record_type = PnrRecordType::try_from(r.record_type)
             .map_err(|_| Status::invalid_argument(format!("Unknown PNR record type [{}]", r.record_type)))?;
-        // the identity is only returned
-        Ok(ServicePnrRecord { address: r.address, text: r.text, record_type: record_type.into(), ttl: r.ttl, identity: None })
+        Ok(ServicePnrRecord { address: r.address, text: r.text, record_type: record_type.into(), ttl: r.ttl })
     }
 }
 
@@ -79,7 +78,10 @@ impl TryFrom<PnrZone> for ServicePnrZone {
             records: z.records.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<_, Status>>()?,
             resolver_address: z.resolver_address,
             personal_address: z.personal_address,
+            is_signed: z.is_signed,
             // only returned
+            version: None,
+            signature: None,
             command_ids: None,
         })
     }
@@ -93,6 +95,22 @@ impl From<ServicePnrZone> for PnrZone {
             resolver_address: z.resolver_address,
             personal_address: z.personal_address,
             command_ids: z.command_ids.unwrap_or_default(),
+            is_signed: z.is_signed,
+            version: z.version,
+            signature: z.signature.map(PnrSignature::from),
+        }
+    }
+}
+
+impl From<ServicePnrSignature> for PnrSignature {
+    fn from(s: ServicePnrSignature) -> Self {
+        PnrSignature {
+            document: s.document,
+            identity: s.identity,
+            head: s.head,
+            verified: s.verified.map(|verified| verified.to_string()),
+            key_status: s.key_status.to_string(),
+            invalid_reason: s.invalid_reason,
         }
     }
 }
@@ -155,7 +173,8 @@ impl PnrServiceTrait for PnrHandler {
     ) -> Result<Response<PnrResponse>, Status> {
         let req = request.into_inner();
         let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
-        let result = self.pnr_service.get_pnr(req.name, data_seed).await?;
+        let store_type = StoreType::from(req.store_type.unwrap_or_default());
+        let result = self.pnr_service.get_pnr(req.name, data_seed, store_type, req.signer_public_key).await?;
 
         Ok(Response::new(PnrResponse {
             pnr_zone: Some(PnrZone::from(result)),
@@ -189,11 +208,15 @@ impl PnrServiceTrait for PnrHandler {
     ) -> Result<Response<PnrRecordResponse>, Status> {
         let req = request.into_inner();
         let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
-        let mut result = self.pnr_service.get_pnr_record(req.name, req.record, StoreType::from(req.store_type.unwrap_or_default()), data_seed).await?;
+        let store_type = StoreType::from(req.store_type.unwrap_or_default());
+        let result = self.pnr_service.get_pnr_record(req.name, req.record, data_seed, store_type, req.signer_public_key).await?;
 
         Ok(Response::new(PnrRecordResponse {
-            identity: result.identity.take().map(identity::IdentityResponse::from),
-            pnr_record: Some(PnrRecord::from(result)),
+            pnr_record: Some(PnrRecord::from(result.record)),
+            is_signed: result.is_signed,
+            version: result.version,
+            signature: result.signature.map(PnrSignature::from),
+            identity: result.identity.map(identity::IdentityResponse::from),
         }))
     }
 }
@@ -213,6 +236,9 @@ mod tests {
                 resolver_address: None,
                 personal_address: None,
                 command_ids: vec![],
+                is_signed: None,
+                version: None,
+                signature: None,
             }),
             store_type: Some("memory".to_string()),
             is_immutable: true,
@@ -243,12 +269,16 @@ mod tests {
             resolver_address: None,
             personal_address: None,
             command_ids: vec![],
+            is_signed: Some(true),
+            version: None,
+            signature: None,
         };
         
         let service_zone = ServicePnrZone::try_from(proto_zone.clone()).unwrap();
         assert_eq!(service_zone.name, proto_zone.name);
         assert_eq!(service_zone.records.len(), 1);
         assert_eq!(service_zone.records.get("www").unwrap().address.as_deref(), Some("address1"));
+        assert_eq!(service_zone.is_signed, Some(true));
     }
 
     #[tokio::test]
@@ -261,6 +291,9 @@ mod tests {
                 resolver_address: None,
                 personal_address: None,
                 command_ids: vec![],
+                is_signed: None,
+                version: None,
+                signature: None,
             }),
             store_type: Some("memory".to_string()),
             data_seed: None,
@@ -275,6 +308,8 @@ mod tests {
         let req = GetPnrRequest {
             name: "example.com".to_string(),
             data_seed: None,
+            signer_public_key: None,
+            store_type: None,
         };
         assert_eq!(req.name, "example.com");
     }

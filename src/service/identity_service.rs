@@ -223,6 +223,30 @@ impl Resolution {
     }
 }
 
+/// Whether a signature by the key of `identity` is verified: it must be valid, and so must the
+/// chain of the identity, and the key must not be compromised. It is pending if the status of the
+/// key could not be found.
+fn verified(identity: &Identity, is_signed: bool) -> Verified {
+    if !is_signed || !identity.valid || identity.key_status == KeyStatus::Compromised {
+        Verified::False
+    } else if identity.key_status == KeyStatus::Unresolved {
+        Verified::Pending
+    } else {
+        Verified::True
+    }
+}
+
+/// The result of verifying a signature by the key of an identity document.
+#[derive(Debug, Clone)]
+pub struct SignerVerification {
+    /// The identity document, if it could be read
+    pub identity: Option<Identity>,
+    pub verified: Verified,
+    pub key_status: KeyStatus,
+    /// Why the signature is not verified
+    pub invalid_reason: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct IdentityService {
     chunk_caching_client: ChunkCachingClient,
@@ -398,21 +422,64 @@ impl IdentityService {
         self.verify_map(signer.to_string(), data_map, store_type).await.remove(data_hex).unwrap_or_default()
     }
 
+    /// Verifies a signature made by the key of the identity document at `document`, as
+    /// [`Self::verify`] does, for data signed with an ML-DSA context of its own: `is_signed_by`
+    /// checks the signature with the key of the document.
+    pub async fn verify_signed_by_document(&self, document: &str, store_type: StoreType, is_signed_by: impl FnOnce(&MlDsaPublicKey) -> bool) -> SignerVerification {
+        let identity = match self.resolve_identity(document.to_string(), store_type).await {
+            Ok(identity) => identity,
+            Err(e) => {
+                warn!("Cannot resolve identity document [{}] to verify a signature: {}", document, e);
+                return SignerVerification {
+                    identity: None, verified: Verified::False, key_status: KeyStatus::Unresolved,
+                    invalid_reason: Some(format!("the identity document of the signer could not be read: {}", e)),
+                };
+            }
+        };
+        let is_signed = parse_public_key(&identity.public_key).map(|public_key| is_signed_by(&public_key)).unwrap_or(false);
+        let verified = verified(&identity, is_signed);
+        let invalid_reason = if !is_signed {
+            Some("the signature is not valid for the key of the identity document".to_string())
+        } else if !identity.valid {
+            Some(format!("the chain of the identity is not valid: {}", identity.invalid_reason.clone().unwrap_or_default()))
+        } else if identity.key_status == KeyStatus::Compromised {
+            Some("the key of the identity document is marked as compromised".to_string())
+        } else {
+            None
+        };
+        SignerVerification { key_status: identity.key_status, identity: Some(identity), verified, invalid_reason }
+    }
+
+    /// The app key, and its identity document, for signing. The chain of the document is followed
+    /// to its head, and signing is refused unless the app key is its current key.
+    pub async fn get_app_signer(&self, store_type: StoreType) -> Result<(MlDsaSecretKey, Identity), IdentityError> {
+        let identity = self.get_app_identity(store_type).await?;
+        if !identity.valid {
+            return Err(IdentityError::InvalidChain(format!(
+                "the identity of the app key is not valid, so it can't sign: {}", identity.invalid_reason.clone().unwrap_or_default())));
+        }
+        match identity.key_status {
+            KeyStatus::Current => {}
+            KeyStatus::Superseded => return Err(IdentityError::KeyMismatch(format!(
+                "the app key's identity document [{}] was rotated to a newer key, at [{}], so the app key can no longer sign for it. Run AntTP with the current key of the identity",
+                identity.document, identity.head.clone().unwrap_or_default()))),
+            KeyStatus::Compromised => return Err(IdentityError::KeyMismatch(format!(
+                "the app key's identity document [{}] is marked as compromised, so the app key can no longer sign for it", identity.document))),
+            KeyStatus::Unresolved => return Err(IdentityError::Unresolved(format!(
+                "cannot check that the app key's identity document [{}] is current, as a pointer or document could not be looked up. Try again later", identity.document))),
+        }
+        let (_, secret_key) = self.app_keypair()?;
+        Ok((secret_key, identity))
+    }
+
     fn verify_with_identity(&self, identity: Option<&Identity>, data_hex: &str, crypto: Crypto) -> Crypto {
         let Some(identity) = identity else {
             // the document could not be read, so the signature can't be checked
             return Crypto { verified: Some(Verified::False), key_status: Some(KeyStatus::Unresolved), ..crypto };
         };
         let is_signed = self.crypto_service.verify(&identity.public_key, crypto.signature.as_deref().unwrap_or_default(), data_hex);
-        let verified = if !is_signed || !identity.valid || identity.key_status == KeyStatus::Compromised {
-            Verified::False
-        } else if identity.key_status == KeyStatus::Unresolved {
-            Verified::Pending
-        } else {
-            Verified::True
-        };
         Crypto {
-            verified: Some(verified),
+            verified: Some(verified(identity, is_signed)),
             key_status: Some(identity.key_status),
             identity: identity.identity.clone(),
             head: identity.head.clone(),

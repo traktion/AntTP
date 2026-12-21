@@ -136,13 +136,13 @@ mod pnr {
 
             // the public namespace is the default
             let data_seed = data_seed.or(Some("resolver".to_string()));
-            let fetched = client.get_pnr(GetPnrRequest { name, data_seed }).await.unwrap().into_inner().pnr_zone.unwrap();
+            let fetched = client.get_pnr(GetPnrRequest { name, data_seed, ..Default::default() }).await.unwrap().into_inner().pnr_zone.unwrap();
             assert_eq!(fetched.resolver_address, created.resolver_address);
             assert_eq!(fetched.records.len(), 1);
             assert_eq!(created.resolver_address == created.personal_address, seed == Some("personal"));
         }
 
-        let spaced = GetPnrRequest { name: "any".to_string(), data_seed: Some("personal ".to_string()) };
+        let spaced = GetPnrRequest { name: "any".to_string(), data_seed: Some("personal ".to_string()), ..Default::default() };
         assert_eq!(client.get_pnr(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 
@@ -166,11 +166,11 @@ mod pnr {
         };
         client.update_pnr_record(update(record(String::new()))).await.unwrap();
         for (key, text) in [("", "hello"), ("empty", "")] {
-            let request = GetPnrRecordRequest { name: name.clone(), record: key.to_string(), data_seed: None, store_type: None };
+            let request = GetPnrRecordRequest { name: name.clone(), record: key.to_string(), ..Default::default() };
             let fetched = client.get_pnr_record(request).await.unwrap().into_inner().pnr_record.unwrap();
             assert_eq!(fetched, record(text.to_string()));
         }
-        let missing = GetPnrRecordRequest { name: name.clone(), record: "missing".to_string(), data_seed: None, store_type: None };
+        let missing = GetPnrRecordRequest { name: name.clone(), record: "missing".to_string(), ..Default::default() };
         assert_eq!(client.get_pnr_record(missing).await.unwrap_err().code(), tonic::Code::NotFound);
 
         // 1 was the X type
@@ -200,13 +200,42 @@ mod pnr {
 
         let name = unique_name("grpc-id");
         client.create_pnr(create(&name, true)).await.unwrap();
-        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), data_seed: None, store_type: Some("memory".to_string()) };
+        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), store_type: Some("memory".to_string()), ..Default::default() };
         let fetched = client.get_pnr_record(request).await.unwrap().into_inner();
         assert_eq!(fetched.pnr_record.unwrap(), record);
         let identity = fetched.identity.unwrap();
         assert_eq!((identity.identity.as_ref(), identity.head.as_ref(), identity.key_status.as_str()), (Some(&d0), Some(&d0), "current"));
     }
+
+    #[tokio::test]
+    async fn zones_can_be_signed() {
+        // a key has one identity document, so this has a server of its own
+        let server = crate::identity::server_with_own_key("grpc-pnr-signed");
+        let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "memory")).await;
+        let document = identity["document"].as_str().unwrap().to_string();
+        let mut client = grpc_pnr_client(&server).await;
+        let name = unique_name("grpc-signed");
+        let record = PnrRecord { text: Some("hello".to_string()), record_type: PnrRecordType::Txt.into(), ttl: 60, ..Default::default() };
+        let pnr_zone = PnrZone { name: name.clone(), records: [("".to_string(), record)].into(), is_signed: Some(true), ..Default::default() };
+        let created = client.create_pnr(CreatePnrRequest {
+            pnr_zone: Some(pnr_zone), store_type: Some("memory".to_string()), ..Default::default()
+        }).await.unwrap().into_inner().pnr_zone.unwrap();
+        assert_eq!((created.is_signed, created.version), (Some(true), Some(0)));
+        assert_eq!(created.signature.unwrap().document, document);
+
+        for (signer, verified) in [(document.clone(), "true"), ("ab".repeat(32), "false")] {
+            let request = GetPnrRequest { name: name.clone(), signer_public_key: Some(signer.clone()), store_type: Some("memory".to_string()), ..Default::default() };
+            let fetched = client.get_pnr(request).await.unwrap().into_inner().pnr_zone.unwrap();
+            let signature = fetched.signature.unwrap();
+            assert_eq!((fetched.is_signed, signature.verified.as_deref(), signature.key_status.as_str()), (Some(true), Some(verified), "current"), "{}", signer);
+
+            let request = GetPnrRecordRequest { name: name.clone(), signer_public_key: Some(signer), store_type: Some("memory".to_string()), ..Default::default() };
+            let record = client.get_pnr_record(request).await.unwrap().into_inner();
+            assert_eq!((record.is_signed, record.signature), (true, Some(signature)));
+        }
+    }
 }
+
 
 #[cfg(not(grpc_disabled))]
 mod crypto {

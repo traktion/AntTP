@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::pointer_error::PointerError;
-use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone};
+use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone, PnrZoneRecord};
 use crate::tool::McpTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -25,6 +25,8 @@ struct PnrRequest {
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
+    #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. A new zone isn't signed without it, and an update keeps whether the zone is signed unless it is set")]
+    is_signed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -39,6 +41,8 @@ struct UpdatePnrRequest {
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
+    #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. A new zone isn't signed without it, and an update keeps whether the zone is signed unless it is set")]
+    is_signed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -63,6 +67,8 @@ struct ImmutablePnrRequest {
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
+    #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. The zone isn't signed without it")]
+    is_signed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -91,6 +97,10 @@ struct GetPnrRequest {
     name: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
+    #[schemars(description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity")]
+    signer_public_key: Option<String>,
+    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)")]
+    store_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -101,7 +111,9 @@ struct GetPnrRecordRequest {
     record: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
-    #[schemars(description = "For an ID record: memory or disk only looks up the pointers of its identity in the local cache (default: network)")]
+    #[schemars(description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity")]
+    signer_public_key: Option<String>,
+    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)")]
     store_type: Option<String>,
 }
 
@@ -125,8 +137,8 @@ impl From<PnrZone> for CallToolResult {
     }
 }
 
-impl From<PnrRecord> for CallToolResult {
-    fn from(pnr_record: PnrRecord) -> CallToolResult {
+impl From<PnrZoneRecord> for CallToolResult {
+    fn from(pnr_record: PnrZoneRecord) -> CallToolResult {
         CallToolResult::structured(json!(pnr_record))
     }
 }
@@ -137,15 +149,16 @@ impl McpTool {
     #[tool(description = "Create PNR zone with default PNR record")]
     async fn create_pnr_zone(
         &self,
-        Parameters(PnrRequest { name, address, ttl, store_type, data_seed }): Parameters<PnrRequest>,
+        Parameters(PnrRequest { name, address, ttl, store_type, data_seed, is_signed }): Parameters<PnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
-        let pnr_zone = PnrZone::new(
+        let mut pnr_zone = PnrZone::new(
             name,
             HashMap::from([("".to_string(), PnrRecord::a(address.clone(), ttl_or_default))]),
             None,
             None
         );
+        pnr_zone.is_signed = is_signed;
         Ok(self.pnr_service.create_mutable_pnr(
             pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
@@ -154,15 +167,16 @@ impl McpTool {
     #[tool(description = "Update PNR zone with default PNR record")]
     async fn update_pnr_zone(
         &self,
-        Parameters(UpdatePnrRequest { name, address, ttl, store_type, data_seed }): Parameters<UpdatePnrRequest>,
+        Parameters(UpdatePnrRequest { name, address, ttl, store_type, data_seed, is_signed }): Parameters<UpdatePnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
-        let pnr_zone = PnrZone::new(
+        let mut pnr_zone = PnrZone::new(
             name.clone(),
             HashMap::from([("".to_string(), PnrRecord::a(address.clone(), ttl_or_default))]),
             None,
             None
         );
+        pnr_zone.is_signed = is_signed;
         Ok(self.pnr_service.update_pnr(
             name, pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
@@ -175,7 +189,7 @@ impl McpTool {
     ) -> Result<CallToolResult, ErrorData> {
         let ttl_or_default = if ttl == 0 { 60 } else { ttl };
         let record_type = record_type.unwrap_or(PnrRecordType::A);
-        let pnr_record = PnrRecord { address, text, record_type, ttl: ttl_or_default, identity: None };
+        let pnr_record = PnrRecord { address, text, record_type, ttl: ttl_or_default };
         Ok(self.pnr_service.update_pnr_record(
             name, record, pnr_record, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
@@ -184,36 +198,37 @@ impl McpTool {
     #[tool(description = "Create an immutable PNR zone, which can never be changed, not even by its owner. It can have ID records, which lead to an identity")]
     async fn create_immutable_pnr_zone(
         &self,
-        Parameters(ImmutablePnrRequest { name, records, store_type, data_seed }): Parameters<ImmutablePnrRequest>,
+        Parameters(ImmutablePnrRequest { name, records, store_type, data_seed, is_signed }): Parameters<ImmutablePnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let records = records.into_iter().map(|(key, record)| (key, PnrRecord {
             address: record.address,
             text: record.text,
             record_type: record.record_type.unwrap_or(PnrRecordType::A),
             ttl: record.ttl.filter(|ttl| *ttl != 0).unwrap_or(60),
-            identity: None,
         })).collect();
+        let mut pnr_zone = PnrZone::new(name, records, None, None);
+        pnr_zone.is_signed = is_signed;
         Ok(self.pnr_service.create_immutable_pnr(
-            PnrZone::new(name, records, None, None), StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
+            pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
         ).await?.into())
     }
 
-    #[tool(description = "Get PNR zone by name")]
+    #[tool(description = "Get PNR zone by name. A signed zone has its signer and verification result in `signature`: a valid signature shows who holds the key, not who they are")]
     async fn get_pnr_zone(
         &self,
-        Parameters(GetPnrRequest { name, data_seed }): Parameters<GetPnrRequest>,
+        Parameters(GetPnrRequest { name, data_seed, signer_public_key, store_type }): Parameters<GetPnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.pnr_service.get_pnr(name, DataSeed::for_pnr(data_seed).map_err(PointerError::from)?).await?.into())
+        let data_seed = DataSeed::for_pnr(data_seed).map_err(PointerError::from)?;
+        Ok(self.pnr_service.get_pnr(name, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key).await?.into())
     }
 
-    #[tool(description = "Get one record of a PNR zone. An ID record has its identity too, resolved to the head of its chain")]
+    #[tool(description = "Get one record of a PNR zone, with the version and signature of the zone. An ID record has its identity too, resolved to the head of its chain")]
     async fn get_pnr_record(
         &self,
-        Parameters(GetPnrRecordRequest { name, record, data_seed, store_type }): Parameters<GetPnrRecordRequest>,
+        Parameters(GetPnrRecordRequest { name, record, data_seed, signer_public_key, store_type }): Parameters<GetPnrRecordRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.pnr_service.get_pnr_record(
-            name, record, StoreType::from(store_type.unwrap_or_default()), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
-        ).await?.into())
+        let data_seed = DataSeed::for_pnr(data_seed).map_err(PointerError::from)?;
+        Ok(self.pnr_service.get_pnr_record(name, record, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key).await?.into())
     }
 }
 

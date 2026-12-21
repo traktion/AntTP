@@ -26,7 +26,7 @@ use crate::error::GetError;
 use crate::error::chunk_error::ChunkError;
 use crate::error::identity_error::IdentityError;
 use crate::error::pointer_error::PointerError;
-use crate::model::identity::{check_claims, parse_address, parse_public_key, IdentityDocument, MAX_COMPROMISED};
+use crate::model::identity::{check_claims, parse_address, parse_public_key, IdentityContent, IdentityDocument, MAX_COMPROMISED};
 pub use crate::model::identity::Claims;
 use crate::model::identity::unique_claims;
 use crate::service::crypto_service::{Crypto, CryptoService, Verified};
@@ -140,6 +140,18 @@ enum Fetched<T> {
     Failed(String),
 }
 
+/// Why a chain was not followed further.
+enum Stop {
+    /// A link is broken, for this reason
+    Invalid(String),
+    /// A pointer or document could not be looked up
+    Unresolved,
+}
+
+fn chain_too_long() -> Stop {
+    Stop::Invalid(format!("the chain is longer than {} documents", MAX_CHAIN_LENGTH))
+}
+
 /// A chain, followed from a requested document.
 struct Resolution {
     requested: IdentityDocument,
@@ -155,6 +167,22 @@ struct Resolution {
 }
 
 impl Resolution {
+    /// A chain that was just written, from the identity to the new head, which is requested.
+    fn new_head(chain: Vec<IdentityDocument>) -> Self {
+        let requested = chain.last().expect("a chain has a head").clone();
+        Resolution {
+            identity: Some(chain[0].address), requested_index: Some(chain.len() - 1), chain,
+            requested, invalid_reason: None, unresolved: false,
+        }
+    }
+
+    fn stop(&mut self, stop: Stop) {
+        match stop {
+            Stop::Invalid(reason) => self.invalid_reason = Some(reason),
+            Stop::Unresolved => self.unresolved = true,
+        }
+    }
+
     fn key_status(&self) -> KeyStatus {
         let Some(index) = self.requested_index else { return KeyStatus::Unresolved };
         let address = self.requested.address;
@@ -227,26 +255,12 @@ impl IdentityService {
             return Err(IdentityError::InvalidRequest("the next key must not be the app key, or whoever has the app key could rotate the identity".to_string()));
         }
         let claims = checked_claims(request.claims)?;
-        // each key has one document, at the pointer of its own address, so the key's identity can
-        // be found from the key alone
-        match self.fetch_pointer(&ant_core::data::pointer_address(&app_public_key), Lookup::from(&store_type)).await {
-            Fetched::NotFound => {}
-            Fetched::Found(pointer) => return Err(IdentityError::KeyInUse(format!(
-                "the app key already has an identity document [{}]. Rotate its identity to a new key instead", pointer.content))),
-            Fetched::Failed(e) => return Err(IdentityError::Unresolved(format!(
-                "cannot check whether the app key already has an identity document: {}. Try again later", e))),
-        }
+        self.check_key_has_no_document(&app_public_key, Lookup::from(&store_type)).await?;
 
         let content = IdentityDocument::content(&app_public_key, &next_public_key, None, vec![], claims);
-        let (document, mut command_ids) = self.store_document(&app_secret_key, &content, &store_type).await?;
-        let pointer = self.pointer_service.finalize_pointer_with_key(&app_secret_key, &app_public_key, document.address, store_type).await?;
-        command_ids.extend(pointer.command_ids.unwrap_or_default().iter().filter_map(|id| id.parse::<u128>().ok()));
+        let (document, command_ids) = self.publish_document(&app_public_key, &app_secret_key, &content, store_type).await?;
         info!("Created identity [{}]", hex::encode(document.address));
-        let resolution = Resolution {
-            identity: Some(document.address), chain: vec![document.clone()], requested_index: Some(0),
-            requested: document, invalid_reason: None, unresolved: false,
-        };
-        Ok(Identity { command_ids: Some(crate::service::command_ids(&command_ids)), ..resolution.to_identity() })
+        Ok(written(vec![document], &command_ids))
     }
 
     /// Rotates the identity of the document at `address` (any document of its chain) to the app
@@ -262,56 +276,16 @@ impl IdentityService {
             .collect::<Result<Vec<_>, _>>()?;
 
         // everything is checked before anything is paid for
-        let resolution = self.resolve_document(address, Lookup::from(&store_type)).await?;
-        if let Some(reason) = &resolution.invalid_reason {
-            return Err(IdentityError::InvalidChain(reason.clone()));
-        }
-        if resolution.unresolved || resolution.requested_index.is_none() {
-            return Err(IdentityError::Unresolved(format!(
-                "the head of the chain of [{}] could not be found, as a pointer or document could not be looked up. Try again later", hex::encode(address))));
-        }
-        let chain = &resolution.chain;
-        let head = resolution.head().expect("a resolved chain has a head");
-        let app_key_digest = ant_core::data::pointer_address(&app_public_key);
-        if head.next_key_digest != app_key_digest {
-            return Err(if chain.iter().any(|document| document.next_key_digest == app_key_digest) {
-                IdentityError::AlreadyRotated(format!("the identity was already rotated to the app key. Its head is [{}]", hex::encode(head.address)))
-            } else {
-                IdentityError::KeyMismatch(format!(
-                    "the app key is not the next key of the head [{}], so it can't rotate the identity. Run AntTP with the next seed as its app seed", hex::encode(head.address)))
-            });
-        }
-        let next_key_digest = ant_core::data::pointer_address(&next_public_key);
-        if next_key_digest == app_key_digest || chain.iter().any(|document| document.key_digest() == next_key_digest || document.next_key_digest == next_key_digest) {
-            return Err(IdentityError::InvalidRequest("the next key was already used in this identity. Use a new one".to_string()));
-        }
-        let addresses: HashSet<XorName> = chain.iter().map(|document| document.address).collect();
-        let mut marked = vec![];
-        for address in compromised {
-            if !addresses.contains(&address) {
-                return Err(IdentityError::InvalidRequest(format!("[{}] is not a document of this identity", hex::encode(address))));
-            }
-            if !marked.contains(&address) {
-                marked.push(address);
-            }
-        }
-        if marked.len() > MAX_COMPROMISED {
-            return Err(IdentityError::InvalidRequest(format!("at most {} documents can be marked as compromised", MAX_COMPROMISED)));
-        }
+        let mut chain = self.resolve_whole_chain(address, Lookup::from(&store_type)).await?;
+        check_rotation(&chain, &app_public_key, &next_public_key)?;
+        let compromised = compromised_documents(&chain, compromised)?;
 
-        let content = IdentityDocument::content(&app_public_key, &next_public_key, Some(head.address), marked, claims);
-        let (document, mut command_ids) = self.store_document(&app_secret_key, &content, &store_type).await?;
-        let pointer = self.pointer_service.finalize_pointer_with_key(&app_secret_key, &app_public_key, document.address, store_type).await?;
-        command_ids.extend(pointer.command_ids.unwrap_or_default().iter().filter_map(|id| id.parse::<u128>().ok()));
+        let head_address = chain.last().expect("a resolved chain has a head").address;
+        let content = IdentityDocument::content(&app_public_key, &next_public_key, Some(head_address), compromised, claims);
+        let (document, command_ids) = self.publish_document(&app_public_key, &app_secret_key, &content, store_type).await?;
         info!("Rotated identity [{}] to document [{}]", hex::encode(chain[0].address), hex::encode(document.address));
-
-        let mut chain = resolution.chain;
-        chain.push(document.clone());
-        let resolution = Resolution {
-            identity: resolution.identity, requested_index: Some(chain.len() - 1), chain,
-            requested: document, invalid_reason: None, unresolved: false,
-        };
-        Ok(Identity { command_ids: Some(crate::service::command_ids(&command_ids)), ..resolution.to_identity() })
+        chain.push(document);
+        Ok(written(chain, &command_ids))
     }
 
     /// Follows the chain of the document at `address` back to the identity, and forward to the head.
@@ -325,14 +299,7 @@ impl IdentityService {
     pub async fn get_app_identity(&self, store_type: StoreType) -> Result<Identity, IdentityError> {
         let (app_public_key, _) = self.app_keypair()?;
         let lookup = Lookup::from(&store_type);
-        let key_address = ant_core::data::pointer_address(&app_public_key);
-        let address = match self.fetch_pointer(&key_address, lookup).await {
-            Fetched::Found(pointer) => linked_address(&pointer)
-                .map_err(|reason| IdentityError::InvalidChain(format!("the pointer at the app key's address [{}] {}", hex::encode(key_address), reason)))?,
-            Fetched::NotFound => return Err(IdentityError::NoAppIdentity(
-                "the app key has no identity document. Create an identity, or rotate one to the app key".to_string())),
-            Fetched::Failed(e) => return Err(IdentityError::NetworkOffline(format!("cannot get the pointer at the app key's address [{}]: {}", hex::encode(key_address), e))),
-        };
+        let address = self.app_document_address(&app_public_key, lookup).await?;
         let resolution = match self.resolve_document(address, lookup).await {
             // the pointer and its document are written separately, so the document's upload may
             // have failed, or not have finished
@@ -400,13 +367,56 @@ impl IdentityService {
         Ok((self.ant_tp_config.get_app_public_key().map_err(missing)?, self.ant_tp_config.get_app_private_key().map_err(missing)?))
     }
 
-    async fn store_document(&self, secret_key: &MlDsaSecretKey, content: &crate::model::identity::IdentityContent, store_type: &StoreType) -> Result<(IdentityDocument, Vec<u128>), IdentityError> {
+    /// Each key has one document, at the pointer of its own address, so that the key's identity can
+    /// be found from the key alone.
+    async fn check_key_has_no_document(&self, public_key: &MlDsaPublicKey, lookup: Lookup) -> Result<(), IdentityError> {
+        match self.fetch_pointer(&ant_core::data::pointer_address(public_key), lookup).await {
+            Fetched::NotFound => Ok(()),
+            Fetched::Found(pointer) => Err(IdentityError::KeyInUse(format!(
+                "the app key already has an identity document [{}]. Rotate its identity to a new key instead", pointer.content))),
+            Fetched::Failed(e) => Err(IdentityError::Unresolved(format!(
+                "cannot check whether the app key already has an identity document: {}. Try again later", e))),
+        }
+    }
+
+    /// The address of the document that the final pointer at the app key's own address leads to.
+    async fn app_document_address(&self, app_public_key: &MlDsaPublicKey, lookup: Lookup) -> Result<XorName, IdentityError> {
+        let key_address = ant_core::data::pointer_address(app_public_key);
+        match self.fetch_pointer(&key_address, lookup).await {
+            Fetched::Found(pointer) => linked_address(&pointer)
+                .map_err(|reason| IdentityError::InvalidChain(format!("the pointer at the app key's address [{}] {}", hex::encode(key_address), reason))),
+            Fetched::NotFound => Err(IdentityError::NoAppIdentity(
+                "the app key has no identity document. Create an identity, or rotate one to the app key".to_string())),
+            Fetched::Failed(e) => Err(IdentityError::NetworkOffline(format!("cannot get the pointer at the app key's address [{}]: {}", hex::encode(key_address), e))),
+        }
+    }
+
+    /// Stores a document signed with the app key, and links it from the final pointer at the app
+    /// key's own address. That is the pointer at the `next_key_digest` of the document before it,
+    /// if there is one. Gives the IDs of the commands queued for both writes.
+    async fn publish_document(&self, public_key: &MlDsaPublicKey, secret_key: &MlDsaSecretKey, content: &IdentityContent, store_type: StoreType) -> Result<(IdentityDocument, Vec<u128>), IdentityError> {
         let bytes = IdentityDocument::sign(secret_key, content).map_err(|e| IdentityError::InvalidRequest(e.to_string()))?;
         let chunk = DataChunk::from_content(bytes);
         let document = IdentityDocument::from_chunk(chunk.address, &chunk.content)
             .map_err(|e| IdentityError::InvalidRequest(e.to_string()))?;
-        let written = self.chunk_caching_client.chunk_put(&chunk, store_type.clone()).await?;
-        Ok((document, written.command_ids))
+        let mut command_ids = self.chunk_caching_client.chunk_put(&chunk, store_type.clone()).await?.command_ids;
+        let pointer = self.pointer_service.finalize_pointer_with_key(secret_key, public_key, document.address, store_type).await?;
+        command_ids.extend(pointer.command_ids.unwrap_or_default().iter().filter_map(|id| id.parse::<u128>().ok()));
+        Ok((document, command_ids))
+    }
+
+    /// The chain of the document at `address`, from the identity to the head, if all of it could
+    /// be followed and every link is valid.
+    async fn resolve_whole_chain(&self, address: XorName, lookup: Lookup) -> Result<Vec<IdentityDocument>, IdentityError> {
+        let resolution = self.resolve_document(address, lookup).await?;
+        if let Some(reason) = resolution.invalid_reason {
+            return Err(IdentityError::InvalidChain(reason));
+        }
+        if resolution.unresolved || resolution.requested_index.is_none() {
+            return Err(IdentityError::Unresolved(format!(
+                "the head of the chain of [{}] could not be found, as a pointer or document could not be looked up. Try again later", hex::encode(address))));
+        }
+        Ok(resolution.chain)
     }
 
     /// Follows the chain back to the identity through `previous`, then forward from the identity
@@ -420,110 +430,18 @@ impl IdentityService {
             Fetched::Failed(e) => return Err(IdentityError::NetworkOffline(format!("cannot get identity document [{}]: {}", hex::encode(address), e))),
         };
         let mut resolution = Resolution { requested: requested.clone(), chain: vec![], requested_index: None, identity: None, invalid_reason: None, unresolved: false };
-        if !requested.is_signed_by_own_key() {
-            resolution.invalid_reason = Some(format!("[{}] is not signed by its own key", hex::encode(address)));
-            return Ok(resolution);
-        }
-
-        // back to the identity, through `previous`
-        let mut back = vec![requested];
-        while let Some(previous_address) = back.last().and_then(|document| document.previous) {
-            let later = back.last().expect("not empty");
-            if back.len() >= MAX_CHAIN_LENGTH {
-                resolution.invalid_reason = Some(format!("the chain is longer than {} documents", MAX_CHAIN_LENGTH));
+        let back = match self.follow_back(requested).await {
+            Ok(back) => back,
+            Err(stop) => {
+                resolution.stop(stop);
                 return Ok(resolution);
             }
-            let previous = match self.fetch_document(previous_address).await {
-                Fetched::Found(Ok(previous)) => previous,
-                Fetched::Found(Err(e)) => {
-                    resolution.invalid_reason = Some(format!("the previous document of [{}] is not valid: {}", hex::encode(later.address), e));
-                    return Ok(resolution);
-                }
-                Fetched::NotFound => {
-                    resolution.invalid_reason = Some(format!("the previous document [{}] of [{}] was not found", hex::encode(previous_address), hex::encode(later.address)));
-                    return Ok(resolution);
-                }
-                Fetched::Failed(e) => {
-                    warn!("Cannot get identity document [{}]: {}", hex::encode(previous_address), e);
-                    resolution.unresolved = true;
-                    return Ok(resolution);
-                }
-            };
-            if let Err(reason) = check_link(&previous, later) {
-                resolution.invalid_reason = Some(reason);
-                return Ok(resolution);
-            }
-            back.push(previous);
-        }
-        back.reverse();
+        };
         resolution.identity = Some(back[0].address);
 
-        // forward from the identity, through the pointers at `next_key_digest`
         let mut chain = vec![back[0].clone()];
-        let mut key_digests = HashSet::from([back[0].key_digest()]);
-        loop {
-            let current = chain.last().expect("not empty");
-            let index = chain.len() - 1;
-            let pointer = match self.fetch_pointer(&current.next_key_digest, lookup).await {
-                Fetched::Found(pointer) => pointer,
-                Fetched::NotFound => {
-                    if index + 1 < back.len() {
-                        // a document claims to follow it, but is not linked from it, maybe not yet
-                        resolution.unresolved = true;
-                    }
-                    break;
-                }
-                Fetched::Failed(e) => {
-                    warn!("Cannot get the pointer at [{}] of identity document [{}]: {}", hex::encode(current.next_key_digest), hex::encode(current.address), e);
-                    resolution.unresolved = true;
-                    break;
-                }
-            };
-            if chain.len() >= MAX_CHAIN_LENGTH {
-                resolution.invalid_reason = Some(format!("the chain is longer than {} documents", MAX_CHAIN_LENGTH));
-                break;
-            }
-            let next_address = match linked_address(&pointer) {
-                Ok(next_address) => next_address,
-                Err(reason) => {
-                    resolution.invalid_reason = Some(format!("the pointer at [{}] of [{}] {}", hex::encode(current.next_key_digest), hex::encode(current.address), reason));
-                    break;
-                }
-            };
-            let next = if index + 1 < back.len() {
-                if back[index + 1].address != next_address {
-                    resolution.invalid_reason = Some(format!("[{}] is not the document linked from [{}], which is [{}]",
-                        hex::encode(back[index + 1].address), hex::encode(current.address), hex::encode(next_address)));
-                    break;
-                }
-                back[index + 1].clone()
-            } else {
-                match self.fetch_document(next_address).await {
-                    Fetched::Found(Ok(next)) => next,
-                    Fetched::Found(Err(e)) => {
-                        resolution.invalid_reason = Some(format!("the document linked from [{}] is not valid: {}", hex::encode(current.address), e));
-                        break;
-                    }
-                    Fetched::NotFound => {
-                        resolution.invalid_reason = Some(format!("the document [{}] linked from [{}] was not found", hex::encode(next_address), hex::encode(current.address)));
-                        break;
-                    }
-                    Fetched::Failed(e) => {
-                        warn!("Cannot get identity document [{}]: {}", hex::encode(next_address), e);
-                        resolution.unresolved = true;
-                        break;
-                    }
-                }
-            };
-            if let Err(reason) = check_link(current, &next) {
-                resolution.invalid_reason = Some(reason);
-                break;
-            }
-            if !key_digests.insert(next.key_digest()) {
-                resolution.invalid_reason = Some(format!("the key of [{}] was already used in the chain", hex::encode(next.address)));
-                break;
-            }
-            chain.push(next);
+        if let Err(stop) = self.follow_forward(&back, lookup, &mut chain).await {
+            resolution.stop(stop);
         }
         resolution.requested_index = chain.iter().position(|document| document.address == address);
         if resolution.requested_index.is_none() && resolution.invalid_reason.is_none() && !resolution.unresolved {
@@ -532,6 +450,90 @@ impl IdentityService {
         }
         resolution.chain = chain;
         Ok(resolution)
+    }
+
+    /// Follows `previous` from `requested` back to the identity. Gives the documents from the
+    /// identity to `requested`.
+    async fn follow_back(&self, requested: IdentityDocument) -> Result<Vec<IdentityDocument>, Stop> {
+        if !requested.is_signed_by_own_key() {
+            return Err(Stop::Invalid(format!("[{}] is not signed by its own key", hex::encode(requested.address))));
+        }
+        let mut back = vec![requested];
+        while let Some(previous_address) = back.last().and_then(|document| document.previous) {
+            if back.len() >= MAX_CHAIN_LENGTH {
+                return Err(chain_too_long());
+            }
+            let later = back.last().expect("not empty");
+            let what = format!("previous document [{}] of [{}]", hex::encode(previous_address), hex::encode(later.address));
+            let previous = self.fetch_chain_document(previous_address, &what).await?;
+            check_link(&previous, later).map_err(Stop::Invalid)?;
+            back.push(previous);
+        }
+        back.reverse();
+        Ok(back)
+    }
+
+    /// Follows the pointers at `next_key_digest` forward from the last document of `chain`, adding
+    /// each document they lead to. Where `back` (the documents followed back from the requested
+    /// one) has a document at the same place, it must be the one the pointer leads to.
+    async fn follow_forward(&self, back: &[IdentityDocument], lookup: Lookup, chain: &mut Vec<IdentityDocument>) -> Result<(), Stop> {
+        let mut key_digests: HashSet<XorName> = chain.iter().map(IdentityDocument::key_digest).collect();
+        loop {
+            let current = chain.last().expect("not empty");
+            let Some(next_address) = self.next_address(current, lookup).await? else {
+                return if chain.len() < back.len() {
+                    // a document claims to follow it, but is not linked from it, maybe not yet
+                    Err(Stop::Unresolved)
+                } else {
+                    Ok(())
+                };
+            };
+            if chain.len() >= MAX_CHAIN_LENGTH {
+                return Err(chain_too_long());
+            }
+            let next = match back.get(chain.len()) {
+                Some(claimed) if claimed.address != next_address => return Err(Stop::Invalid(format!(
+                    "[{}] is not the document linked from [{}], which is [{}]",
+                    hex::encode(claimed.address), hex::encode(current.address), hex::encode(next_address)))),
+                Some(claimed) => claimed.clone(),
+                None => {
+                    let what = format!("document [{}] linked from [{}]", hex::encode(next_address), hex::encode(current.address));
+                    self.fetch_chain_document(next_address, &what).await?
+                }
+            };
+            check_link(current, &next).map_err(Stop::Invalid)?;
+            if !key_digests.insert(next.key_digest()) {
+                return Err(Stop::Invalid(format!("the key of [{}] was already used in the chain", hex::encode(next.address))));
+            }
+            chain.push(next);
+        }
+    }
+
+    /// The address of the document linked from the pointer at the `next_key_digest` of `current`,
+    /// if there is one yet.
+    async fn next_address(&self, current: &IdentityDocument, lookup: Lookup) -> Result<Option<XorName>, Stop> {
+        match self.fetch_pointer(&current.next_key_digest, lookup).await {
+            Fetched::Found(pointer) => linked_address(&pointer).map(Some).map_err(|reason| Stop::Invalid(format!(
+                "the pointer at [{}] of [{}] {}", hex::encode(current.next_key_digest), hex::encode(current.address), reason))),
+            Fetched::NotFound => Ok(None),
+            Fetched::Failed(e) => {
+                warn!("Cannot get the pointer at [{}] of identity document [{}]: {}", hex::encode(current.next_key_digest), hex::encode(current.address), e);
+                Err(Stop::Unresolved)
+            }
+        }
+    }
+
+    /// Gets a document of a chain, described by `what` when a link to it is broken.
+    async fn fetch_chain_document(&self, address: XorName, what: &str) -> Result<IdentityDocument, Stop> {
+        match self.fetch_document(address).await {
+            Fetched::Found(Ok(document)) => Ok(document),
+            Fetched::Found(Err(e)) => Err(Stop::Invalid(format!("the {} is not valid: {}", what, e))),
+            Fetched::NotFound => Err(Stop::Invalid(format!("the {} was not found", what))),
+            Fetched::Failed(e) => {
+                warn!("Cannot get identity document [{}]: {}", hex::encode(address), e);
+                Err(Stop::Unresolved)
+            }
+        }
     }
 
     async fn fetch_document(&self, address: XorName) -> Fetched<Result<IdentityDocument, IdentityError>> {
@@ -554,6 +556,49 @@ impl IdentityService {
             Err(e) => Fetched::Failed(e.to_string()),
         }
     }
+}
+
+/// The identity just written, whose new head is the last document of `chain`.
+fn written(chain: Vec<IdentityDocument>, command_ids: &[u128]) -> Identity {
+    Identity { command_ids: Some(crate::service::command_ids(command_ids)), ..Resolution::new_head(chain).to_identity() }
+}
+
+/// Checks that the app key can rotate `chain` to `next_public_key`: the app key must be the next
+/// key of the head, and the next key must not have been used in the chain.
+fn check_rotation(chain: &[IdentityDocument], app_public_key: &MlDsaPublicKey, next_public_key: &MlDsaPublicKey) -> Result<(), IdentityError> {
+    let head = chain.last().expect("a resolved chain has a head");
+    let app_key_digest = ant_core::data::pointer_address(app_public_key);
+    if head.next_key_digest != app_key_digest {
+        return Err(if chain.iter().any(|document| document.next_key_digest == app_key_digest) {
+            IdentityError::AlreadyRotated(format!("the identity was already rotated to the app key. Its head is [{}]", hex::encode(head.address)))
+        } else {
+            IdentityError::KeyMismatch(format!(
+                "the app key is not the next key of the head [{}], so it can't rotate the identity. Run AntTP with the next seed as its app seed", hex::encode(head.address)))
+        });
+    }
+    let next_key_digest = ant_core::data::pointer_address(next_public_key);
+    if next_key_digest == app_key_digest || chain.iter().any(|document| document.key_digest() == next_key_digest || document.next_key_digest == next_key_digest) {
+        return Err(IdentityError::InvalidRequest("the next key was already used in this identity. Use a new one".to_string()));
+    }
+    Ok(())
+}
+
+/// The documents of `chain` to mark as compromised, once each.
+fn compromised_documents(chain: &[IdentityDocument], compromised: Vec<XorName>) -> Result<Vec<XorName>, IdentityError> {
+    let addresses: HashSet<XorName> = chain.iter().map(|document| document.address).collect();
+    let mut marked = vec![];
+    for address in compromised {
+        if !addresses.contains(&address) {
+            return Err(IdentityError::InvalidRequest(format!("[{}] is not a document of this identity", hex::encode(address))));
+        }
+        if !marked.contains(&address) {
+            marked.push(address);
+        }
+    }
+    if marked.len() > MAX_COMPROMISED {
+        return Err(IdentityError::InvalidRequest(format!("at most {} documents can be marked as compromised", MAX_COMPROMISED)));
+    }
+    Ok(marked)
 }
 
 /// Checks that `next` follows `previous`: it is signed by its own key, the pointer address of its

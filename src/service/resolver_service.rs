@@ -7,6 +7,8 @@ use mockall::mock;
 use crate::client::ArchiveCachingClient;
 /*#[double]
 use crate::client::PointerCachingClient;*/
+use crate::error::archive_error::ArchiveError;
+use crate::error::GetError;
 use crate::model::archive::Archive;
 use crate::model::resolve::Resolve;
 /*#[double]
@@ -94,7 +96,7 @@ mock! {
                              hostname: &str,
                              path: &str,
                              headers: &HeaderMap
-        ) -> Option<ResolvedAddress>;
+        ) -> Result<Option<ResolvedAddress>, GetError>;
         pub fn is_immutable_address(&self, chunk_address: &String) -> bool;
         pub fn is_mutable_address(&self, hex_address: &String) -> bool;
         pub async fn resolve_bookmark(&self, name: &String) -> Option<String>;
@@ -106,11 +108,15 @@ mock! {
 }
 
 impl ResolverService {
+    /// Resolves a host and path to what they lead to, or `None` if there is nothing there.
+    ///
+    /// Fails with `GetError::ArchiveIndexUnreadable` for a tar whose end can't be read, which must not be
+    /// served as a plain file: it may be an archive, and its download would be cut short.
     pub async fn resolve(&self,
                          hostname: &str,
                          path: &str,
                          headers: &HeaderMap
-    ) -> Option<ResolvedAddress> {
+    ) -> Result<Option<ResolvedAddress>, GetError> {
         let path_parts = self.get_path_parts(&hostname, &path).await;
         let (archive_addr, archive_file_name, file_path) = self.assign_path_parts(&path_parts);
         /*let is_allowed_default = self.access_checker.lock().await.is_allowed_default();*/
@@ -129,10 +135,10 @@ impl ResolverService {
         headers: &HeaderMap,
         iteration: usize,
         ttl: u64,
-    ) -> Option<ResolvedAddress> {
+    ) -> Result<Option<ResolvedAddress>, GetError> {
         if iteration > 10 {
             error!("cyclic reference loop - resolve aborting");
-            None
+            Ok(None)
         } else if self.is_bookmark(archive_directory).await {
             debug!("found bookmark for [{}]", archive_directory);
             let resolved_address = &self.resolve_bookmark(archive_directory).await.unwrap_or_default();
@@ -155,12 +161,12 @@ impl ResolverService {
                 }
                 None => None
             }*/
-            None
+            Ok(None)
         } else if self.is_immutable_address(&archive_directory) {
             debug!("found immutable address for [{}]", archive_directory);
             let xor_name = match XorName::from_hex(archive_directory) {
                 Ok(archive_address) => archive_address,
-                Err(_) => return None
+                Err(_) => return Ok(None)
             };
             let archive_directory_xor_name = xor_name.clone();
             let archive_directory_xor_name_hex: String = archive_directory_xor_name.encode_hex();
@@ -168,30 +174,31 @@ impl ResolverService {
             let is_allowed = is_allowed || self.is_allowed(archive_directory).await;
 
             if !is_modified || !is_allowed {
-                Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl))
+                Ok(Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
             } else {
                 match self.archive_caching_client.archive_get(xor_name).await {
                     Ok(archive) => {
                         debug!("Found archive at [{}]", archive_directory_xor_name_hex);
-                        Some(ResolvedAddress::new(true, Some(archive), archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl))
+                        Ok(Some(ResolvedAddress::new(true, Some(archive), archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
                     }
+                    Err(ArchiveError::GetError(err @ GetError::ArchiveIndexUnreadable(_))) => Err(err),
                     Err(_) => {
                         info!("Found XOR address at [{}]", archive_directory_xor_name_hex);
-                        Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl))
+                        Ok(Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
                     }
                 }
             }
         } else if self.is_immutable_address(&archive_file_name) {
             let archive_address = match XorName::from_hex(archive_file_name) {
                 Ok(archive_address) => archive_address,
-                Err(_) => return None
+                Err(_) => return Ok(None)
             };
             let archive_file_name_xor_name = archive_address.clone();
             let archive_file_name_xor_name_hex: String = archive_file_name_xor_name.encode_hex();
             let is_modified = self.is_modified(headers, &archive_file_name);
             let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
             info!("Found XOR address at [{}]", archive_file_name_xor_name_hex);
-            Some(ResolvedAddress::new(true, None, archive_file_name_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl))
+            Ok(Some(ResolvedAddress::new(true, None, archive_file_name_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
         } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_directory).await {
             debug!("found PNR record for [{}]", archive_directory);
 
@@ -199,14 +206,14 @@ impl ResolverService {
             match resolved_address.content {
                 ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
                     &address, archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
-                ResolvedContent::Text(text) if archive_file_path.is_empty() => Some(ResolvedAddress::from_text(
-                    text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag))),
+                ResolvedContent::Text(text) if archive_file_path.is_empty() => Ok(Some(ResolvedAddress::from_text(
+                    text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag)))),
                 // a text has no files in it
-                ResolvedContent::Text(_) => None,
-                ResolvedContent::Identity(address) if archive_file_path.is_empty() => XorName::from_hex(&address).ok()
-                    .map(|address| ResolvedAddress::from_identity(address, is_allowed, resolved_address.ttl)),
+                ResolvedContent::Text(_) => Ok(None),
+                ResolvedContent::Identity(address) if archive_file_path.is_empty() => Ok(XorName::from_hex(&address).ok()
+                    .map(|address| ResolvedAddress::from_identity(address, is_allowed, resolved_address.ttl))),
                 // an identity document has no files in it
-                ResolvedContent::Identity(_) => None,
+                ResolvedContent::Identity(_) => Ok(None),
             }
         } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_file_name).await {
             debug!("found PNR record for [{}]", archive_file_name);
@@ -216,11 +223,11 @@ impl ResolverService {
                 ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
                     archive_directory, &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
                 // only served by its own name, not as a file of something that wasn't found
-                ResolvedContent::Text(_) | ResolvedContent::Identity(_) => None,
+                ResolvedContent::Text(_) | ResolvedContent::Identity(_) => Ok(None),
             }
         } else {
             debug!("Failed to find archive or filename [{:?}]", archive_file_name);
-            None
+            Ok(None)
         }
     }
 
@@ -380,12 +387,27 @@ mod tests {
             .returning(|_| Err(crate::error::archive_error::ArchiveError::GetError(crate::error::GetError::RecordNotFound("test".to_string()))));
 
         let service = create_test_service(mock_archive, pnr_resolving("test.pnr", 120));
-        let resolved = service.resolve("test.pnr", "", &HeaderMap::new()).await.unwrap();
+        let resolved = service.resolve("test.pnr", "", &HeaderMap::new()).await.unwrap().unwrap();
 
         assert!(resolved.is_found);
         assert!(resolved.is_resolved_from_mutable);
         assert_eq!(resolved.ttl, 120);
         assert_eq!(hex::encode(resolved.xor_name), TARGET_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_unreadable_archive_index_errors() {
+        let mut mock_archive = MockArchiveCachingClient::default();
+        mock_archive.expect_archive_get()
+            .returning(|_| Err(ArchiveError::GetError(GetError::ArchiveIndexUnreadable("chunk not found".to_string()))));
+        let service = create_test_service(mock_archive, pnr_resolving("my-site", 60));
+
+        // by name, and by address
+        for (host, path) in [("my-site", ""), ("my-site", "file.txt"), (TARGET_ADDRESS, ""), ("", TARGET_ADDRESS)] {
+            let error = service.resolve(host, path, &HeaderMap::new()).await.err().unwrap();
+            assert!(matches!(error, GetError::ArchiveIndexUnreadable(_)), "{} {}", host, path);
+            assert_eq!(actix_web::ResponseError::status_code(&error), actix_http::StatusCode::BAD_GATEWAY);
+        }
     }
 
     #[tokio::test]
@@ -399,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_unknown_name_not_found() {
         let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("my-site", 60));
-        assert!(service.resolve("unknown", "", &HeaderMap::new()).await.is_none());
+        assert!(service.resolve("unknown", "", &HeaderMap::new()).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -411,15 +433,15 @@ mod tests {
 
         // by host, and by path on AntTP's own address
         for (host, path) in [("note", ""), ("", "note"), ("", "note/")] {
-            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap();
+            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap().unwrap();
             assert_eq!((resolved.text.as_deref(), resolved.ttl, resolved.is_modified), (Some("hello"), 60, true));
 
             let mut headers = HeaderMap::new();
             headers.insert(IF_NONE_MATCH, format!("\"{}\"", hex::encode(resolved.xor_name)).parse().unwrap());
-            assert!(!service.resolve(host, path, &headers).await.unwrap().is_modified);
+            assert!(!service.resolve(host, path, &headers).await.unwrap().unwrap().is_modified);
         }
-        assert!(service.resolve("note", "some/path", &HeaderMap::new()).await.is_none());
-        assert!(service.resolve("", "unknown/note", &HeaderMap::new()).await.is_none());
+        assert!(service.resolve("note", "some/path", &HeaderMap::new()).await.unwrap().is_none());
+        assert!(service.resolve("", "unknown/note", &HeaderMap::new()).await.unwrap().is_none());
         assert_eq!(service.resolve_name(&"note".to_string()).await, None);
     }
 
@@ -431,12 +453,12 @@ mod tests {
         let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
 
         for (host, path) in [("alice", ""), ("", "alice"), ("", "alice/")] {
-            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap();
+            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap().unwrap();
             assert_eq!((resolved.identity.as_deref(), resolved.ttl), (Some(TARGET_ADDRESS), 60));
             // the head can change, so it is never cached as immutable
             assert!(resolved.is_resolved_from_mutable && resolved.is_modified && resolved.archive.is_none());
         }
-        assert!(service.resolve("alice", "some/path", &HeaderMap::new()).await.is_none());
+        assert!(service.resolve("alice", "some/path", &HeaderMap::new()).await.unwrap().is_none());
         assert_eq!(service.resolve_name(&"alice".to_string()).await, None);
     }
 }

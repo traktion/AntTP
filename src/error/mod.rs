@@ -147,6 +147,8 @@ pub enum GetError {
     AccessNotAllowed(String),
     #[error("network is offline: {0}")]
     NetworkOffline(String),
+    #[error("archive index can't be read: {0}")]
+    ArchiveIndexUnreadable(String),
 }
 
 impl error::ResponseError for GetError {
@@ -162,6 +164,7 @@ impl error::ResponseError for GetError {
             GetError::Decode(_) => StatusCode::BAD_REQUEST,
             GetError::AccessNotAllowed(_) => StatusCode::FORBIDDEN,
             GetError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
+            GetError::ArchiveIndexUnreadable(_) => StatusCode::BAD_GATEWAY,
         }
     }
 

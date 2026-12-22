@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use actix_web::web::Data;
 use ant_core::data::{DataChunk, MlDsaPublicKey, MlDsaSecretKey, XorName};
+use bytes::Bytes;
 use log::{info, warn};
 use mockall_double::double;
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,63 @@ impl IdentityService {
     pub async fn resolve_identity(&self, address: String, store_type: StoreType) -> Result<Identity, IdentityError> {
         let address = parse_address(&address).map_err(IdentityError::InvalidRequest)?;
         Ok(self.resolve_document(address, Lookup::from(&store_type)).await?.to_identity())
+    }
+
+    /// Follows the chain of the identity at `address`, which must be its first document, to the
+    /// head. Unlike [`Self::resolve_identity`], the head is the requested document, so `document`,
+    /// `public_key` and `key_status` are those of the latest key. If the chain could not be followed
+    /// to the end, the head is the last document reached, and its key is `unresolved`.
+    pub async fn resolve_head(&self, address: String, store_type: StoreType) -> Result<Identity, IdentityError> {
+        let address = parse_address(&address).map_err(IdentityError::InvalidRequest)?;
+        Ok(self.resolve_head_of(address, Lookup::from(&store_type)).await?.to_identity())
+    }
+
+    /// The head of the identity at `address`, as [`Self::resolve_head`] gives it, and the head
+    /// document exactly as it is stored, so that a reader can check its address and signature.
+    pub async fn get_head_document(&self, address: String, store_type: StoreType) -> Result<(Identity, Bytes), IdentityError> {
+        let address = parse_address(&address).map_err(IdentityError::InvalidRequest)?;
+        let resolution = self.resolve_head_of(address, Lookup::from(&store_type)).await?;
+        if let Some(reason) = &resolution.invalid_reason {
+            return Err(IdentityError::InvalidChain(reason.clone()));
+        }
+        let head = resolution.requested.address;
+        let chunk = self.chunk_caching_client.chunk_get_internal(&head).await?;
+        Ok((resolution.to_identity(), chunk.content))
+    }
+
+    /// Checks that the document at `address` is the first document of an identity, so that a name
+    /// leading to it leads to the whole chain.
+    pub async fn check_first_document(&self, address: &str) -> Result<(), IdentityError> {
+        let address = parse_address(address).map_err(IdentityError::InvalidRequest)?;
+        let document = match self.fetch_document(address).await {
+            Fetched::Found(document) => document?,
+            Fetched::NotFound => return Err(IdentityError::NotFound(format!("identity document [{}] was not found", hex::encode(address)))),
+            Fetched::Failed(e) => return Err(IdentityError::NetworkOffline(format!("cannot get identity document [{}]: {}", hex::encode(address), e))),
+        };
+        if !document.is_signed_by_own_key() {
+            return Err(IdentityError::InvalidDocument(format!("[{}] is not signed by its own key", hex::encode(address))));
+        }
+        if let Some(previous) = document.previous {
+            return Err(IdentityError::InvalidRequest(format!(
+                "[{}] is not the first document of its identity, as it follows [{}]", hex::encode(address), hex::encode(previous))));
+        }
+        Ok(())
+    }
+
+    /// Resolves the identity at `address`, with its head as the requested document. A document
+    /// that is not the first of its chain is refused as an invalid link, as a name must lead to
+    /// the whole chain.
+    async fn resolve_head_of(&self, address: XorName, lookup: Lookup) -> Result<Resolution, IdentityError> {
+        let mut resolution = self.resolve_document(address, lookup).await?;
+        if let Some(previous) = resolution.requested.previous && resolution.invalid_reason.is_none() {
+            resolution.invalid_reason = Some(format!(
+                "[{}] is not the first document of its identity, as it follows [{}]", hex::encode(address), hex::encode(previous)));
+        }
+        if let Some(head) = resolution.chain.last() {
+            resolution.requested = head.clone();
+            resolution.requested_index = Some(resolution.chain.len() - 1);
+        }
+        Ok(resolution)
     }
 
     /// The identity document of the app key, for signing: the one the final pointer at the app
@@ -962,6 +1020,53 @@ mod tests {
         // the cache is only looked at for local writes
         let cached = service.resolve_identity(d0, StoreType::Memory).await.unwrap();
         assert_eq!(cached.key_status, KeyStatus::Current);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_head_gives_the_latest_key() {
+        let store = Store::default();
+        let d0 = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap().document;
+        let service = store.service(NEXT_SEED);
+        let head = service.resolve_head(d0.clone(), StoreType::Network).await.unwrap();
+        assert_eq!((head.document.as_str(), head.key_status), (d0.as_str(), KeyStatus::Current));
+
+        let d1 = service.rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await.unwrap().document;
+        let head = service.resolve_head(d0.clone(), StoreType::Network).await.unwrap();
+        assert_eq!((head.identity.as_ref(), head.document.as_str(), head.head.as_ref()), (Some(&d0), d1.as_str(), Some(&d1)));
+        assert_eq!((head.key_status, head.valid, head.previous.as_ref()), (KeyStatus::Current, true, Some(&d0)));
+        assert_eq!(head.public_key, hex::encode(keypair(NEXT_SEED).0.to_bytes()));
+
+        // served exactly as it is stored
+        let (served, bytes) = service.get_head_document(d0.clone(), StoreType::Network).await.unwrap();
+        assert_eq!(served, head);
+        assert_eq!(bytes, store.chunks.lock().unwrap().get(&parse_address(&d1).unwrap()).cloned().unwrap());
+
+        // a pointer that can't be looked up leaves the last document reached, with an unknown status
+        *store.failing.lock().unwrap() = true;
+        let (unresolved, bytes) = service.get_head_document(d0.clone(), StoreType::Network).await.unwrap();
+        assert_eq!((unresolved.document.as_str(), unresolved.key_status), (d0.as_str(), KeyStatus::Unresolved));
+        assert_eq!(bytes, store.chunks.lock().unwrap().get(&parse_address(&d0).unwrap()).cloned().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_head_needs_the_first_document() {
+        let store = Store::default();
+        let d0 = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap().document;
+        let service = store.service(NEXT_SEED);
+        let d1 = service.rotate_identity(d0.clone(), with_seed(AFTER_SEED), StoreType::Network).await.unwrap().document;
+
+        service.check_first_document(&d0).await.unwrap();
+        assert!(matches!(service.check_first_document(&d1).await, Err(IdentityError::InvalidRequest(_))));
+        assert!(matches!(service.check_first_document(&"ab".repeat(32)).await, Err(IdentityError::NotFound(_))));
+        assert!(matches!(service.check_first_document("ab").await, Err(IdentityError::InvalidRequest(_))));
+        let not_a_document = DataChunk::from_content(bytes::Bytes::from_static(b"not a document"));
+        store.chunks.lock().unwrap().insert(not_a_document.address, not_a_document.content.clone());
+        assert!(matches!(service.check_first_document(&hex::encode(not_a_document.address)).await, Err(IdentityError::InvalidDocument(_))));
+
+        // a later document doesn't lead to the whole chain
+        let head = service.resolve_head(d1.clone(), StoreType::Network).await.unwrap();
+        assert!(!head.valid && head.invalid_reason.as_deref().unwrap().contains("not the first document"), "{:?}", head.invalid_reason);
+        assert!(matches!(service.get_head_document(d1, StoreType::Network).await, Err(IdentityError::InvalidChain(_))));
     }
 
     #[tokio::test]

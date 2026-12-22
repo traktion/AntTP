@@ -92,6 +92,8 @@ pub enum ResolvedContent {
     Address(String),
     /// From a `TXT` record.
     Text(String),
+    /// From an `ID` record of an immutable zone: the address of the first document of an identity.
+    Identity(String),
 }
 
 #[derive(Debug)]
@@ -107,6 +109,10 @@ impl ResolvedRecord {
 
     pub fn text(text: String, ttl: u64) -> Self {
         Self { content: ResolvedContent::Text(text), ttl }
+    }
+
+    pub fn identity(address: String, ttl: u64) -> Self {
+        Self { content: ResolvedContent::Identity(address), ttl }
     }
 }
 
@@ -134,6 +140,8 @@ struct ResolvedChain {
     zone_address: XorName,
     pointer_addresses: Vec<XorName>,
     is_immutable: bool,
+    /// Whether the pointer to the zone chunk can never change again
+    is_final: bool,
 }
 
 impl PointerNameResolver {
@@ -219,9 +227,14 @@ impl PointerNameResolver {
             None if sub_name.is_empty() => ResolvedRecord::address(hex::encode(chain.zone_address), self.ttl_default),
             None => return None,
         };
-        if chain.is_immutable && let ResolvedContent::Address(address) = &resolved_record.content
+        if chain.is_immutable && let ResolvedContent::Address(address) | ResolvedContent::Identity(address) = &resolved_record.content
             && let Err(e) = validate_immutable_address(address) {
             warn!("Ignoring invalid immutable address for record in immutable PNR zone '{}': {}", name, e);
+            return None;
+        }
+        // whoever holds the seed of a zone that can change could redirect the name to another identity
+        if matches!(resolved_record.content, ResolvedContent::Identity(_)) && !(chain.is_immutable && chain.is_final) {
+            warn!("Ignoring ID record of [{}]: ID records are only allowed in immutable PNR zones", name);
             return None;
         }
         Some(resolved_record)
@@ -252,6 +265,7 @@ impl PointerNameResolver {
                     zone_address: target.address,
                     pointer_addresses,
                     is_immutable: hop == 0,
+                    is_final: pointer.is_terminal(),
                 }),
                 Some(PointerTargetKind::Pointer) => at = target.address,
                 None => {
@@ -277,6 +291,7 @@ impl PointerNameResolver {
                             Some(pnr_record.content().map(|content| match content {
                                 PnrRecordContent::Address(address) => ResolvedRecord::address(address.to_string(), pnr_record.ttl),
                                 PnrRecordContent::Text(text) => ResolvedRecord::text(text.to_string(), pnr_record.ttl),
+                                PnrRecordContent::Identity(address) => ResolvedRecord::identity(address.to_string(), pnr_record.ttl),
                             }))
                         }
                         None => {
@@ -446,6 +461,31 @@ mod tests {
             let resolver = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
             assert!(resolver.resolve(&"zone".to_string()).await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_identity_only_in_immutable_zones() {
+        let records = || HashMap::from([
+            ("".to_string(), PnrRecord::id(RECORD_ADDRESS.to_string(), 60)),
+            ("bad".to_string(), PnrRecord::id("short".to_string(), 60)),
+        ]);
+        let chunk = zone_chunk(records());
+        let immutable = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk));
+        let resolved = immutable.resolve(&"zone".to_string()).await.unwrap();
+        assert_eq!((resolved.content, resolved.ttl), (ResolvedContent::Identity(RECORD_ADDRESS.to_string()), 60));
+        assert!(immutable.resolve(&"bad.zone".to_string()).await.is_none());
+
+        // e.g. written by another client
+        let chunk = zone_chunk(records());
+        let mutable = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
+        assert!(mutable.resolve(&"zone".to_string()).await.is_none());
+
+        // a resolver pointer that is not final could still be redirected
+        let chunk = zone_chunk(records());
+        let (owner, sk) = resolver_owner("zone");
+        let not_final = Pointer::create(&sk, &owner, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap();
+        let resolver = resolver(pointers(vec![not_final]), chunks(chunk));
+        assert!(resolver.resolve(&"zone".to_string()).await.is_none());
     }
 
     #[tokio::test]

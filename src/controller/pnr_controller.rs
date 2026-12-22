@@ -229,10 +229,10 @@ pub async fn put_pnr_record(
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity. Without it, a signed zone is verified with the identity document it refers to, which shows who signed it, but not that they are who you expect"),
-        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)", example = "network"),
+        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)", example = "network"),
     ),
     responses(
-        (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone", body = PnrZoneRecord),
+        (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone. An ID record has its identity too, resolved to the head of its chain, unless it could not be resolved", body = PnrZoneRecord),
         (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
         (status = NOT_FOUND, description = "PNR zone or record not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")

@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package pnr;
 
+import "identity.proto";
+
 service PnrService {
   rpc CreatePnr(CreatePnrRequest) returns (PnrResponse);
   rpc UpdatePnr(UpdatePnrRequest) returns (PnrResponse);
@@ -46,7 +48,7 @@ message PnrSignature {
 }
 
 message PnrRecord {
-  // Only for an A record, which needs it.
+  // Only for an A or ID record, which needs it. For an ID record, the first document of an identity.
   optional string address = 2;
   PnrRecordType record_type = 3;
   uint64 ttl = 4;
@@ -61,6 +63,8 @@ enum PnrRecordType {
 
   A = 0;
   TXT = 2;
+  // The first document of an identity, which resolves to its latest key. Only in immutable zones.
+  ID = 3;
 }
 
 message CreatePnrRequest {
@@ -108,7 +112,8 @@ message GetPnrRecordRequest {
   // Public key, or address of an identity document, that a signed zone must be signed by. An
   // identity document address matches zones signed by any document of the same identity.
   optional string signer_public_key = 4;
-  // memory or disk only looks up the pointers of the signer's identity in the local cache (default: network).
+  // memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID
+  // record, in the local cache (default: network).
   optional string store_type = 5;
 }
 
@@ -120,6 +125,9 @@ message PnrRecordResponse {
   optional uint64 version = 3;
   // Who signed the zone, and whether the signature is verified, for a signed zone.
   optional PnrSignature signature = 4;
+  // For an ID record: its identity, resolved to the head of its chain, so document, public_key and
+  // key_status are those of the head. Not set if it could not be resolved.
+  optional identity.IdentityResponse identity = 5;
 }
 
 message PnrResponse {

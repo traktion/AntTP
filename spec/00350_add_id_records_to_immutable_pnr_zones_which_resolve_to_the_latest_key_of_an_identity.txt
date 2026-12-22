@@ -1,0 +1,106 @@
+As a signer with an identity (#349)
+I want to give it a PNR name
+So that I can share my latest identity document with an easy to remember name, instead of an address
+
+## Background
+
+An identity is the address of its first document (D0), which never changes. Its latest key is found by following the chain of documents forward to the head (#349). A name is easier to share than an address, but it must not be possible to redirect it. A mutable zone is owned by the app seed, so whoever stole the seed could point the name to their own identity, and nothing in the chain could detect it.
+
+An `ID` record in an immutable zone can never change, not even by its owner. Readers still get the latest key, as it is resolved through the chain.
+
+## Creating
+
+Given an immutable PNR zone is created
+When it has an `ID` record with the address of an identity document
+Then it is stored like any other record
+
+Given the address of an `ID` record is not a 64 character hex address
+When the zone is created
+Then it is refused
+
+Given the address of an `ID` record is not the first document (D0) of an identity
+When the zone is created
+Then it is refused, as the name would then not lead to the whole chain
+
+Given a mutable PNR zone is created or updated, or one of its records
+When it has an `ID` record
+Then it is refused, as a mutable zone can be redirected by whoever holds its seed
+
+## Resolving
+
+Given an `ID` record is retrieved, e.g. `GET /pnr/{name}/{record}`
+When the identity is resolved
+Then the response has the record, plus the identity, the head of its chain, the public key of the head, and its `key_status`, as #349 resolves it
+
+Given a link in the chain is invalid, or a pointer can't be looked up
+When the record is retrieved
+Then the record is still returned, with the same result as #349 gives for the identity
+
+Given a zone is retrieved
+When it has `ID` records
+Then they are returned as they are stored, without resolving them, so that getting a zone doesn't follow every chain
+
+Given a mutable zone has an `ID` record, e.g. written by another client
+When it is retrieved
+Then the record is removed, with a warning, as invalid records of immutable zones are now
+
+## Serving
+
+Given a host resolves to an `ID` record, e.g. `http://alice/`
+When it is requested
+Then the head of the identity's chain is returned as JSON, exactly as it is stored, so that the reader can check its address and signature themselves
+And it includes its `claims`, which may hold anything the signer wants to share publicly with others, e.g. a nickname, a website or contact details
+And the response has headers with the identity, the address of the head, and its `key_status`
+
+Given a pointer can't be looked up while following the chain
+When the host is requested
+Then the last document that could be reached is returned, with `key_status` set to `unresolved`
+
+Given a link in the chain is invalid
+When the host is requested
+Then an error is returned instead of a document
+
+Given the head can change when the identity is rotated
+When the response is returned
+Then it is not cached as immutable, and is cached for a short time only, as `current` is in #349
+
+## Verifying signatures
+
+Given `x-signer-public-key`, or `POST /crypto/verify/{public_key}`, is sent a PNR name with an `ID` record
+When the signature is checked
+Then it is out of scope here, and can be added later if needed
+
+## What a name doesn't prove
+
+Document these:
+
+- Names are first-come, first-served. Whoever registered the name first chose the identity, so a name is only as trustworthy as whatever told the reader it belongs to the signer.
+- The record can never be changed. If the identity is abandoned, e.g. both of its seeds are lost, the name leads to it for good.
+
+## Design notes
+
+- **Record type:** add `ID` to `PnrRecordType`, with an `address` and no `text`, like `A`. A name can then have a site and an identity.
+- **Addresses stay the main reference.** Zones and archives refer to a signer by the address of a document (#349), which needs no name. A name is for people to share and remember.
+- Support it over REST, gRPC and MCP, and add `ID` to `PnrRecordType` in `proto/pnr.proto`.
+
+## Notes
+
+- Depends on #349.
+- Only the head is served through a name. Anyone checking an old signature already has the address of the document that made it. A later issue could let a request choose a document in the chain, e.g. by its position, to get an older one through the name.
+- Add HTTP integration tests in `tests/http`, and update `docs/data_types/pnr.md`.
+- Include the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+- `GET /pnr/{name}/{record}` returns `identity` resolved to the head: `document`, `public_key` and `key_status` are those of the head, not of D0, which would be `superseded` after any rotation. The same resolution serves the host.
+- If the first document can't be read (not found, or a network error), the record is returned without `identity`, with a warning logged. An invalid link returns the identity with `"valid": false` and its `invalid_reason`, as #349 does.
+- An `ID` record whose address is not a first document, e.g. written to an immutable zone by another client, resolves as an invalid link, so it is not served, as reading a zone does not fetch every document to check.
+- An `ID` record is only followed if the resolver pointer leads straight to the zone and is final, as a non-final resolver pointer could still be redirected. Reading a zone leaves out `ID` records of a zone that can change, as it does for hosts.
+- `GET /pnr/{name}/{record}` takes `x-store-type`, and gRPC `GetPnrRecordRequest` and the MCP `get_pnr_record` tool take `store_type`: `memory` or `disk` only look up the identity's pointers in the local cache, as `GET /identity/{address}` does. It is the same option that looks up the signer's identity of a signed zone (#333).
+- The REST API can't get the record of the bare name, as its key is empty. This predates #350: use gRPC or MCP, or another record that leads to the same identity.
+- An invalid chain at a host returns `409`, the status `GET /identity` gives for an invalid chain, as an error of the identity API.
+- The host response is cached for the `ttl` of the record, but for at most 10 times `--cached-mutable-ttl` (50 seconds by default), as long as a "not found" pointer is cached in #349. The ETag is the address of the head, so it changes when the identity is rotated. The headers are `x-identity`, `x-identity-head` and `x-identity-key-status`, which cross-origin apps can read.
+- `identity` is part of the record response (`PnrZoneRecord` of #333), beside the version and signature of the zone, not of the stored record. Over gRPC, `ID = 3` in `PnrRecordType` (1 was `X`), and `PnrRecordResponse` has `identity = 5`, an `identity.IdentityResponse`.
+- MCP had no tool to create an immutable zone, so `create_immutable_pnr_zone` is added, taking records by name, including `ID` records, and `is_signed` as the other tools that create zones do.
+- The HTTP integration tests are in `tests/integration`, as `tests/http` was renamed in #340. They also cover gRPC and MCP.

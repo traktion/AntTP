@@ -63,7 +63,7 @@ pub async fn identity_rotating_to_app_key(api: &Api) -> (String, MlDsaSecretKey)
 }
 
 /// A first document of a key made here, whose next key is made here too.
-async fn identity_of_its_own(api: &Api) -> (String, MlDsaSecretKey) {
+pub async fn identity_of_its_own(api: &Api) -> (String, MlDsaSecretKey) {
     store_first_document(api, &ml_dsa_65().generate_keypair().unwrap().0).await
 }
 

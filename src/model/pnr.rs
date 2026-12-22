@@ -21,7 +21,7 @@ use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use crate::service::crypto_service::Verified;
-use crate::service::identity_service::KeyStatus;
+use crate::service::identity_service::{Identity, KeyStatus};
 
 /// Type of the signed content of a zone, and the ML-DSA context it is signed with. Signatures made
 /// for anything else, e.g. by `/crypto/sign`, can't be used for a zone.
@@ -75,10 +75,11 @@ impl PnrZone {
     }
 }
 
-/// An `A` record has an `address`, and a `TXT` record has a `text` instead.
+/// An `A` or `ID` record has an `address`, and a `TXT` record has a `text` instead.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct PnrRecord {
     /// What an `A` record leads to: the address of an archive, file or chunk, or another name.
+    /// For an `ID` record, the address of the first document of an identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     /// Text of a `TXT` record, which is stored in the zone itself. It can be empty.
@@ -90,7 +91,12 @@ pub struct PnrRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema)]
 pub enum PnrRecordType {
-    A, TXT
+    /// An address, or another name
+    A,
+    /// A text, stored in the zone
+    TXT,
+    /// The first document of an identity, which resolves to the latest key. Only in immutable zones
+    ID,
 }
 
 /// What a valid record holds.
@@ -98,6 +104,8 @@ pub enum PnrRecordType {
 pub enum PnrRecordContent<'a> {
     Address(&'a str),
     Text(&'a str),
+    /// The address of the first document of an identity.
+    Identity(&'a str),
 }
 
 impl PnrRecord {
@@ -109,6 +117,10 @@ impl PnrRecord {
         Self { address: None, text: Some(text), record_type: PnrRecordType::TXT, ttl }
     }
 
+    pub fn id(address: String, ttl: u64) -> Self {
+        Self { address: Some(address), text: None, record_type: PnrRecordType::ID, ttl }
+    }
+
     /// The content for the type of the record, or why the record is invalid.
     pub fn content(&self) -> Result<PnrRecordContent<'_>, &'static str> {
         match (self.record_type, &self.address, &self.text) {
@@ -118,6 +130,9 @@ impl PnrRecord {
             (PnrRecordType::TXT, None, Some(text)) => Ok(PnrRecordContent::Text(text)),
             (PnrRecordType::TXT, Some(_), _) => Err("a TXT record can't have an address"),
             (PnrRecordType::TXT, None, None) => Err("a TXT record needs text"),
+            (PnrRecordType::ID, Some(address), None) if !address.trim().is_empty() => Ok(PnrRecordContent::Identity(address)),
+            (PnrRecordType::ID, _, Some(_)) => Err("an ID record can't have text"),
+            (PnrRecordType::ID, _, None) => Err("an ID record needs an address"),
         }
     }
 }
@@ -158,6 +173,10 @@ pub struct PnrZoneRecord {
     /// Who signed the zone, and whether the signature is verified, for a signed zone
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<PnrSignature>,
+    /// For an `ID` record: its identity, resolved to the head of its chain, so `document`,
+    /// `public_key` and `key_status` are those of the head. Not set when it could not be resolved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
 }
 
 /// The content of a zone, which is signed for a signed zone.
@@ -426,6 +445,7 @@ mod tests {
         assert_eq!(record(r#"{"record_type": "A", "ttl": 1, "address": "ab"}"#).content(), Ok(PnrRecordContent::Address("ab")));
         assert_eq!(record(r#"{"record_type": "TXT", "ttl": 1, "text": "hi"}"#).content(), Ok(PnrRecordContent::Text("hi")));
         assert_eq!(record(r#"{"record_type": "TXT", "ttl": 1, "text": ""}"#).content(), Ok(PnrRecordContent::Text("")));
+        assert_eq!(record(r#"{"record_type": "ID", "ttl": 1, "address": "ab"}"#).content(), Ok(PnrRecordContent::Identity("ab")));
         for invalid in [
             r#"{"record_type": "A", "ttl": 1}"#,
             r#"{"record_type": "A", "ttl": 1, "address": " "}"#,
@@ -435,6 +455,10 @@ mod tests {
             r#"{"record_type": "TXT", "ttl": 1, "text": null}"#,
             r#"{"record_type": "TXT", "ttl": 1, "address": "ab"}"#,
             r#"{"record_type": "TXT", "ttl": 1, "address": "ab", "text": "hi"}"#,
+            r#"{"record_type": "ID", "ttl": 1}"#,
+            r#"{"record_type": "ID", "ttl": 1, "address": " "}"#,
+            r#"{"record_type": "ID", "ttl": 1, "text": "hi"}"#,
+            r#"{"record_type": "ID", "ttl": 1, "address": "ab", "text": "hi"}"#,
         ] {
             assert!(record(invalid).content().is_err(), "{}", invalid);
         }
@@ -442,7 +466,7 @@ mod tests {
 
     #[test]
     fn test_unknown_record_types_are_refused() {
-        for record_type in ["X", "a", "txt", "MX", ""] {
+        for record_type in ["X", "a", "txt", "id", "Id", "MX", ""] {
             let json = format!(r#"{{"record_type": "{}", "ttl": 1, "address": "ab"}}"#, record_type);
             assert!(serde_json::from_str::<PnrRecord>(&json).is_err(), "{}", record_type);
         }
@@ -450,7 +474,7 @@ mod tests {
 
     #[test]
     fn test_unused_field_is_not_stored() {
-        let json = serde_json::to_string(&[PnrRecord::a("ab".to_string(), 1), PnrRecord::txt("a \"b\"\n\u{e9}".to_string(), 2)]).unwrap();
-        assert_eq!(json, r#"[{"address":"ab","record_type":"A","ttl":1},{"text":"a \"b\"\né","record_type":"TXT","ttl":2}]"#);
+        let json = serde_json::to_string(&[PnrRecord::a("ab".to_string(), 1), PnrRecord::txt("a \"b\"\n\u{e9}".to_string(), 2), PnrRecord::id("cd".to_string(), 3)]).unwrap();
+        assert_eq!(json, r#"[{"address":"ab","record_type":"A","ttl":1},{"text":"a \"b\"\né","record_type":"TXT","ttl":2},{"address":"cd","record_type":"ID","ttl":3}]"#);
     }
 }

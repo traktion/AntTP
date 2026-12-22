@@ -187,6 +187,27 @@ mod pnr {
     }
 
     #[tokio::test]
+    async fn id_records() {
+        let mut client = grpc_pnr_client(server()).await;
+        let (d0, _) = crate::identity::identity_of_its_own(&crate::api()).await;
+        let record = PnrRecord { address: Some(d0.clone()), record_type: PnrRecordType::Id.into(), ttl: 60, ..Default::default() };
+        let create = |name: &str, is_immutable: bool| CreatePnrRequest {
+            pnr_zone: Some(PnrZone { name: name.to_string(), records: [("".to_string(), record.clone())].into(), ..Default::default() }),
+            store_type: Some("memory".to_string()), is_immutable, ..Default::default()
+        };
+        let mutable = client.create_pnr(create(&unique_name("grpc-id"), false)).await.unwrap_err();
+        assert_eq!(mutable.code(), tonic::Code::InvalidArgument);
+
+        let name = unique_name("grpc-id");
+        client.create_pnr(create(&name, true)).await.unwrap();
+        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), store_type: Some("memory".to_string()), ..Default::default() };
+        let fetched = client.get_pnr_record(request).await.unwrap().into_inner();
+        assert_eq!(fetched.pnr_record.unwrap(), record);
+        let identity = fetched.identity.unwrap();
+        assert_eq!((identity.identity.as_ref(), identity.head.as_ref(), identity.key_status.as_str()), (Some(&d0), Some(&d0), "current"));
+    }
+
+    #[tokio::test]
     async fn zones_can_be_signed() {
         // a key has one identity document, so this has a server of its own
         let server = crate::identity::server_with_own_key("grpc-pnr-signed");

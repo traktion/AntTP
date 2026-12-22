@@ -46,6 +46,32 @@ struct UpdatePnrRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ImmutablePnrRecord {
+    #[schemars(description = "Target address of an A record (64 hex characters), or the address of the first document of an identity for an ID record. Leave it out for a TXT record")]
+    address: Option<String>,
+    #[schemars(description = "Text of a TXT record, which is stored in the zone. It is public, and can be empty. Leave it out for an A or ID record")]
+    text: Option<String>,
+    #[schemars(description = "Time To Live (TTL) for the PNR record (default: 60)")]
+    ttl: Option<u64>,
+    #[schemars(description = "Type of the PNR record: A for an address (default), TXT for a text, or ID for an identity")]
+    record_type: Option<PnrRecordType>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ImmutablePnrRequest {
+    #[schemars(description = "Name of the PNR zone")]
+    name: String,
+    #[schemars(description = "Records of the zone, by name. The empty name is the record of the bare name, e.g. an ID record there makes http://<name>/ serve the latest document of the identity")]
+    records: HashMap<String, ImmutablePnrRecord>,
+    #[schemars(description = "Store PNR zone on memory, disk or network")]
+    store_type: String,
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    data_seed: Option<String>,
+    #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. The zone isn't signed without it")]
+    is_signed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct UpdatePnrRecordRequest {
     #[schemars(description = "Existing name of the PNR zone to update")]
     name: String,
@@ -57,7 +83,7 @@ struct UpdatePnrRecordRequest {
     text: Option<String>,
     #[schemars(description = "Time To Live (TTL) for the PNR record (default: 60)")]
     ttl: u64,
-    #[schemars(description = "Type of the PNR record: A for an address (default), or TXT for a text")]
+    #[schemars(description = "Type of the PNR record: A for an address (default), or TXT for a text. ID records are only allowed in immutable zones")]
     record_type: Option<PnrRecordType>,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
@@ -87,7 +113,7 @@ struct GetPnrRecordRequest {
     data_seed: Option<String>,
     #[schemars(description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity")]
     signer_public_key: Option<String>,
-    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)")]
+    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)")]
     store_type: Option<String>,
 }
 
@@ -169,6 +195,24 @@ impl McpTool {
         ).await?.into())
     }
 
+    #[tool(description = "Create an immutable PNR zone, which can never be changed, not even by its owner. It can have ID records, which lead to an identity")]
+    async fn create_immutable_pnr_zone(
+        &self,
+        Parameters(ImmutablePnrRequest { name, records, store_type, data_seed, is_signed }): Parameters<ImmutablePnrRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let records = records.into_iter().map(|(key, record)| (key, PnrRecord {
+            address: record.address,
+            text: record.text,
+            record_type: record.record_type.unwrap_or(PnrRecordType::A),
+            ttl: record.ttl.filter(|ttl| *ttl != 0).unwrap_or(60),
+        })).collect();
+        let mut pnr_zone = PnrZone::new(name, records, None, None);
+        pnr_zone.is_signed = is_signed;
+        Ok(self.pnr_service.create_immutable_pnr(
+            pnr_zone, StoreType::from(store_type), DataSeed::for_pnr(data_seed).map_err(PointerError::from)?
+        ).await?.into())
+    }
+
     #[tool(description = "Get PNR zone by name. A signed zone has its signer and verification result in `signature`: a valid signature shows who holds the key, not who they are")]
     async fn get_pnr_zone(
         &self,
@@ -178,7 +222,7 @@ impl McpTool {
         Ok(self.pnr_service.get_pnr(name, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key).await?.into())
     }
 
-    #[tool(description = "Get one record of a PNR zone, with the version and signature of the zone")]
+    #[tool(description = "Get one record of a PNR zone, with the version and signature of the zone. An ID record has its identity too, resolved to the head of its chain")]
     async fn get_pnr_record(
         &self,
         Parameters(GetPnrRecordRequest { name, record, data_seed, signer_public_key, store_type }): Parameters<GetPnrRecordRequest>,
@@ -233,6 +277,19 @@ mod tests {
         assert_eq!(request.ttl, 60);
         assert_eq!(request.record_type, Some(PnrRecordType::A));
         assert_eq!(request.store_type, "memory");
+    }
+
+    #[tokio::test]
+    async fn test_immutable_pnr_request_serialization() {
+        let json = r#"{
+            "name": "alice",
+            "records": { "": { "address": "ab", "record_type": "ID" }, "note": { "text": "hi", "record_type": "TXT", "ttl": 30 } },
+            "store_type": "memory"
+        }"#;
+        let request: ImmutablePnrRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.records[""].record_type, Some(PnrRecordType::ID));
+        assert_eq!(request.records["note"].text.as_deref(), Some("hi"));
+        assert_eq!(request.records["note"].ttl, Some(30));
     }
 
     #[tokio::test]

@@ -9,6 +9,11 @@ pub mod pnr_proto {
     tonic::include_proto!("pnr");
 }
 
+/// The identity messages that `pnr.proto` imports, where its generated code looks for them.
+mod identity {
+    pub use crate::grpc::identity_handler::identity_proto::*;
+}
+
 use pnr_proto::pnr_service_server::PnrService as PnrServiceTrait;
 pub use pnr_proto::pnr_service_server::PnrServiceServer;
 use pnr_proto::{PnrZone, PnrRecord, PnrRecordType, PnrSignature, PnrResponse, CreatePnrRequest, UpdatePnrRequest, UpdatePnrRecordRequest, GetPnrRequest, GetPnrRecordRequest, PnrRecordResponse};
@@ -28,6 +33,7 @@ impl From<PnrRecordType> for ServicePnrRecordType {
         match t {
             PnrRecordType::A => ServicePnrRecordType::A,
             PnrRecordType::Txt => ServicePnrRecordType::TXT,
+            PnrRecordType::Id => ServicePnrRecordType::ID,
         }
     }
 }
@@ -37,6 +43,7 @@ impl From<ServicePnrRecordType> for PnrRecordType {
         match t {
             ServicePnrRecordType::A => PnrRecordType::A,
             ServicePnrRecordType::TXT => PnrRecordType::Txt,
+            ServicePnrRecordType::ID => PnrRecordType::Id,
         }
     }
 }
@@ -209,6 +216,7 @@ impl PnrServiceTrait for PnrHandler {
             is_signed: result.is_signed,
             version: result.version,
             signature: result.signature.map(PnrSignature::from),
+            identity: result.identity.map(identity::IdentityResponse::from),
         }))
     }
 }

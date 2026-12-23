@@ -399,8 +399,8 @@ mod tests {
             mock_pointer_caching_client.expect_pointer_update_final().times(usize::from(is_final)).returning(not_found);
 
             let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-            let request = pointer_request(Some("test_pointer"), None).with_final(is_final);
-            let result = service.update_pointer("test_pointer".to_string(), request, StoreType::Network, data_seed).await;
+            let request = pointer_request(Some("test-pointer"), None).with_final(is_final);
+            let result = service.update_pointer("test-pointer".to_string(), request, StoreType::Network, data_seed).await;
             assert!(matches!(result, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
         }
     }

@@ -155,7 +155,7 @@ async fn update_with_a_mistyped_seed_or_name_does_not_create_a_pointer() {
     let original = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
     let chunk = create_chunk(&api, b"mistyped pointer update").await;
 
-    for (name, seed) in [(&name, "my-recipes"), (&mistyped_name, "My-Recipes")] {
+    for (name, seed) in [(&name, "my-recipe"), (&mistyped_name, "my-recipes")] {
         let url = format!("http://v1.rest.api/pointer/{}", name);
         for is_final in [false, true] {
             let response = api.put(&url).header("x-data-seed", seed)

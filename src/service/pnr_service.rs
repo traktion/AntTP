@@ -199,6 +199,8 @@ impl PnrService {
         };
         let signer = self.signer(is_signed, &store_type).await?;
 
+        // looked up before the zone is paid for, as the update fails if the pointer can't be found
+        self.pointer_service.get_pointer_at(&XorName::from_hex(&personal_address)?).await?;
         let (zone_address, mut command_ids) = self.put_zone(&pnr_zone, &chain.resolver_address, signer.as_ref(), store_type.clone()).await?;
         let personal_pointer = self.pointer_service.update_pointer(
             personal_address.clone(),
@@ -577,10 +579,15 @@ mod tests {
 
     /// A service that knows `pointers`. Its mocks panic on any write, so nothing can be paid for.
     fn read_only_service(config: &AntTpConfig, pointers: Vec<ant_core::data::Pointer>) -> PnrService {
-        let mut pointer_client = MockPointerCachingClient::default();
-        pointer_client.expect_pointer_get().returning(move |address| pointers.iter()
+        read_only_service_with(config, move |address| pointers.iter()
             .find(|pointer| pointer.address() == *address).cloned()
-            .ok_or_else(|| GetError::RecordNotFound("none".to_string()).into()));
+            .ok_or_else(|| GetError::RecordNotFound("none".to_string()).into()))
+    }
+
+    /// As [`read_only_service`], looking pointers up with `get`.
+    fn read_only_service_with(config: &AntTpConfig, get: impl FnMut(&XorName) -> Result<ant_core::data::Pointer, PointerError> + Send + 'static) -> PnrService {
+        let mut pointer_client = MockPointerCachingClient::default();
+        pointer_client.expect_pointer_get().returning(get);
         let mut resolver_service = MockResolverService::default();
         resolver_service.expect_is_immutable_address().returning(|address| address.len() == 64);
         PnrService::new(MockChunkCachingClient::default(),
@@ -628,6 +635,23 @@ mod tests {
         }
         let created = service.create_immutable_pnr(zone(), StoreType::Network, DataSeed::Personal).await;
         assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_zone_is_not_written_when_its_pointer_can_no_longer_be_looked_up() {
+        let config = config("the seed of the creator");
+        let personal = pointer(&config, DataSeed::Personal, PointerTargetKind::Chunk, XorName::from(TARGET), false);
+        let public = pointer(&config, DataSeed::Resolver, PointerTargetKind::Pointer, personal.address(), true);
+        // the pointers are found when the name is resolved, but the personal one isn't after that
+        let mut found = vec![personal, public];
+        let service = read_only_service_with(&config, move |address| found.iter()
+            .position(|pointer| pointer.address() == *address).map(|index| found.remove(index))
+            .ok_or_else(|| GetError::NetworkOffline("offline".to_string()).into()));
+        // not signed, so the current zone isn't read
+        let mut update = zone();
+        update.is_signed = Some(false);
+        let updated = service.update_pnr("mycat".to_string(), update, StoreType::Network, DataSeed::Resolver).await;
+        assert!(matches!(updated, Err(PointerError::GetError(GetError::NetworkOffline(_)))));
     }
 
     #[tokio::test]

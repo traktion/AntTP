@@ -55,3 +55,7 @@ And still create final pointers with `POST`, e.g. public PNR pointers
 Given a pointer is updated with a store type of `memory` or `disk`
 When it isn't stored locally
 Then look it up on the network, and respond with 404 or 502 as for `network`
+
+Given a PNR zone is updated
+When its personal pointer can't be found or looked up
+Then return the error before the new zone is stored, so that it isn't paid for

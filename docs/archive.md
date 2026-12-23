@@ -77,6 +77,7 @@ If you access the archive address directly (with a trailing slash), AntTP will g
 - The index can be any size (up to 64 MB), so large archives are detected.
 - When an archive has been appended to, earlier `archive.tar.idx` entries are ignored and the latest one is used.
 - If the last entry is not an `archive.tar.idx`, the data is served as a plain tar file.
+- If the end of a tar can't be read, e.g. as a chunk can't be found, AntTP can't tell whether it has an index. It returns a `502` with an `ArchiveIndexUnreadable` error, rather than serving a tar that would be cut short. The error isn't cached, so try again later. Data that isn't a tar is still served, up to the part that can't be read.
 
 ---
 [<< Previous](performance.md) | [Up](../README.md) | [Next >>](web_app.md)

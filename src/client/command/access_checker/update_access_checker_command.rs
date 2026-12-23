@@ -72,7 +72,7 @@ impl Command for UpdateAccessCheckerCommand {
         let file_service = FileService::new(ChunkCachingClient::new(caching_client.clone()), 1);
         
         let access_list = match resolver_service.resolve(&self.ant_tp_config.access_list_address, &"", &HeaderMap::new()).await {
-            Some(resolved_address) => match file_service.download_data_bytes(resolved_address.xor_name, 0, 0).await {
+            Ok(Some(resolved_address)) => match file_service.download_data_bytes(resolved_address.xor_name, 0, 0).await {
                 Ok(buf) => {
                     let json = String::from_utf8(buf.to_vec()).unwrap_or(String::new());
                     debug!("json [{}]", json);
@@ -80,7 +80,7 @@ impl Command for UpdateAccessCheckerCommand {
                 }
                 Err(_) => AccessList::default()
             }
-            None => AccessList::default()
+            Ok(None) | Err(_) => AccessList::default()
         };
         self.access_checker.lock().await.update(&access_list);
         info!("access list at [{}] processed successfully: [{:?}]", self.ant_tp_config.access_list_address, access_list);

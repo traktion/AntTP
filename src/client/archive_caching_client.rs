@@ -19,6 +19,10 @@ use crate::model::tar_index_scanner::{ScanResult, TarIndexScanner};
 /// (self-encryption chunk sizes vary and the last chunk can be a few bytes).
 const MIN_READ_BYTES: u64 = 64 * 1024;
 
+/// Marker in the header of the first entry of a tar (both POSIX and GNU), and where it is.
+const TAR_MAGIC: &[u8] = b"ustar";
+const TAR_MAGIC_RANGE: Range<u64> = 257..262;
+
 #[derive(Clone)]
 pub struct ArchiveCachingClient {
     caching_client: CachingClient,
@@ -41,6 +45,9 @@ impl ArchiveCachingClient {
     }
 
     /// Gets the archive at `addr`, parsed from its archive.tar.idx.
+    ///
+    /// Fails with `GetError::ArchiveIndexUnreadable` if the data is a tar, but its end can't be read,
+    /// so it isn't known whether it has an index. Any other error means that it is not an archive.
     pub async fn archive_get(&self, addr: XorName) -> Result<Archive, ArchiveError> {
         let local_self = self.clone();
         let cache_key = format!("{}{}", ARCHIVE_CACHE_KEY, hex::encode(addr));
@@ -51,6 +58,10 @@ impl ArchiveCachingClient {
                     debug!("found archive at [{}]", hex::encode(addr));
                     rmp_serde::to_vec(&Archive::build_from_tar(&addr, bytes))
                         .map_err(|e| anyhow::anyhow!("Failed to serialize archive for [{}]: {}", hex::encode(addr), e))
+                },
+                Err(err @ GetError::ArchiveIndexUnreadable(_)) => {
+                    error!("Failed to retrieve archive at [{}]: {}", hex::encode(addr), err);
+                    Err(anyhow::Error::new(err))
                 },
                 Err(err) => {
                     error!("Failed to retrieve archive at [{}] from hybrid cache: {:?}", hex::encode(addr), err);
@@ -84,6 +95,9 @@ impl ArchiveCachingClient {
     ///
     /// Reads whole chunks backwards from the end of the data, so the index is usually found with
     /// a single chunk fetch. Earlier chunks are only fetched when the index spans them.
+    ///
+    /// If a read fails, the start of the data is read too, to tell a tar, which may have an index,
+    /// from other data, which can't.
     async fn find_tar_index(streaming_client: &StreamingClient, addr: &XorName) -> anyhow::Result<Vec<u8>> {
         let addr_hex = hex::encode(addr);
         let chunk_ranges = streaming_client.get_chunk_ranges(addr).await
@@ -106,11 +120,20 @@ impl ArchiveCachingClient {
                 ScanResult::NeedMore => {
                     let read_range = Self::next_read_range(&chunk_ranges, &mut next_chunk, scanner.buf_start())
                         .ok_or_else(|| anyhow::anyhow!("No archive.tar.idx found for [{}]: no more data to read", addr_hex))?;
-                    let bytes = Self::read_range(streaming_client, addr, &read_range).await?;
-                    scanner.push_front(&bytes);
+                    match Self::read_range(streaming_client, addr, &read_range).await {
+                        Ok(bytes) => scanner.push_front(&bytes),
+                        Err(err) if Self::is_tar(streaming_client, addr).await =>
+                            return Err(anyhow::Error::new(GetError::ArchiveIndexUnreadable(err.to_string()))),
+                        Err(err) => return Err(err),
+                    }
                 },
             }
         }
+    }
+
+    /// Whether the data starts with a tar header. `false` if its start can't be read.
+    async fn is_tar(streaming_client: &StreamingClient, addr: &XorName) -> bool {
+        Self::read_range(streaming_client, addr, &TAR_MAGIC_RANGE).await.is_ok_and(|bytes| bytes == TAR_MAGIC)
     }
 
     /// Returns the range of whole chunks to read next, ending at `buf_start`.
@@ -142,6 +165,10 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use actix_web::web::Data;
+    use foyer::HybridCacheBuilder;
+    use futures_util::FutureExt;
     use saorsa_pqc::ml_dsa_65;
     use tar::{Builder, Header};
     use crate::model::archive::FileSigner;
@@ -284,6 +311,107 @@ mod tests {
         let (streaming_client, reads) = mock_streaming_client(tar.clone(), chunk_ranges(tar.len() as u64, 4_190_208), 0);
         assert!(ArchiveCachingClient::find_tar_index(&streaming_client, &XorName::default()).await.is_err());
         assert_eq!(reads.lock().unwrap().len(), 1);
+    }
+
+    /// Mocks a streaming client serving `data` as chunks of 4,096 bytes, where any read of a byte at or
+    /// after `missing_from` fails, unless `is_restored`.
+    fn mock_missing_chunks(data: Vec<u8>, missing_from: usize, is_restored: Arc<AtomicBool>) -> StreamingClient {
+        let data = Bytes::from(data);
+        let ranges = chunk_ranges(data.len() as u64, 4096);
+        let mut streaming_client = StreamingClient::default();
+        streaming_client.expect_get_chunk_ranges().returning(move |_| Ok(ranges.clone()));
+        streaming_client.expect_download_stream().returning(move |_, from, to| {
+            let end = if to == 0 { data.len() } else { to as usize + 1 };
+            if end > missing_from && !is_restored.load(Ordering::Relaxed) {
+                Err(GetError::RecordNotFound("chunk not found: 572e".to_string()).into())
+            } else {
+                Ok(data.slice(from as usize..end))
+            }
+        });
+        streaming_client
+    }
+
+    async fn create_test_client(streaming_client: StreamingClient) -> ArchiveCachingClient {
+        let cache = Data::new(HybridCacheBuilder::new().memory(1024 * 1024).storage().build().await.unwrap());
+        let mut caching_client = CachingClient::default();
+        caching_client.expect_get_hybrid_cache().return_const(cache.clone());
+        caching_client.expect_clone().returning(move || {
+            let mut caching_client = CachingClient::default();
+            caching_client.expect_get_hybrid_cache().return_const(cache.clone());
+            caching_client
+        });
+        let streaming_client = Arc::new(streaming_client);
+        let mut shared_client = StreamingClient::default();
+        shared_client.expect_clone().returning(move || share(streaming_client.clone()));
+        ArchiveCachingClient::new(caching_client, shared_client)
+    }
+
+    /// A mock that passes its calls on to `streaming_client`, as mocks can't be cloned.
+    fn share(streaming_client: Arc<StreamingClient>) -> StreamingClient {
+        let mut shared_client = StreamingClient::default();
+        let (ranges_client, download_client, clone_client) = (streaming_client.clone(), streaming_client.clone(), streaming_client);
+        shared_client.expect_get_chunk_ranges().returning(move |addr| ranges_client.get_chunk_ranges(addr).now_or_never().unwrap());
+        shared_client.expect_download_stream().returning(move |addr, from, to| download_client.download_stream(addr, from, to).now_or_never().unwrap());
+        shared_client.expect_clone().returning(move || share(clone_client.clone()));
+        shared_client
+    }
+
+    fn is_unreadable(result: &Result<Archive, ArchiveError>) -> bool {
+        matches!(result, Err(ArchiveError::GetError(GetError::ArchiveIndexUnreadable(_))))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_archive_get_unreadable_index_is_not_cached() {
+        let (tar, _) = build_archive(3);
+        let missing_from = tar.len() - 10;
+        let is_restored = Arc::new(AtomicBool::new(false));
+        let client = create_test_client(mock_missing_chunks(tar, missing_from, is_restored.clone())).await;
+
+        let result = client.archive_get(XorName::default()).await;
+        assert!(is_unreadable(&result));
+        assert!(result.err().unwrap().to_string().contains("chunk not found: 572e"));
+
+        is_restored.store(true, Ordering::Relaxed);
+        assert_eq!(client.archive_get(XorName::default()).await.unwrap().vec().len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_archive_get_unreadable_index_spanning_chunks() {
+        // the end can be read, but not all of the index: the reads go backwards, so fail on an earlier chunk
+        let (tar, _) = build_archive(100);
+        let len = tar.len();
+        let data = Bytes::from(tar);
+        let ranges = chunk_ranges(len as u64, 100_000);
+        let last_start = ranges.last().unwrap().start as i64;
+        let mut streaming_client = StreamingClient::default();
+        streaming_client.expect_get_chunk_ranges().returning(move |_| Ok(ranges.clone()));
+        streaming_client.expect_download_stream().returning(move |_, from, to| {
+            if to < 100_000 || to >= last_start {
+                Ok(data.slice(from as usize..to as usize + 1))
+            } else {
+                Err(GetError::NetworkOffline("connection reset".to_string()).into())
+            }
+        });
+        assert!(is_unreadable(&create_test_client(streaming_client).await.archive_get(XorName::default()).await));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_archive_get_not_unreadable() {
+        let (tar, _) = build_archive(3);
+        let len = tar.len();
+        let mut plain_tar = tar.clone();
+        plain_tar.truncate(512 * 3 * 2); // the entries, without the index
+        plain_tar.extend([0; 1024]);
+        let plain_len = plain_tar.len();
+        let never = Arc::new(AtomicBool::new(false));
+        for (case, data, missing_from) in [
+            ("complete tar without an index", plain_tar, plain_len),
+            ("data that is not a tar, with a missing end", vec![7u8; len], len - 10),
+            ("tar whose start is missing too", tar, 0),
+        ] {
+            let result = create_test_client(mock_missing_chunks(data, missing_from, never.clone())).await.archive_get(XorName::default()).await;
+            assert!(result.is_err() && !is_unreadable(&result), "{}", case);
+        }
     }
 
     #[test]

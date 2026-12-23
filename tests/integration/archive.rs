@@ -1,9 +1,12 @@
+use ant_core::data::compute_address;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use bytes::Bytes;
+use chunk_streamer::chunk_encrypter::ChunkEncrypter;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 use crate::{api, disk_api};
-use crate::common::{send_json, str_field, Api};
+use crate::common::{send, send_json, str_field, Api};
 
 pub fn files_form(files: &[(&str, &str)]) -> Form {
     files.iter().fold(Form::new(), |form, (name, content)| {
@@ -129,4 +132,70 @@ async fn create_archive_over_50_mib() {
     let body = response.bytes().await.unwrap();
     assert_eq!(body.len(), content.len());
     assert!(body.as_ref() == content.as_slice(), "large file content differs");
+}
+
+async fn store_chunk(api: &Api, content: Bytes) {
+    send(api.post("http://v1.rest.api/binary/chunk").header("content-type", "application/octet-stream").body(content), 201).await;
+}
+
+/// Stores `data` as public data, without the last chunk of its content. Returns its address and that chunk.
+async fn store_without_last_chunk(api: &Api, data: Vec<u8>) -> (String, Bytes) {
+    let (chunks, data_map) = ChunkEncrypter::new().encrypt(true, Bytes::from(data)).await.unwrap();
+    let last_address = data_map.infos().last().unwrap().dst_hash.0;
+    let mut last_chunk = None;
+    for chunk in chunks {
+        if compute_address(&chunk.content) == last_address {
+            last_chunk = Some(chunk.content);
+        } else {
+            store_chunk(api, chunk.content).await;
+        }
+    }
+    let data_map = Bytes::from(rmp_serde::to_vec(&data_map).unwrap());
+    let address = hex::encode(compute_address(&data_map));
+    store_chunk(api, data_map).await;
+    (address, last_chunk.expect("no last chunk"))
+}
+
+/// Content that differs by `seed`, so that tests don't share chunks.
+fn varied_content(seed: &str, len: usize) -> Vec<u8> {
+    let mut content = vec![0; len];
+    blake3::Hasher::new().update(seed.as_bytes()).finalize_xof().fill(&mut content);
+    content
+}
+
+#[tokio::test]
+async fn tar_with_unreadable_index_errors_until_it_can_be_read() {
+    let api = api();
+    let content = varied_content("unreadable index", 300_000);
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in [("one.bin", content.as_slice()), ("archive.tar.idx", format!("one.bin 512 {}\n", content.len()).as_bytes())] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, data).unwrap();
+    }
+    let (address, last_chunk) = store_without_last_chunk(&api, builder.into_inner().unwrap()).await;
+
+    // at the same time, as each waits for the missing chunk to be looked up on the network
+    let urls = [format!("http://{}/", address), format!("http://{}/one.bin", address), format!("http://v1.rest.api/archive/{}", address)];
+    for error in futures_util::future::join_all(urls.iter().map(|url| send_json(api.get(url), 502))).await {
+        assert!(error["GetError"]["ArchiveIndexUnreadable"].is_string(), "{}", error);
+    }
+
+    store_chunk(&api, last_chunk).await;
+    let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    assert_eq!(item_paths(&listing), vec!["one.bin"]);
+    let file = send(api.get(&format!("http://{}/one.bin", address)), 200).await;
+    assert_eq!(file.bytes().await.unwrap().as_ref(), content);
+}
+
+#[tokio::test]
+async fn data_that_is_not_a_tar_is_served_up_to_a_missing_chunk() {
+    let api = api();
+    // a multiple of 512, as a tar is, so its end is searched for an index
+    let content = varied_content("not a tar", 512 * 600);
+    let (address, _) = store_without_last_chunk(&api, content.clone()).await;
+
+    let response = send(api.get(&format!("http://{}/", address)).header("range", "bytes=0-999"), 206).await;
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &content[..1000]);
 }

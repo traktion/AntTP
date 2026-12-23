@@ -147,6 +147,8 @@ pub enum GetError {
     AccessNotAllowed(String),
     #[error("network is offline: {0}")]
     NetworkOffline(String),
+    #[error("archive index can't be read: {0}")]
+    ArchiveIndexUnreadable(String),
 }
 
 impl error::ResponseError for GetError {
@@ -162,6 +164,7 @@ impl error::ResponseError for GetError {
             GetError::Decode(_) => StatusCode::BAD_REQUEST,
             GetError::AccessNotAllowed(_) => StatusCode::FORBIDDEN,
             GetError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
+            GetError::ArchiveIndexUnreadable(_) => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -178,9 +181,14 @@ impl From<SendError<Box<dyn Command>>> for GetError {
     }
 }
 
+/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index is
+/// kept, so that it isn't taken for a missing one, and anything else is not found.
 impl From<foyer::Error> for GetError {
     fn from(value: foyer::Error) -> Self {
-        Self::RecordNotFound(value.to_string())
+        match value.downcast_ref::<GetError>() {
+            Some(unreadable @ GetError::ArchiveIndexUnreadable(_)) => unreadable.clone(),
+            _ => Self::RecordNotFound(value.to_string()),
+        }
     }
 }
 

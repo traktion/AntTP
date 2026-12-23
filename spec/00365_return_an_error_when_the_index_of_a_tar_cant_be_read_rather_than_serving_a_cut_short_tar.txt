@@ -1,0 +1,34 @@
+## Problem
+
+When AntTP can't download the end of a tar, it can't tell whether the tar has an `archive.tar.idx`. It then treats the tar as if it had no index, and serves it as a plain file with `200 OK`. The client gets a download that is cut short, rather than a file listing or an error that explains the problem.
+
+This happened on a devnet with a 273 MB archive whose last chunks could not be found:
+
+- `GET http://<address>/` returned `200 OK` with the full `content-length`, but the connection ended 1.1 MB early. `tar` reported `Unexpected EOF in archive`.
+- `GET http://<address>/<file>` couldn't find files that are in the archive.
+
+The cause is that `find_tar_index` returns the same kind of error when a tar has no index as when its end can't be read, and the resolver treats every error as "not an archive".
+
+## Expected behaviour
+
+Keep the two cases apart:
+
+| Index lookup | Response |
+|---|---|
+| Found | Serve as an archive, as now |
+| The end was read, and there is no index | Serve as a regular file, as now, including a complete tar without an index |
+| The end couldn't be read, and the data is a tar | `502 Bad Gateway`, with an error saying that the archive index couldn't be read, and why (e.g. the missing chunk) |
+| The end couldn't be read, and the data is not a tar | Serve as now, so e.g. a video with a missing last chunk can still be partly played |
+
+- Data is a tar if it has the `ustar` marker at byte 257. The start of the data is only read for this after the end couldn't be read, so other requests are no slower.
+- The error is not cached, so a later request succeeds once the chunk can be downloaded.
+- If the start can't be read either, serve as now: the download fails in the same way as before.
+
+## Out of scope
+
+A chunk that is missing elsewhere in the tar is not detected. The listing works, and only the files in that chunk fail.
+
+## Tests
+
+- Each of the four cases above.
+- A request succeeds after an earlier one failed as the index couldn't be read.

@@ -72,7 +72,7 @@ impl Command for UpdateBookmarkResolverCommand {
         let file_service = FileService::new(ChunkCachingClient::new(caching_client.clone()), 1);
         
         let bookmark_list = match resolver_service.resolve(&self.ant_tp_config.bookmarks_address, &"", &HeaderMap::new()).await {
-            Some(resolved_address) => match file_service.download_data_bytes(resolved_address.xor_name, 0, 0).await {
+            Ok(Some(resolved_address)) => match file_service.download_data_bytes(resolved_address.xor_name, 0, 0).await {
                 Ok(buf) => {
                     let json = String::from_utf8(buf.to_vec()).unwrap_or(String::new());
                     debug!("json [{}]", json);
@@ -80,7 +80,7 @@ impl Command for UpdateBookmarkResolverCommand {
                 }
                 Err(_) => BookmarkList::default()
             }
-            None => BookmarkList::default()
+            Ok(None) | Err(_) => BookmarkList::default()
         };
         self.bookmark_resolver.lock().await.update(&bookmark_list);
         info!("bookmark list at [{}] processed successfully: [{:?}]", self.ant_tp_config.bookmarks_address, bookmark_list);

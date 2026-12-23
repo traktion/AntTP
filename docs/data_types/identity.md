@@ -220,7 +220,7 @@ Files in archives and PNR zones hold the address of their signer's document, so 
 |---|---|
 | `true` | The signature is valid, the chain is valid back to D0, and the key is `current` or `superseded` |
 | `false` | The signature is invalid, the chain is broken, or the key is `compromised` |
-| `pending` | The signature and chain are valid, but the key is `unresolved` |
+| `pending` | The signature is valid, and so is the chain as far as it could be followed, but the key is `unresolved`. If an identity's address was sent for a file or zone that declares its signer, it may not be known yet whether they are the same identity |
 
 In JSON, `true` and `false` are booleans, and `pending` is a string. Over gRPC, `verified` is only `true` for `true`, and `pending` is set for `pending`.
 

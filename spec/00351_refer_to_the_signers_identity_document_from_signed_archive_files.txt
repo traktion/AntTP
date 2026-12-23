@@ -87,3 +87,5 @@ Then it is verified with the identity document it was signed by, as it was befor
 - **`x-data-signature` in a request** is still used instead of the one in the index. With `declared`, it is checked with the document in the index.
 - An empty `x-signer-public-key` on files is treated as not sent, as for PNR zones. It gave `false` before.
 - `key_status` of the `signature` of a PNR zone is now optional, over REST, gRPC and MCP, as it isn't known without verifying the zone.
+- **Failed lookups:** if an identity address is sent, and the chain of the declared document can't be followed far enough to tell whether they are the same identity, a valid signature is `pending`, not `false`. This applies to PNR zones too.
+- **Staged archives** are signed when they are created, and pushing one to the network doesn't check the identity of the app key again, as anyone's archive can be pushed. This is documented in `docs/archive.md`.

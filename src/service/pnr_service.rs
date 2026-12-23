@@ -7,7 +7,7 @@ use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord, ZoneChunk, ZoneSignature};
 use crate::service::crypto_service::Verified;
-use crate::service::identity_service::{is_expected_signer, Identity, IdentityService, SignerCheck};
+use crate::service::identity_service::{is_other_signer, Identity, IdentityService, SignerCheck};
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::{validate_immutable_record, validate_immutable_records};
@@ -314,7 +314,7 @@ impl PnrService {
         let identity = checked.identity.as_ref();
         let mismatch = if !signature.resolver_address.eq_ignore_ascii_case(resolver_address) {
             Some(format!("the zone was signed for the name at [{}], not for this one at [{}]", signature.resolver_address, resolver_address))
-        } else if let SignerCheck::Expected(expected_signer) = check && !is_expected_signer(expected_signer, &signature.signer, identity) {
+        } else if let SignerCheck::Expected(expected_signer) = check && is_other_signer(expected_signer, &signature.signer, identity, Some(checked.verified)) {
             Some(format!("the zone was not signed by [{}]", expected_signer))
         } else {
             None

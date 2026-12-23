@@ -176,11 +176,11 @@ async fn tar_with_unreadable_index_errors_until_it_can_be_read() {
     }
     let (address, last_chunk) = store_without_last_chunk(&api, builder.into_inner().unwrap()).await;
 
-    for path in ["", "one.bin"] {
-        let error = send_json(api.get(&format!("http://{}/{}", address, path)), 502).await;
+    // at the same time, as each waits for the missing chunk to be looked up on the network
+    let urls = [format!("http://{}/", address), format!("http://{}/one.bin", address), format!("http://v1.rest.api/archive/{}", address)];
+    for error in futures_util::future::join_all(urls.iter().map(|url| send_json(api.get(url), 502))).await {
         assert!(error["GetError"]["ArchiveIndexUnreadable"].is_string(), "{}", error);
     }
-    send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 502).await;
 
     store_chunk(&api, last_chunk).await;
     let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;

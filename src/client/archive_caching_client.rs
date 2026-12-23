@@ -68,7 +68,7 @@ impl ArchiveCachingClient {
                     Err(anyhow::anyhow!("Failed to retrieve archive at [{}] from hybrid cache: {:?}", hex::encode(addr), err))
                 },
             }
-        }).await.map_err(Self::to_get_error)?;
+        }).await?;
         info!("retrieved archive for [{}] from hybrid cache", hex::encode(addr));
         match rmp_serde::from_slice(cache_entry.value()) {
             Ok(archive) => Ok(archive),
@@ -86,17 +86,9 @@ impl ArchiveCachingClient {
         let local_address = *addr;
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&format!("{}{}", ARCHIVE_INDEX_CACHE_KEY, hex::encode(local_address)), || async move {
             Self::find_tar_index(&local_streaming_client, &local_address).await
-        }).await.map_err(Self::to_get_error)?;
+        }).await?;
         info!("retrieved archive index for [{}] from hybrid cache", hex::encode(addr));
         Ok(Bytes::from(cache_entry.value().to_vec()))
-    }
-
-    /// Keeps an `ArchiveIndexUnreadable` error, which the cache returns as the source of its own error.
-    fn to_get_error(err: foyer::Error) -> GetError {
-        match err.downcast_ref::<GetError>() {
-            Some(unreadable @ GetError::ArchiveIndexUnreadable(_)) => unreadable.clone(),
-            _ => err.into(),
-        }
     }
 
     /// Finds the latest archive.tar.idx at the end of the tar and returns its data.

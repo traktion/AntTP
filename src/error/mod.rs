@@ -181,9 +181,14 @@ impl From<SendError<Box<dyn Command>>> for GetError {
     }
 }
 
+/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index is
+/// kept, so that it isn't taken for a missing one, and anything else is not found.
 impl From<foyer::Error> for GetError {
     fn from(value: foyer::Error) -> Self {
-        Self::RecordNotFound(value.to_string())
+        match value.downcast_ref::<GetError>() {
+            Some(unreadable @ GetError::ArchiveIndexUnreadable(_)) => unreadable.clone(),
+            _ => Self::RecordNotFound(value.to_string()),
+        }
     }
 }
 

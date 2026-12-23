@@ -217,6 +217,55 @@ async fn publish_pointer_then_update() {
     assert_eq!(str_field(&fetched, "content"), chunk_b);
 }
 
+/// An update of a pointer that isn't on the network must not create, and pay for, one.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn update_missing_pointer_is_not_found() {
+    let api = api();
+    let name = unique_name("missing-pointer");
+    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let create = json!({ "name": name, "content": TARGET_A });
+    let created = send_json(api.post("http://v1.rest.api/pointer").header("x-data-seed", "My-Recipes").json(&create), 201).await;
+    // updated while its creation is still queued
+    let update = json!({ "name": name, "content": TARGET_B });
+    let updated = send_json(api.put(&url).header("x-data-seed", "My-Recipes").json(&update), 200).await;
+    assert_eq!((&updated["address"], &updated["counter"]), (&created["address"], &json!(1)));
+    wait_for_commands(&api).await;
+
+    let count = async || send_json(api.get("http://v1.rest.api/command"), 200).await["total"].clone();
+    let before = count().await;
+    for is_final in [false, true] {
+        let update = json!({ "name": name, "content": TARGET_A, "is_final": is_final });
+        send(api.put(&url).header("x-data-seed", "my-recipes").json(&update), 404).await;
+    }
+    assert_eq!(count().await, before, "a command was queued");
+    send(api.get(&url).header("x-data-seed", "my-recipes"), 404).await;
+    let fetched = send_json(api.get(&url).header("x-data-seed", "My-Recipes"), 200).await;
+    assert_eq!(str_field(&fetched, "content"), TARGET_B);
+}
+
+/// A pointer that was looked up before another instance created it can be updated straight away,
+/// although "not found" is still cached.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn update_pointer_created_by_another_instance() {
+    let api = api();
+    let name = unique_name("elsewhere");
+    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let seed = unique_name("shared-seed");
+    send(api.get(&url).header("x-data-seed", &seed), 404).await;
+
+    let elsewhere = Api::new(&server_with_seed("elsewhere", &unique_name("elsewhere-app")), "network");
+    let create = json!({ "name": name, "content": TARGET_A });
+    send_json(elsewhere.post("http://v1.rest.api/pointer").header("x-data-seed", &seed).json(&create), 201).await;
+    wait_for_commands(&elsewhere).await;
+
+    let update = json!({ "name": name, "content": TARGET_B });
+    let updated = send_json(api.put(&url).header("x-data-seed", &seed).json(&update), 200).await;
+    assert_eq!(updated["counter"], 1);
+    wait_for_commands(&api).await;
+}
+
 #[tokio::test]
 #[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_archive_from_memory() {

@@ -87,6 +87,11 @@ async fn pointer_tools_take_an_optional_data_seed() {
 
     // not a custom seed, which anyone could guess
     assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal " })).await.is_err());
+
+    // another seed, so there is no pointer to update
+    let mistyped = json!({ "address": name, "name": name, "content": target, "store_type": "memory", "data_seed": "my-recipes" });
+    assert!(call_tool(&mcp, "update_pointer", mistyped).await.is_err());
+    assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "my-recipes" })).await.is_err());
 }
 
 #[tokio::test]

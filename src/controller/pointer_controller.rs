@@ -48,7 +48,9 @@ pub async fn post_pointer(
     ),
     responses(
         (status = OK, description = "Pointer updated successfully", body = Pointer),
-        (status = BAD_REQUEST, description = "Pointer body or x-data-seed was invalid")
+        (status = BAD_REQUEST, description = "Pointer body or x-data-seed was invalid, or the address is not derived from the name and seed"),
+        (status = NOT_FOUND, description = "Pointer was not found. It is not created: use POST to create a pointer"),
+        (status = BAD_GATEWAY, description = "Pointer could not be looked up, e.g. the network is offline")
     ),
 )]
 pub async fn put_pointer(

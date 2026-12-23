@@ -1,0 +1,57 @@
+As a pointer API consumer
+I want an update to fail when the pointer can't be found
+So that a mistyped seed or name doesn't create, and pay for, another pointer
+
+## Background
+
+`PointerCachingClient::pointer_update` looks up the current pointer, and signs a new one (counter 0) if the lookup fails for any reason. That includes a network error, when the pointer may well exist.
+
+When a pointer is updated by name, its address is derived from the same seed and name as its owner, so the check that the address belongs to the owner always passes. A mistyped seed or name then gives a success response with another address, and a paid write is queued. The real pointer is not changed.
+
+This was the case before #328, but is easier to hit since, as any text is a valid custom seed. Updating by address is safer, as a wrong seed is refused.
+
+Given a pointer was created with the seed `My-Recipes`
+When it is updated by name with the seed `my-recipes`
+Then respond with 404
+And no pointer is created, and no command is queued
+
+Given no pointer exists at the address
+When it is updated by name or address
+Then respond with 404
+
+Given the pointer can't be looked up, e.g. the network is offline
+When it is updated
+Then respond with the error of the lookup, rather than creating a pointer
+
+Given a pointer was created, but its write is still queued
+When it is updated
+Then it is updated, as now
+
+Given the gRPC and MCP APIs update pointers
+When the pointer can't be found or looked up
+Then they return an error too
+
+## Notes
+
+- This changes behaviour for clients that use `PUT` to create a pointer. They must use `POST` instead.
+- `pointer_finalize` also goes on when the lookup fails. It is used to create final pointers too (e.g. public PNR pointers), so an update with `is_final` needs its own check.
+- PNR zone updates go through the same code, with the personal seed. Check that they still work. #330 will let PNR requests choose a seed as well.
+- Found when reviewing #335.
+- Include the spec file for this issue, and bump the patch version.
+
+
+Amendments
+
+Given "not found" is cached for longer than a pointer is
+And a pointer was created by another AntTP instance since it was looked up
+When it is updated
+Then look it up on the network again, rather than responding with 404
+
+Given an update has `is_final` set
+When the pointer can't be found or looked up
+Then return the error, as for any other update
+And still create final pointers with `POST`, e.g. public PNR pointers
+
+Given a pointer is updated with a store type of `memory` or `disk`
+When it isn't stored locally
+Then look it up on the network, and respond with 404 or 502 as for `network`

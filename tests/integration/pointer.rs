@@ -140,6 +140,31 @@ async fn pointer_with_custom_seed_is_found_and_updated_by_name() {
     assert_eq!(response.status(), 400);
 }
 
+/// Nothing is stored on the network by these tests, and it may be offline, so a pointer that is
+/// missing is either not found (404) or can't be looked up (502).
+#[tokio::test]
+async fn update_with_a_mistyped_seed_or_name_does_not_create_a_pointer() {
+    let api = api();
+    let name = unique_name("mistyped");
+    let mistyped_name = unique_name("mistyped");
+    let address = create_with_seed(&api, &name, Some("My-Recipes")).await;
+    let original = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
+    let chunk = create_chunk(&api, b"mistyped pointer update").await;
+
+    for (name, seed) in [(&name, "my-recipes"), (&mistyped_name, "My-Recipes")] {
+        let url = format!("http://v1.rest.api/pointer/{}", name);
+        for is_final in [false, true] {
+            let response = api.put(&url).header("x-data-seed", seed)
+                .json(&json!({ "name": name, "content": chunk, "is_final": is_final })).send().await.unwrap();
+            assert!([404, 502].contains(&response.status().as_u16()), "unexpected status [{}]", response.status());
+        }
+        let response = api.get(&url).header("x-data-seed", seed).send().await.unwrap();
+        assert!([404, 502].contains(&response.status().as_u16()), "unexpected status [{}]", response.status());
+    }
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
+    assert_eq!(fetched, original);
+}
+
 #[tokio::test]
 async fn pointer_seed_defaults_to_personal() {
     let api = api();

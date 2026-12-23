@@ -129,7 +129,7 @@ impl PointerService {
 
         info!("Update pointer with name [{}] for target [{}], final [{}]", name, &pointer.content, is_final);
         let record = if is_final {
-            self.pointer_caching_client.pointer_finalize(&secret_key, &owner, target, store_type).await?
+            self.pointer_caching_client.pointer_update_final(&secret_key, &owner, target, store_type).await?
         } else {
             self.pointer_caching_client.pointer_update(&secret_key, &owner, target, store_type).await?
         };
@@ -381,6 +381,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_pointer_not_found_error() {
+        for is_final in [false, true] {
+            let mut mock_pointer_caching_client = MockPointerCachingClient::default();
+            let mut mock_resolver_service = MockResolverService::default();
+            let (data_seed, _) = custom_data_seed();
+            let not_found = |_: &MlDsaSecretKey, _: &MlDsaPublicKey, _, _| Err(GetError::RecordNotFound("none".to_string()).into());
+
+            mock_resolver_service.expect_is_immutable_address().returning(|_| false);
+            mock_pointer_caching_client.expect_pointer_update().times(usize::from(!is_final)).returning(not_found);
+            mock_pointer_caching_client.expect_pointer_update_final().times(usize::from(is_final)).returning(not_found);
+
+            let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
+            let request = pointer_request(Some("test_pointer"), None).with_final(is_final);
+            let result = service.update_pointer("test_pointer".to_string(), request, StoreType::Network, data_seed).await;
+            assert!(matches!(result, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
+        }
+    }
+
+    #[tokio::test]
     async fn test_update_pointer_no_name_error() {
         let service = PointerService::new(MockPointerCachingClient::default(), test_config(), MockResolverService::default());
         let result = service.update_pointer(TARGET_HEX.to_string(), pointer_request(None, None), StoreType::Network, DataSeed::Personal).await;
@@ -492,7 +511,7 @@ mod tests {
         mock_resolver_service.expect_is_immutable_address().returning(|_| false);
         mock_pointer_caching_client.expect_pointer_update().never();
         mock_pointer_caching_client
-            .expect_pointer_finalize()
+            .expect_pointer_update_final()
             .withf(|_, _, t, _| t.kind() == Some(PointerTargetKind::Pointer))
             .times(1)
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));

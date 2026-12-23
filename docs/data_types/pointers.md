@@ -35,6 +35,8 @@ A final pointer cannot be undone, so use it with care.
 ### Create/Update Pointer Flow
 A pointer is created using the private key of a seed (`x-data-seed`). Only someone who knows the seed can update the pointer.
 
+An update never creates a pointer, so a mistyped name or seed doesn't pay for another one. If the pointer can't be found, `PUT` responds with 404. If it can't be looked up, e.g. because the network is offline, it responds with 502. Either way, nothing is written. This is the same for each store type: a pointer that isn't stored locally is looked up on the network.
+
 ```mermaid
 sequenceDiagram
     participant Client
@@ -43,6 +45,9 @@ sequenceDiagram
 
     Client->>AntTP: POST/PUT v1.rest.api/pointer (JSON + x-data-seed)
     AntTP->>AntTP: Derive Pointer Key (Name + Seed)
+    opt PUT
+        AntTP->>AntTP: Find Current Pointer (404 if there is none)
+    end
     AntTP->>Autonomi: Create/Update Pointer (async command)
     AntTP-->>Client: Pointer Address
 ```
@@ -85,17 +90,17 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 
 ### REST API
 *   `POST v1.rest.api/pointer`: Create a new pointer.
-*   `PUT v1.rest.api/pointer/{address or name}`: Update an existing pointer.
+*   `PUT v1.rest.api/pointer/{address or name}`: Update an existing pointer. Use `POST` to create one.
 *   `GET v1.rest.api/pointer/{address or name}`: Retrieve a pointer.
 
 ### MCP Tools
 *   `create_pointer`: Creates a new pointer.
-*   `update_pointer`: Updates an existing pointer.
+*   `update_pointer`: Updates an existing pointer. It is an error if there is none.
 *   `get_pointer`: Retrieves a pointer by its address or name.
 
 ### gRPC API
 *   `CreatePointer`: Create a pointer.
-*   `UpdatePointer`: Update a pointer.
+*   `UpdatePointer`: Update an existing pointer. The status is `NOT_FOUND` if there is none, or `UNAVAILABLE` if it can't be looked up.
 *   `GetPointer`: Retrieve a pointer.
 
 ## Seeds (`x-data-seed`)

@@ -795,7 +795,17 @@ mod tests {
                 Ok(crate::client::Written::new(record, Some(2)))
             };
             client.expect_pointer_create().returning(put(self.pointers.clone(), false));
-            client.expect_pointer_update().returning(put(self.pointers.clone(), false));
+            let update = |pointers: Pointers, final_state: bool| {
+                let put = put(pointers.clone(), final_state);
+                move |secret_key: &MlDsaSecretKey, owner: &ant_core::data::MlDsaPublicKey, target: PointerTarget, store_type| {
+                    if !pointers.lock().unwrap().contains_key(&ant_core::data::pointer_address(owner)) {
+                        return Err(GetError::RecordNotFound("not found".to_string()).into());
+                    }
+                    put(secret_key, owner, target, store_type)
+                }
+            };
+            client.expect_pointer_update().returning(update(self.pointers.clone(), false));
+            client.expect_pointer_update_final().returning(update(self.pointers.clone(), true));
             client.expect_pointer_finalize().returning(put(self.pointers.clone(), true));
             client
         }

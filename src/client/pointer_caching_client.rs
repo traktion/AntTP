@@ -54,6 +54,13 @@ mock! {
             target: PointerTarget,
             store_type: StoreType,
         ) -> Result<Written<Pointer>, PointerError>;
+        pub async fn pointer_update_final(
+            &self,
+            secret_key: &MlDsaSecretKey,
+            owner: &MlDsaPublicKey,
+            target: PointerTarget,
+            store_type: StoreType,
+        ) -> Result<Written<Pointer>, PointerError>;
         pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError>;
         pub async fn pointer_get_fresh(&self, address: &XorName) -> Result<Pointer, PointerError>;
         pub async fn pointer_get_cached(&self, address: &XorName) -> Result<Option<Pointer>, PointerError>;
@@ -111,9 +118,10 @@ impl PointerCachingClient {
         }).await
     }
 
-    /// Signs the next state of a pointer from the currently known record (or a new record if
-    /// none is known) and caches it. For network store type, a command is queued which signs
-    /// one past the counter the network serves, then pays for and publishes it.
+    /// Signs the next state of a pointer from the currently known record and caches it. If the
+    /// pointer can't be found or looked up, that error is returned and nothing is written. For
+    /// network store type, a command is queued which signs one past the counter the network serves,
+    /// then pays for and publishes it.
     pub async fn pointer_update(
         &self,
         secret_key: &MlDsaSecretKey,
@@ -124,12 +132,8 @@ impl PointerCachingClient {
         let (secret_key, owner) = (secret_key.clone(), owner.clone());
         self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
             let address = ant_core::data::pointer_address(&owner);
-            let pointer = match client.pointer_get(&address).await {
-                Ok(current) => current.update(&secret_key, target)
-                    .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer update: {}", e)))?,
-                Err(_) => Pointer::create(&secret_key, &owner, target)
-                    .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer: {}", e)))?,
-            };
+            let pointer = client.pointer_get_to_update(&address).await?.update(&secret_key, target)
+                .map_err(|e| UpdateError::InvalidData(format!("cannot sign pointer update: {}", e)))?;
 
             let mut command_id = None;
             if store_type == StoreType::Network {
@@ -148,6 +152,8 @@ impl PointerCachingClient {
     /// change, and caches it. A pointer target hands the address over to that pointer (a
     /// transfer); a chunk target freezes it. For network store type, a command is queued which
     /// checks the recipient and the close group before paying for and publishing it.
+    ///
+    /// The pointer is created if there is none. Use [`Self::pointer_update_final`] if there must be one.
     pub async fn pointer_finalize(
         &self,
         secret_key: &MlDsaSecretKey,
@@ -155,10 +161,38 @@ impl PointerCachingClient {
         target: PointerTarget,
         store_type: StoreType,
     ) -> Result<Written<Pointer>, PointerError> {
+        self.write_final(secret_key, owner, target, store_type, false).await
+    }
+
+    /// As [`Self::pointer_finalize`], but if the pointer can't be found or looked up, that error is
+    /// returned and nothing is written.
+    pub async fn pointer_update_final(
+        &self,
+        secret_key: &MlDsaSecretKey,
+        owner: &MlDsaPublicKey,
+        target: PointerTarget,
+        store_type: StoreType,
+    ) -> Result<Written<Pointer>, PointerError> {
+        self.write_final(secret_key, owner, target, store_type, true).await
+    }
+
+    async fn write_final(
+        &self,
+        secret_key: &MlDsaSecretKey,
+        owner: &MlDsaPublicKey,
+        target: PointerTarget,
+        store_type: StoreType,
+        must_exist: bool,
+    ) -> Result<Written<Pointer>, PointerError> {
         let (secret_key, owner) = (secret_key.clone(), owner.clone());
         self.write_in_order(ant_core::data::pointer_address(&owner), move |client| async move {
             let address = ant_core::data::pointer_address(&owner);
-            if let Ok(current) = client.pointer_get(&address).await && current.is_terminal() {
+            let current = if must_exist {
+                Some(client.pointer_get_to_update(&address).await?)
+            } else {
+                client.pointer_get(&address).await.ok()
+            };
+            if current.is_some_and(|current| current.is_terminal()) {
                 return Err(UpdateError::InvalidData(format!(
                     "pointer [{}] is already final and can never change", hex::encode(address))).into());
             }
@@ -208,19 +242,36 @@ impl PointerCachingClient {
         self.pointer_get_from_cache(address, true).await
     }
 
+    /// The pointer at `address`, which is about to be updated. "Not found" is cached for longer than
+    /// a pointer is, so it is checked on the network, in case the pointer was created elsewhere since.
+    async fn pointer_get_to_update(&self, address: &XorName) -> Result<Pointer, PointerError> {
+        match self.pointer_get(address).await {
+            Err(PointerError::GetError(GetError::RecordNotFound(_))) => {
+                self.refresh_from_network(address).await?;
+                self.pointer_get(address).await
+            }
+            result => result,
+        }
+    }
+
+    /// Replaces the cache entry of the pointer with what the network holds, unless a newer state is known.
+    async fn refresh_from_network(&self, address: &XorName) -> Result<(), PointerError> {
+        GetPointerCommand::new(
+            self.caching_client.get_client_harness().clone(),
+            self.caching_client.get_hybrid_cache().clone(),
+            address.clone(),
+            self.caching_client.get_ant_tp_config().cached_mutable_ttl,
+            self.caching_client.get_queue_store().clone()
+        ).execute(&crate::client::command::CommandContext::detached()).await
+            .map_err(|e| PointerError::GetError(GetError::NetworkOffline(format!("Failed to refresh pointer for [{}]: {}", hex::encode(address), e))))
+    }
+
     async fn pointer_get_from_cache(&self, address: &XorName, fresh: bool) -> Result<Pointer, PointerError> {
         let address_hex = hex::encode(address);
         let mut cache_item = self.get_cache_item(address).await?;
         if cache_item.has_expired() && fresh {
             debug!("cached pointer [{}] expired - refreshing from network before it is used", address_hex);
-            GetPointerCommand::new(
-                self.caching_client.get_client_harness().clone(),
-                self.caching_client.get_hybrid_cache().clone(),
-                address.clone(),
-                self.caching_client.get_ant_tp_config().cached_mutable_ttl,
-                self.caching_client.get_queue_store().clone()
-            ).execute(&crate::client::command::CommandContext::detached()).await
-                .map_err(|e| PointerError::GetError(GetError::NetworkOffline(format!("Failed to refresh pointer for [{}]: {}", address_hex, e))))?;
+            self.refresh_from_network(address).await?;
             cache_item = self.get_cache_item(address).await?;
         } else if cache_item.has_expired() {
             // serve the cached (positive or negative) entry and refresh it in the background
@@ -344,6 +395,7 @@ mod tests {
     use crate::client::MockCachingClient;
     use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
+    use crate::config::target_network::{Devnet, TargetNetwork};
 
     type Targets = Arc<StdMutex<Vec<String>>>;
 
@@ -355,7 +407,9 @@ mod tests {
 
     fn caching_client_with(cache: Data<HybridCache<String, Vec<u8>>>, queued: Targets, refuse: bool, store: Arc<QueueStore>) -> MockCachingClient {
         let config = AntTpConfig::parse_from(&["anttp"]);
-        let harness = Data::new(Mutex::new(ClientHarness::new(EvmNetwork::ArbitrumOne, config.clone(), store.clone())));
+        // a network without peers, so nothing can be looked up
+        let network = TargetNetwork { evm_network: EvmNetwork::ArbitrumOne, devnet: Some(Devnet { bootstrap_peers: vec![], allow_loopback: true }) };
+        let harness = Data::new(Mutex::new(ClientHarness::new(network, config.clone(), store.clone())));
         let mut client = MockCachingClient::default();
         client.expect_get_hybrid_cache().return_const(cache.clone());
         client.expect_get_queue_store().return_const(store.clone());
@@ -428,6 +482,64 @@ mod tests {
         assert_eq!(signed, expected, "each write must follow on from the one queued before it");
         let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
         assert_eq!(cached.counter(), 8);
+    }
+
+    /// Updates the pointer, to a final state or not, on the network.
+    async fn update(client: &PointerCachingClient, is_final: bool) -> Result<Written<Pointer>, PointerError> {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        if is_final {
+            client.pointer_update_final(&secret_key, &owner, target(1), StoreType::Network).await
+        } else {
+            client.pointer_update(&secret_key, &owner, target(1), StoreType::Network).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_update_of_a_pointer_that_cannot_be_looked_up_writes_nothing() {
+        let (owner, _) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let address = ant_core::data::pointer_address(&owner);
+        for is_final in [false, true] {
+            // a cached "not found" is checked on the network too, as the pointer may exist by now
+            for cached_as_missing in [false, true] {
+                let (client, queued) = pointer_client(false).await;
+                if cached_as_missing {
+                    let missing = rmp_serde::to_vec(&CacheItem::<Vec<u8>>::new(None, 60)).unwrap();
+                    client.caching_client.get_hybrid_cache().insert(PointerCachingClient::cache_key(&address), missing);
+                    assert!(matches!(client.pointer_get(&address).await, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
+                }
+                let result = update(&client, is_final).await;
+                assert!(matches!(result, Err(PointerError::GetError(GetError::NetworkOffline(_)))),
+                    "final [{}], cached as missing [{}]: {:?}", is_final, cached_as_missing, result.err());
+                assert!(queued.lock().unwrap().is_empty());
+                assert!(client.pointer_get_cached(&address).await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_final_pointer_is_created_without_one_to_update() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let (client, queued) = pointer_client(false).await;
+        let created = client.pointer_finalize(&secret_key, &owner, target(1), StoreType::Network).await.unwrap();
+        assert!(created.value.is_terminal());
+        assert_eq!(queued.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_pointer_that_is_only_queued_is_updated() {
+        use crate::client::command::Command;
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        for (is_final, counter) in [(false, 1), (true, FINAL_COUNTER)] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(QueueStore::open(directory.path(), 1024));
+            let cache = Data::new(HybridCacheBuilder::new().memory(16).storage().build().await.unwrap());
+            let caching_client = caching_client_with(cache, Targets::default(), false, store.clone());
+            let pointer = Pointer::create(&secret_key, &owner, target(0)).unwrap();
+            CreatePointerCommand::new(caching_client.get_client_harness().clone(), secret_key.clone(), &pointer, store).save().unwrap();
+
+            let updated = update(&PointerCachingClient::new(caching_client), is_final).await.unwrap();
+            assert_eq!(updated.value.counter(), counter);
+        }
     }
 
     #[test]

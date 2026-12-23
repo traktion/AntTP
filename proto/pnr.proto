@@ -13,6 +13,7 @@ service PnrService {
 }
 
 message PnrZone {
+  // Name of the zone, without dots. Ignored when updating: the name of the request is used.
   string name = 1;
   map<string, PnrRecord> records = 2;
   optional string resolver_address = 3;
@@ -93,6 +94,7 @@ message UpdatePnrRecordRequest {
 }
 
 message GetPnrRequest {
+  // Name of a zone, or of a record in it (e.g. blog.mysite), which returns the zone with only that record.
   string name = 1;
   // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
   optional string data_seed = 2;

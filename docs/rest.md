@@ -22,7 +22,7 @@ curl -x localhost:18888 http://v1.rest.api/command
 
 The API is not served on AntTP's own address (e.g. `http://localhost:18888/command`), nor at a path on other hosts.
 
-Every name under the `api` and `anttp` top level domains is reserved for AntTP's own services. These names are never looked up as bookmarks or PNR names, and unknown ones return `404`.
+Every name under the `api` and `anttp` top level domains is reserved for AntTP's own services. These names are never looked up as bookmarks or PNR names, and unknown ones return `404`. They can't be registered either, see [Reserved Names](pnr.md#reserved-names).
 
 All API responses are JSON or `application/octet-stream`, with `X-Content-Type-Options: nosniff`, so browsers never treat them as another type.
 

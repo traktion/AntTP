@@ -1,0 +1,98 @@
+As an AntTP user
+I want each PNR zone to be the only way to define names beneath it
+So that nobody else can take `squatter.<zone>` once the zone is registered
+
+## Background
+
+A zone (e.g. `mysite`) should own every name beneath it (`squatter.mysite`, `a.b.mysite`), and only its records should define them.
+
+Resolving a host already works this way: `PointerNameResolver::split_name` splits `squatter.mysite` into zone `mysite` and sub-name `squatter`, then looks up the `squatter` record in the `mysite` zone.
+
+But before that, `ResolverService::get_path_parts` looks up the **first** label by itself (see [Records can be taken over](#records-can-be-taken-over)).
+
+Creating and managing zones doesn't work this way either. `PnrService` derives the resolver pointer from the **whole** name:
+
+- `create_mutable_pnr` and `create_immutable_pnr` accept dotted names (`validate_pnr_name` allows `.`). So `squatter.mysite` can be registered and paid for, even when `mysite` is already taken.
+- `get_pnr`, `update_pnr`, `append_pnr` and `update_pnr_record` also use the whole name. So `GET //v1.rest.api/pnr/squatter.mysite` returns the squatter's zone, while a browser opening `squatter.mysite` resolves through the `mysite` zone. The API and the browser disagree.
+
+Today this registration can't be reached from a browser, so the user just loses the payment. It becomes live as soon as `split_name` treats the name differently, for example:
+
+- **Suffix list changes.** `PUBLIC_SUFFIX_LIST` is described as a "representative sample" and is expected to grow. If `app` were added, `squatter.app` would resolve through the squatter's own `squatter.app` zone instead of the `app` zone. Names registered early in this way take over as soon as the list changes.
+- **Any later change** to how names are split.
+
+## Records can be taken over
+
+`get_path_parts` takes the first label of a host, and uses it if it is an address or a registered zone. The rest of the host is then ignored. Reproduced over HTTP on a test server:
+
+1. Zone `mysite` has a `docs` record, and `docs.mysite` serves it.
+2. Someone else registers the zone `docs`.
+3. `docs.mysite` now serves the content of the zone `docs`.
+
+So anyone can take over a record of every zone that has it, by registering its name as a zone. In the same way, `<address>.mysite` and `<address>.com` serve that address, whatever the zone says.
+
+The first label can't simply be ignored, as `mysite.localhost:18888` relies on it to reach AntTP without a proxy.
+
+Given zone `mysite` has a `docs` record, and someone else owns the zone `docs`
+When `docs.mysite` is requested
+Then the `docs` record of `mysite` is used
+
+Given zone `mysite` has no `docs` record
+When `docs.mysite` is requested
+Then it isn't found, whether or not there is a zone `docs`
+
+Given a host ends in `.localhost`, e.g. `docs.mysite.localhost:18888`
+When it is requested
+Then `.localhost` is removed, and the rest is resolved as any other host
+
+## Other gaps found
+
+- **Case:** names aren't made lowercase. `API` and `api` derive different resolver pointers. Browsers lowercase hosts, so a mixed-case registration can't be reached from a browser but can still be read and changed through the API.
+- **Empty labels:** `api.`, `.api` and `a..b` pass validation. `split_name` then works with empty zone or sub-names.
+- **No reserved names:** `api` and `anttp` are used by AntTP itself (`v1.rest.api`, `v1.mcp.api`, `swagger.anttp`). Since #251, requests to hosts under them never reach a PNR lookup, but the names can still be registered and paid for by anyone, and looked up in other ways (see the comment below). `PUBLIC_SUFFIX_LIST` doesn't help here: it changes where the zone boundary falls, but doesn't block names.
+
+## Proposal
+
+- **One rule for names.** Make lowercase and validate in one place, then split with `split_name` everywhere. Create, get, update, append and record updates must all use the same zone name as resolving.
+- **Registering:** only a zone name can be registered, i.e. a name that `split_name` returns unchanged with an empty sub-name (e.g. `mysite`). Refuse `squatter.mysite`, and tell the user to add a `squatter` record to the `mysite` zone instead.
+- **Managing records:** `PUT /pnr/{name}/{record}` and friends act on the zone, so `squatter.mysite` maps to zone `mysite`, record `squatter`.
+- **Reserved TLDs:** add a list (`api`, `anttp`, and the DNS top level domains chosen in #337, e.g. `com`). Resolving any name equal to, or ending in, a reserved TLD returns nothing, before any network lookup. Creating such a name is refused before anything is paid.
+- **No suffix list:** remove `PUBLIC_SUFFIX_LIST`, so that a zone is always the last label. `example.com` is then neither a zone nor a record, as `com` is reserved. Decided in #337, which also defines the format of a name.
+
+Given zone `mysite` is registered
+When someone tries to register `squatter.mysite`
+Then it is refused before anything is paid
+
+Given zone `mysite` with a `squatter` record
+When `squatter.mysite` is resolved by a browser or read through the API
+Then both return the `squatter` record of the `mysite` zone
+
+Given a name that is, or ends in, a reserved TLD, e.g. `api`, `foo.anttp` or `example.com`
+When it is registered or resolved
+Then registering is refused and resolving returns nothing, without a network lookup
+
+Given a name with upper-case letters or empty labels
+When it is registered or resolved
+Then it is made lowercase, or refused if it has empty labels
+
+## Done when
+
+- Names are only registered as zone names, and every PNR endpoint (REST, gRPC and MCP) agrees with the resolver on which zone a name belongs to.
+- Registering a zone never changes what a record of another zone resolves to.
+- Reserved TLDs can't be registered or resolved, but can be used as records (`uk.mysite`).
+- Tests cover dotted names, names ending in a DNS top level domain, mixed case, empty labels and reserved TLDs.
+- `docs/pnr.md` explains zones, records and reserved names, and encourages names without a TLD.
+
+
+## Amendments
+
+- **Hosts never fall back to the path.** A host that isn't found was ignored, and the path was used instead, so `http://docs.mysite/<address>` or `http://example.com/<address>` served anyone's content with the origin of that host. It is now a `404`. The path is only used if the host is an IP address (with any port) or `localhost`. AntTP can no longer be used as a gateway with a host name of its own: #370 adds an option for that.
+- **Only the first part of a path is resolved.** `/<unknown>/<name or address>` served the second part if the first wasn't found.
+- **Ports** are removed from hosts, as `docs.mysite.localhost:18888` needs it.
+- **`localhost` is reserved** as a zone too, as `.localhost` is removed from hosts.
+- **Names beneath a zone in the API:** `GET /pnr/squatter.mysite` returns the zone `mysite` with only its `squatter` record. `PUT` and `PATCH /pnr/squatter.mysite` are refused, as the other records of `mysite` could be lost. `/pnr/squatter.mysite/{record}` is the record `{record}.squatter`.
+- **Status codes:** reading a reserved name is a `404`, and an invalid one a `400`. Creating or updating either is a `400`. `GET /resolve/{name}` is a `404` for both.
+- **The name in the URL is used for updates.** `PUT /pnr/{name}` stored, and signed, the name in the body, which could be another one. That name is now ignored.
+- **Keys of records** are made lowercase too, as hosts are. Two that only differ by case in one request are refused, and so are empty labels.
+- **Length:** 63 characters for each label and 247 for the whole name, from #337. It was 63 for the whole name.
+- **DNS top level domains** are every name of two letters, and a fixed copy of the IANA list, version 2026122300, without the encoded ones (`xn--`).
+- The rest of the format of a name, and seeds, are left to #337.

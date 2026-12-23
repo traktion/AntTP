@@ -92,10 +92,7 @@ async fn fetch_public_data(
     if reserved_host::of_request(request.head()).is_some() {
         return Ok(reserved_host::not_found().await);
     }
-    // a request addressed to AntTP itself (e.g. 127.0.0.1:18888) has no name in its host to
-    // resolve, so skip the (network) name lookup and resolve the path only
-    let host = if ant_tp_config.is_own_host(conn.host()) { "" } else { conn.host() };
-    match resolver_service_data.resolve(host, &path.into_inner(), &request.headers()).await? {
+    match resolver_service_data.resolve(conn.host(), &path.into_inner(), &request.headers()).await? {
         Some(resolved_address) => {
             let header_builder = HeaderBuilder::new(resolved_address.ttl);
             if !resolved_address.is_allowed {

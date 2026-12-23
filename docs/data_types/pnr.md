@@ -54,7 +54,7 @@ sequenceDiagram
     participant Autonomi
 
     Client->>AntTP: GET http://[SUB.]NAME/
-    AntTP->>AntTP: Derive Public Pointer Address (Resolver Seed + Name)
+    AntTP->>AntTP: Derive Public Pointer Address (Resolver Seed + Zone Name)
     AntTP->>Cache: Check Pointer Cache
     alt Cache Miss
         AntTP->>Autonomi: Follow Pointer Chain to Zone
@@ -82,6 +82,8 @@ sequenceDiagram
 *   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
 *   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name, verifying its signature if it is signed.
 *   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone, with the version and signature of the zone. An `ID` record has its `identity` too, resolved to the head of its chain. `x-store-type: memory` or `disk` only looks up its pointers in the local cache.
+
+Only a zone name, without dots, can be registered. For what the endpoints do with a name beneath a zone, e.g. `blog.mysite`, see [Names in the API](../pnr.md#names-in-the-api).
 
 A record is of the type `A`, with an `address`, `TXT`, with a `text` that is stored in the zone, or `ID`, with the `address` of the first document of an identity, which only immutable zones can have. See [Records and Sub-names](../pnr.md#records-and-sub-names) and [ID Records](../pnr.md#id-records). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
 

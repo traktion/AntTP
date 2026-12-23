@@ -79,7 +79,39 @@ Do the same to finish registering a mutable name if only its personal pointer wa
 
 Names are first-come, first-served. AntTP checks the name is free before paying for anything, and the network refuses a second final state for the same public pointer. As with any shared namespace, two people racing for the same new name may compete until the first registration settles.
 
-Names may contain 1-63 letters, digits, `-` or `.`, and must not start or end with `-`.
+### Zones and Names
+
+A zone is always the last label of a name, and owns every name beneath it. `blog.mysite` is the `blog` record of the zone `mysite`, and `a.b.mysite` is its `a.b` record. Nobody else can take them, even by registering a zone called `blog`, and a name without a record is not found.
+
+*   **Only zones can be registered.** Registering `blog.mysite` is refused with a `400`: add a `blog` record to the zone `mysite` instead.
+*   **Format:** each label between the dots has 1-63 letters, digits or `-`, and must not start or end with `-`. A whole name has 247 characters at most.
+*   **Lowercase:** names and the keys of records are made lowercase, as browsers do with hosts, so `MySite` and `mysite` are the same name.
+
+**You don't need a TLD.** DNS needs top level domains so that each can be managed separately, but a PNR zone is managed by its owner, so prefer `mysite` to a longer name. Use records to divide it, e.g. `uk.mysite` and `us.mysite`.
+
+#### Reserved Names
+
+These can't be zones, so registering them, or any name that ends with them, is refused before anything is paid for, and they are never found or looked up on the network:
+
+*   `api` and `anttp`, which AntTP uses for its own services, e.g. `v1.rest.api`.
+*   `localhost`, see [Hosts](#hosts).
+*   DNS top level domains, so that PNR names can't imitate DNS names such as `example.com`: every name of two letters, and a fixed copy of the IANA list, e.g. `com`, `app` and `google`. Domains that are added to DNS later are not reserved, unless they have two letters.
+
+They can be used as records, e.g. `uk.mysite` or `api.mysite`.
+
+#### Hosts
+
+| Host | What is served |
+|---|---|
+| An address, e.g. `http://<address>/file.txt` | What is at the address |
+| A name, e.g. `http://blog.mysite/file.txt` | What the record of the name leads to |
+| AntTP itself: an IP address or `localhost`, e.g. `http://localhost:18888/blog.mysite/file.txt` | The address or name at the start of the path |
+
+`.localhost` and the port are removed first, so `http://blog.mysite.localhost:18888/` reaches `blog.mysite` without a proxy.
+
+Any other host is a `404`, whatever its path is. Otherwise anyone's content could be served as if it was from that host.
+
+> **Breaking change in 0.27.38:** the path was used before if the host wasn't found, so AntTP could be reached by a host name of its own, e.g. `http://gateway.example.com/<address>`. Use its IP address or `localhost` instead. `<address>.example.com` no longer leads to the address either.
 
 ### Records and Sub-names
 
@@ -118,6 +150,18 @@ A `TXT` record stores a small text in the zone itself, so there is nothing else 
 
 Use `GET v1.rest.api/pnr/{name}/{record}` to read one record as JSON.
 
+#### Names in the API
+
+`{name}` is usually a zone. For a name beneath one, the API uses the same record as a host does:
+
+| Request | With `blog.mysite` as the name |
+|---|---|
+| `GET /pnr/{name}` | The zone `mysite`, with only its `blog` record, or a `404` if it has none |
+| `GET` or `PUT /pnr/{name}/{record}` | The record `{record}.blog` of the zone `mysite` |
+| `PUT` or `PATCH /pnr/{name}` | Refused with a `400`, as the other records of the zone could be lost |
+
+The `{name}` in the path chooses the zone to update. The `name` in the body is ignored. The same applies to gRPC and MCP.
+
 > **Breaking change in 0.27.28:** the `X` record type was removed, as it did the same as `A`. AntTP can't read a zone with an `X` record any more. Replace all of its records with `PUT v1.rest.api/pnr/{name}`, using `A` instead. This is not possible for an immutable zone, nor for a zone in the `personal` namespace. Versions before 0.27.28 can't read a zone with a `TXT` record.
 
 #### ID Records
@@ -148,8 +192,6 @@ An `ID` record gives an [identity](data_types/identity.md) a name, which is easi
 *   The record can never be changed. If the identity is abandoned, e.g. both of its seeds are lost, the name leads to it for good.
 
 Zones and archives refer to a signer by the address of a document, which needs no name: a name is for people to share and remember. Verifying a signature with a name (`x-signer-public-key`, or `POST v1.rest.api/crypto/verify/{public_key}`) is not supported: use the address of a document.
-
-Names ending in a common public suffix are split DNS-style, so `blog.mysite.com` is the `blog` record in the `mysite.com` zone.
 
 ### Transferring Ownership
 

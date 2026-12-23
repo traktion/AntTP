@@ -1,89 +1,18 @@
 use ant_core::data::{MlDsaSecretKey, PointerTargetKind, XorName};
 use log::{debug, error, warn};
 use std::collections::HashSet;
-use once_cell::sync::Lazy;
 #[double]
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
 use crate::model::pnr::{PnrRecordContent, ZoneChunk};
+use crate::model::pnr_name::PnrName;
 use crate::service::{pointer_key_from_name, validate_immutable_address};
 use mockall::mock;
 use mockall_double::double;
 
 /// Maximum pointer hops followed when resolving a name (guards against cycles).
 const MAX_POINTER_HOPS: usize = 10;
-
-static PUBLIC_SUFFIX_LIST: Lazy<HashSet<&'static str>> = Lazy::new(|| {
-    let mut s = HashSet::new();
-    // TLDs (representative sample)
-    s.insert("com");
-    s.insert("org");
-    s.insert("net");
-    s.insert("edu");
-    s.insert("gov");
-    s.insert("io");
-    s.insert("uk");
-    s.insert("de");
-    s.insert("jp");
-    s.insert("fr");
-    s.insert("au");
-    s.insert("ca");
-    s.insert("it");
-    s.insert("ch");
-    s.insert("nl");
-    s.insert("no");
-    s.insert("se");
-    s.insert("es");
-    s.insert("pt");
-    s.insert("gr");
-    s.insert("ru");
-    s.insert("cn");
-    s.insert("in");
-    s.insert("br");
-    s.insert("za");
-    s.insert("mx");
-    s.insert("ar");
-    s.insert("cl");
-    s.insert("co");
-    s.insert("pe");
-    s.insert("ve");
-    s.insert("ec");
-    s.insert("uy");
-    s.insert("py");
-    s.insert("bo");
-    s.insert("gy");
-    s.insert("sr");
-    s.insert("gf");
-
-    // SLDs (representative sample)
-    s.insert("co.uk");
-    s.insert("org.uk");
-    s.insert("me.uk");
-    s.insert("com.au");
-    s.insert("org.au");
-    s.insert("com.br");
-    s.insert("org.br");
-    s.insert("com.cn");
-    s.insert("org.cn");
-    s.insert("net.cn");
-    s.insert("ac.uk");
-    s.insert("gov.uk");
-    s.insert("ltd.uk");
-    s.insert("plc.uk");
-    s.insert("sch.uk");
-    s.insert("co.jp");
-    s.insert("or.jp");
-    s.insert("ne.jp");
-    s.insert("ac.jp");
-    s.insert("ad.jp");
-    s.insert("ed.jp");
-    s.insert("go.jp");
-    s.insert("gr.jp");
-    s.insert("lg.jp");
-
-    s
-});
 
 /// What a name leads to.
 #[derive(Debug, PartialEq, Eq)]
@@ -127,7 +56,6 @@ pub struct PointerNameResolver {
 mock! {
     pub PointerNameResolver {
         pub fn new(pointer_caching_client: PointerCachingClient, chunk_caching_client: ChunkCachingClient, resolver_secret_key: MlDsaSecretKey, ttl_default: u64) -> Self;
-        pub async fn is_resolved(&self, name: &String) -> bool;
         pub async fn resolve(&self, name: &String) -> Option<ResolvedRecord>;
     }
     impl Clone for PointerNameResolver {
@@ -149,63 +77,16 @@ impl PointerNameResolver {
         PointerNameResolver { pointer_caching_client, chunk_caching_client, resolver_secret_key, ttl_default }
     }
 
-    pub async fn is_resolved(&self, name: &String) -> bool {
-        self.resolve(name).await.is_some()
-    }
-
-    pub fn validate_pnr_name(name: &str) -> bool {
-        if name.is_empty() || name.len() > 63 {
-            return false;
-        }
-        if name.starts_with('-') || name.ends_with('-') {
-            return false;
-        }
-        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-    }
-
-    fn split_name(name: &str) -> (String, String) {
-        let parts: Vec<&str> = name.split('.').collect();
-        if parts.len() <= 1 {
-            return (name.to_string(), "".to_string());
-        }
-
-        // Check for known SLDs (2 parts)
-        if parts.len() >= 3 {
-            let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-            if PUBLIC_SUFFIX_LIST.contains(last_two.as_str()) {
-                let zone_name = format!("{}.{}", parts[parts.len() - 3], last_two);
-                let sub_name = parts[..parts.len() - 3].join(".");
-                return (zone_name, sub_name);
-            }
-        }
-
-        // Check for known TLDs (1 part)
-        if parts.len() >= 2 {
-            let last_one = parts[parts.len() - 1];
-            if PUBLIC_SUFFIX_LIST.contains(last_one) {
-                let zone_name = format!("{}.{}", parts[parts.len() - 2], last_one);
-                let sub_name = parts[..parts.len() - 2].join(".");
-                return (zone_name, sub_name);
-            }
-        }
-
-        // Special case: "test.name" in tests is often used as a single part zone name
-        // or the second part is not in our restricted sample TLD list.
-        // If we have "test.name", we might want "test.name" to be the zone name if it's treated as a single PNR name.
-        // But traditional PNR names might not have dots unless they are sub-names.
-        
-        // If the last part is not a known TLD/SLD, we assume the last part IS the zone name.
-        let zone_name = parts[parts.len() - 1].to_string();
-        let sub_name = parts[..parts.len() - 1].join(".");
-        (zone_name, sub_name)
-    }
-
+    /// What the record of the name leads to. Only the zone of the name is looked up, and nothing is for
+    /// a name that is invalid, or in a reserved zone.
     pub async fn resolve(&self, name: &String) -> Option<ResolvedRecord> {
-        if !Self::validate_pnr_name(name) {
-            return None;
-        }
-
-        let (zone_name, sub_name) = Self::split_name(name);
+        let PnrName { zone: zone_name, record: sub_name } = match PnrName::parse(name) {
+            Ok(name) => name,
+            Err(e) => {
+                debug!("not resolved: {}", e);
+                return None;
+            }
+        };
         let (resolver_owner, _) = pointer_key_from_name(&self.resolver_secret_key, zone_name.as_str());
         let resolver_address = ant_core::data::pointer_address(&resolver_owner);
         debug!("resolve: name={}, zone_name={}, sub_name={}, resolver_address={}", name, zone_name, sub_name, hex::encode(resolver_address));
@@ -340,7 +221,7 @@ mod tests {
     }
 
     fn zone_chunk(records: HashMap<String, PnrRecord>) -> DataChunk {
-        DataChunk::from_content(ZoneChunk::write("zone", &records, &"0".repeat(64), None).unwrap())
+        DataChunk::from_content(ZoneChunk::write("myzone", &records, &"0".repeat(64), None).unwrap())
     }
 
     /// Mock pointer client serving the given records by address (anything else is not found).
@@ -382,29 +263,22 @@ mod tests {
         vec![Pointer::sign(&sk, &owner, FINAL_COUNTER, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap()]
     }
 
-    #[test]
-    fn test_validate_pnr_name() {
-        assert!(PointerNameResolver::validate_pnr_name("test"));
-        assert!(PointerNameResolver::validate_pnr_name("test-name"));
-        assert!(PointerNameResolver::validate_pnr_name("sub.test-name"));
-        assert!(PointerNameResolver::validate_pnr_name("a".repeat(63).as_str()));
-
-        assert!(!PointerNameResolver::validate_pnr_name(""));
-        assert!(!PointerNameResolver::validate_pnr_name("-test"));
-        assert!(!PointerNameResolver::validate_pnr_name("test-"));
-        assert!(!PointerNameResolver::validate_pnr_name("a".repeat(64).as_str()));
-        assert!(!PointerNameResolver::validate_pnr_name("test_name"));
+    #[tokio::test]
+    async fn test_reserved_and_malformed_names_are_not_looked_up() {
+        // the mocks panic on any lookup
+        let resolver = PointerNameResolver::new(MockPointerCachingClient::default(), MockChunkCachingClient::default(), resolver_key(), 3600);
+        for name in ["api", "v1.rest.api", "foo.anttp", "com", "example.com", "example.co.uk", "localhost", "zone.", ".zone", "a..zone", "my_zone", RECORD_ADDRESS] {
+            assert!(resolver.resolve(&name.to_string()).await.is_none(), "{}", name);
+        }
     }
 
-    #[test]
-    fn test_split_name() {
-        assert_eq!(PointerNameResolver::split_name("zone"), ("zone".to_string(), "".to_string()));
-        assert_eq!(PointerNameResolver::split_name("sub.zone"), ("zone".to_string(), "sub".to_string()));
-        assert_eq!(PointerNameResolver::split_name("sub1.sub2.zone"), ("zone".to_string(), "sub1.sub2".to_string()));
-        assert_eq!(PointerNameResolver::split_name("zone.com"), ("zone.com".to_string(), "".to_string()));
-        assert_eq!(PointerNameResolver::split_name("sub.zone.com"), ("zone.com".to_string(), "sub".to_string()));
-        assert_eq!(PointerNameResolver::split_name("zone.co.uk"), ("zone.co.uk".to_string(), "".to_string()));
-        assert_eq!(PointerNameResolver::split_name("sub.zone.co.uk"), ("zone.co.uk".to_string(), "sub".to_string()));
+    #[tokio::test]
+    async fn test_resolve_mixed_case_and_reserved_names_of_records() {
+        let chunk = zone_chunk(HashMap::from([("uk".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60))]));
+        let resolver = resolver(pointers(mutable_zone("myzone", &chunk)), chunks(chunk));
+        for name in ["uk.myzone", "UK.MyZone"] {
+            assert_eq!(resolver.resolve(&name.to_string()).await.unwrap().content, address(RECORD_ADDRESS), "{}", name);
+        }
     }
 
     #[tokio::test]
@@ -412,7 +286,6 @@ mod tests {
         let resolver = resolver(pointers(vec![]), MockChunkCachingClient::default());
         assert!(resolver.resolve(&"".to_string()).await.is_none());
         assert!(resolver.resolve(&"unknown".to_string()).await.is_none());
-        assert!(!resolver.is_resolved(&"unknown".to_string()).await);
     }
 
     #[tokio::test]
@@ -421,15 +294,15 @@ mod tests {
             ("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 120)),
             ("www".to_string(), PnrRecord::a("not-immutable-is-ok-when-mutable".to_string(), 30)),
         ]));
-        let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
+        let resolver = resolver(pointers(mutable_zone("myzone", &chunk)), chunks(chunk));
 
-        let default = resolver.resolve(&"zone".to_string()).await.unwrap();
+        let default = resolver.resolve(&"myzone".to_string()).await.unwrap();
         assert_eq!(default.content, address(RECORD_ADDRESS));
         assert_eq!(default.ttl, 120);
-        let sub = resolver.resolve(&"www.zone".to_string()).await.unwrap();
+        let sub = resolver.resolve(&"www.myzone".to_string()).await.unwrap();
         assert_eq!(sub.content, address("not-immutable-is-ok-when-mutable"));
         assert_eq!(sub.ttl, 30);
-        assert!(resolver.resolve(&"missing.zone".to_string()).await.is_none());
+        assert!(resolver.resolve(&"missing.myzone".to_string()).await.is_none());
     }
 
     #[tokio::test]
@@ -438,11 +311,11 @@ mod tests {
             ("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60)),
             ("bad".to_string(), PnrRecord::a("short".to_string(), 60)),
         ]));
-        let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk));
+        let resolver = resolver(pointers(immutable_zone("myzone", &chunk)), chunks(chunk));
 
-        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
+        assert_eq!(resolver.resolve(&"myzone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
         // immutable zones may only point at immutable addresses
-        assert!(resolver.resolve(&"bad.zone".to_string()).await.is_none());
+        assert!(resolver.resolve(&"bad.myzone".to_string()).await.is_none());
     }
 
     #[tokio::test]
@@ -451,15 +324,15 @@ mod tests {
         let records = |default: PnrRecord| HashMap::from([("".to_string(), default), ("empty".to_string(), PnrRecord::txt("".to_string(), 30))]);
         for zone in [mutable_zone, immutable_zone] {
             let chunk = zone_chunk(records(PnrRecord::txt("hello".to_string(), 120)));
-            let text = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
-            let default = text.resolve(&"zone".to_string()).await.unwrap();
+            let text = resolver(pointers(zone("myzone", &chunk)), chunks(chunk));
+            let default = text.resolve(&"myzone".to_string()).await.unwrap();
             assert_eq!((default.content, default.ttl), (ResolvedContent::Text("hello".to_string()), 120));
-            assert_eq!(text.resolve(&"empty.zone".to_string()).await.unwrap().content, ResolvedContent::Text("".to_string()));
+            assert_eq!(text.resolve(&"empty.myzone".to_string()).await.unwrap().content, ResolvedContent::Text("".to_string()));
 
             // an invalid record is not served as the zone itself
             let chunk = zone_chunk(records(invalid.clone()));
-            let resolver = resolver(pointers(zone("zone", &chunk)), chunks(chunk));
-            assert!(resolver.resolve(&"zone".to_string()).await.is_none());
+            let resolver = resolver(pointers(zone("myzone", &chunk)), chunks(chunk));
+            assert!(resolver.resolve(&"myzone".to_string()).await.is_none());
         }
     }
 
@@ -470,53 +343,53 @@ mod tests {
             ("bad".to_string(), PnrRecord::id("short".to_string(), 60)),
         ]);
         let chunk = zone_chunk(records());
-        let immutable = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk));
-        let resolved = immutable.resolve(&"zone".to_string()).await.unwrap();
+        let immutable = resolver(pointers(immutable_zone("myzone", &chunk)), chunks(chunk));
+        let resolved = immutable.resolve(&"myzone".to_string()).await.unwrap();
         assert_eq!((resolved.content, resolved.ttl), (ResolvedContent::Identity(RECORD_ADDRESS.to_string()), 60));
-        assert!(immutable.resolve(&"bad.zone".to_string()).await.is_none());
+        assert!(immutable.resolve(&"bad.myzone".to_string()).await.is_none());
 
         // e.g. written by another client
         let chunk = zone_chunk(records());
-        let mutable = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
-        assert!(mutable.resolve(&"zone".to_string()).await.is_none());
+        let mutable = resolver(pointers(mutable_zone("myzone", &chunk)), chunks(chunk));
+        assert!(mutable.resolve(&"myzone".to_string()).await.is_none());
 
         // a resolver pointer that is not final could still be redirected
         let chunk = zone_chunk(records());
-        let (owner, sk) = resolver_owner("zone");
+        let (owner, sk) = resolver_owner("myzone");
         let not_final = Pointer::create(&sk, &owner, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap();
         let resolver = resolver(pointers(vec![not_final]), chunks(chunk));
-        assert!(resolver.resolve(&"zone".to_string()).await.is_none());
+        assert!(resolver.resolve(&"myzone".to_string()).await.is_none());
     }
 
     #[tokio::test]
     async fn test_resolve_signed_zone() {
         // hosts are resolved without checking the signature, which the API reports
         let records = HashMap::from([("".to_string(), PnrRecord::a(RECORD_ADDRESS.to_string(), 60))]);
-        let bytes = ZoneChunk::write("zone", &records, &"0".repeat(64), Some((&resolver_key(), &"1".repeat(64)))).unwrap();
+        let bytes = ZoneChunk::write("myzone", &records, &"0".repeat(64), Some((&resolver_key(), &"1".repeat(64)))).unwrap();
         let chunk = DataChunk::from_content(bytes);
-        let resolver = resolver(pointers(mutable_zone("zone", &chunk)), chunks(chunk));
+        let resolver = resolver(pointers(mutable_zone("myzone", &chunk)), chunks(chunk));
 
-        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
+        assert_eq!(resolver.resolve(&"myzone".to_string()).await.unwrap().content, address(RECORD_ADDRESS));
     }
 
     #[tokio::test]
     async fn test_resolve_pointer_target_without_zone_records() {
         // a resolver pointer to a non-zone chunk resolves the bare name to the chunk itself
         let chunk = DataChunk::from_content(Bytes::from_static(b"not a pnr zone"));
-        let resolver = resolver(pointers(immutable_zone("zone", &chunk)), chunks(chunk.clone()));
+        let resolver = resolver(pointers(immutable_zone("myzone", &chunk)), chunks(chunk.clone()));
 
-        assert_eq!(resolver.resolve(&"zone".to_string()).await.unwrap().content, address(&hex::encode(chunk.address)));
-        assert!(resolver.resolve(&"www.zone".to_string()).await.is_none());
+        assert_eq!(resolver.resolve(&"myzone".to_string()).await.unwrap().content, address(&hex::encode(chunk.address)));
+        assert!(resolver.resolve(&"www.myzone".to_string()).await.is_none());
     }
 
     #[tokio::test]
     async fn test_resolve_pointer_cycle_aborts() {
-        let (owner, sk) = resolver_owner("zone");
+        let (owner, sk) = resolver_owner("myzone");
         let (other_owner, other_sk) = ml_dsa_65().generate_keypair_from_seed(&[5u8; 32]);
         let public = Pointer::create(&sk, &owner, PointerTarget::new(PointerTargetKind::Pointer, pointer_address(&other_owner))).unwrap();
         let back = Pointer::create(&other_sk, &other_owner, PointerTarget::new(PointerTargetKind::Pointer, pointer_address(&owner))).unwrap();
         let resolver = resolver(pointers(vec![public, back]), MockChunkCachingClient::default());
 
-        assert!(resolver.resolve(&"zone".to_string()).await.is_none());
+        assert!(resolver.resolve(&"myzone".to_string()).await.is_none());
     }
 }

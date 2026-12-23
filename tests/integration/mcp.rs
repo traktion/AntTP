@@ -172,7 +172,7 @@ async fn pnr_tools_sign_zones() {
     let created = call_tool(&mcp, "create_pnr_zone", write).await.unwrap();
     assert_eq!((&created["is_signed"], &created["signature"]["document"]), (&json!(true), &json!(document)));
 
-    for (signer, verified) in [(document.to_string(), true), ("ab".repeat(32), false)] {
+    for (signer, verified) in [(document.to_string(), true), ("declared".to_string(), true), ("ab".repeat(32), false)] {
         let get = json!({ "name": name, "store_type": "memory", "signer_public_key": signer });
         let fetched = call_tool(&mcp, "get_pnr_zone", get.clone()).await.unwrap();
         assert_eq!((&fetched["is_signed"], &fetched["signature"]["verified"]), (&json!(true), &json!(verified)), "{}", fetched);

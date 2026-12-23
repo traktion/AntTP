@@ -166,7 +166,18 @@ To check a signature while getting a public data file, send the signer's public 
 
 Instead of a public key, both take the address of an [identity document](data_types/identity.md), which holds the signer's key and can be rotated. The key and its chain are checked too: `verified` (and `x-data-signature-verified`) can then also be `pending`, when the status of the key could not be found, and the response has `key_status`, `identity` and `head` (`x-signer-key-status` and `x-signer-identity` on files). Identities are created, rotated and resolved with `/identity` (see [Identity Documents](data_types/identity.md)).
 
-Files in an [archive](archive.md#the-index) are signed when AntTP creates it, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`.
+Files in an [archive](archive.md#the-index) are signed when AntTP adds them, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`.
+
+If the signer has an identity, the index also has the address of their identity document for each file. `x-signer-public-key` then says who to check the signature with:
+
+| `x-signer-public-key` | The signature of the file is checked with |
+|---|---|
+| Not sent | Nothing. The signature is not checked, so the response isn't held up |
+| `declared` | The key of the document in the index: whoever the archive says signed it. Nothing is checked if there is none, e.g. for files signed without an identity |
+| A public key | That key |
+| The address of an identity document | The key of the document in the index, which must be of the same identity, so files signed before or after a rotation match. If there is none, the key of the document sent |
+
+`declared` shows who signed a file, not that they are who you expect: an impostor's file is verified with the impostor's identity. Check `x-signer-identity` too. It only applies to what declares a signer, i.e. files in archives and [PNR zones](data_types/pnr.md#verifying).
 
 The `xorname` is the hash of the file's content, so AntTP hashes the content to check that it matches. As headers are sent before the body, the response waits for the file to be downloaded and hashed, for up to `--signature-hash-timeout` seconds (`25` by default) from when the request arrived. Only requests with `x-signer-public-key` wait, and not if the signature is not valid, as `false` is then known without the content. A hash is remembered in the cache, so a file is not hashed again when it is next asked for:
 

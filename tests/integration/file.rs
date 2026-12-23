@@ -211,7 +211,7 @@ async fn archive_file_range_is_verified_once_hashed() {
 }
 
 /// A tar whose index pairs `data.txt` with the `xorname` and signature of other content.
-fn tar_with_index(content: &str, index_line: impl Fn(u64, u64) -> String) -> Vec<u8> {
+pub fn tar_with_index(content: &str, index_line: impl Fn(u64, u64) -> String) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_size(content.len() as u64);

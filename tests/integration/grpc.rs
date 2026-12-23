@@ -223,11 +223,11 @@ mod pnr {
         assert_eq!((created.is_signed, created.version), (Some(true), Some(0)));
         assert_eq!(created.signature.unwrap().document, document);
 
-        for (signer, verified) in [(document.clone(), "true"), ("ab".repeat(32), "false")] {
+        for (signer, verified) in [(document.clone(), "true"), ("declared".to_string(), "true"), ("ab".repeat(32), "false")] {
             let request = GetPnrRequest { name: name.clone(), signer_public_key: Some(signer.clone()), store_type: Some("memory".to_string()), ..Default::default() };
             let fetched = client.get_pnr(request).await.unwrap().into_inner().pnr_zone.unwrap();
             let signature = fetched.signature.unwrap();
-            assert_eq!((fetched.is_signed, signature.verified.as_deref(), signature.key_status.as_str()), (Some(true), Some(verified), "current"), "{}", signer);
+            assert_eq!((fetched.is_signed, signature.verified.as_deref(), signature.key_status.as_deref()), (Some(true), Some(verified), Some("current")), "{}", signer);
 
             let request = GetPnrRecordRequest { name: name.clone(), signer_public_key: Some(signer), store_type: Some("memory".to_string()), ..Default::default() };
             let record = client.get_pnr_record(request).await.unwrap().into_inner();

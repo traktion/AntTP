@@ -7,6 +7,7 @@ use actix_web::http::header::ContentType;
 use hex::FromHexError;
 use crate::error::{CreateError, GetError, UpdateError};
 use crate::error::chunk_error::ChunkError;
+use crate::error::identity_error::IdentityError;
 use crate::error::public_data_error::PublicDataError;
 
 #[derive(Error, Debug, Serialize)]
@@ -19,6 +20,15 @@ pub enum ArchiveError {
     GetError(GetError),
     #[error("chunk error: {0}")]
     ChunkError(ChunkError),
+    /// The identity of the app key can't sign the files
+    #[error("identity error: {0}")]
+    IdentityError(Box<IdentityError>),
+}
+
+impl From<IdentityError> for ArchiveError {
+    fn from(value: IdentityError) -> Self {
+        Self::IdentityError(Box::new(value))
+    }
 }
 
 impl From<CreateError> for ArchiveError {
@@ -85,6 +95,7 @@ impl actix_web::ResponseError for ArchiveError {
             ArchiveError::CreateError(v) => v.status_code(),
             ArchiveError::UpdateError(v) => v.status_code(),
             ArchiveError::ChunkError(v) => v.status_code(),
+            ArchiveError::IdentityError(v) => v.status_code(),
         }
     }
 

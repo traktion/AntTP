@@ -36,6 +36,32 @@ use crate::service::pointer_service::PointerService;
 /// Most documents followed in a chain, either way.
 pub const MAX_CHAIN_LENGTH: usize = 256;
 
+/// Given as the signer to verify with the signer that the signed content declares: the identity
+/// document that the index of an archive has for a file, or that a PNR zone was signed by. It shows
+/// who signed it, not that they are who the reader expects.
+pub const DECLARED_SIGNER: &str = "declared";
+
+/// The signer that a reader wants a signature to be verified with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SignerCheck<'a> {
+    /// Whoever the content declares
+    Declared,
+    /// This public key, or address of an identity document
+    Expected(&'a str),
+}
+
+impl<'a> SignerCheck<'a> {
+    /// Reads `x-signer-public-key`, or `signer_public_key` over gRPC and MCP. An empty one is
+    /// treated as not sent, so nothing is verified.
+    pub fn parse(signer: &'a str) -> Option<Self> {
+        match signer.trim() {
+            "" => None,
+            signer if signer.eq_ignore_ascii_case(DECLARED_SIGNER) => Some(SignerCheck::Declared),
+            signer => Some(SignerCheck::Expected(signer)),
+        }
+    }
+}
+
 /// Whether the key of a document is still trusted.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -422,6 +448,25 @@ impl IdentityService {
         self.verify_map(signer.to_string(), data_map, store_type).await.remove(data_hex).unwrap_or_default()
     }
 
+    /// Verifies the signature of a file whose signer is declared to be the identity document at
+    /// `document`, with the key of that document. If a document is `expected`, it must be of the
+    /// same identity, so that files signed before a rotation match it too. It is pending if the
+    /// chain could not be followed far enough to tell.
+    pub async fn verify_declared(&self, document: &str, expected: Option<&str>, signature_hex: &str, data_hex: &str, store_type: StoreType) -> Crypto {
+        let identity = match self.resolve_identity(document.to_string(), store_type).await {
+            Ok(identity) => Some(identity),
+            Err(e) => {
+                warn!("Cannot resolve identity document [{}] to verify a signature: {}", document, e);
+                None
+            }
+        };
+        let crypto = self.verify_with_identity(identity.as_ref(), data_hex, Crypto::new(Some(signature_hex.to_string())));
+        match expected {
+            Some(expected) if is_other_signer(expected, document, identity.as_ref(), crypto.verified) => Crypto { verified: Some(Verified::False), ..crypto },
+            _ => crypto,
+        }
+    }
+
     /// Verifies a signature made by the key of the identity document at `document`, as
     /// [`Self::verify`] does, for data signed with an ML-DSA context of its own: `is_signed_by`
     /// checks the signature with the key of the document.
@@ -755,6 +800,29 @@ fn linked_address(pointer: &crate::service::pointer_service::Pointer) -> Result<
     parse_address(&pointer.content)
 }
 
+/// Whether what the identity document at `document` signed is signed by `expected_signer`: a
+/// public key, which must be that of the document, or the address of any document of its identity.
+fn is_expected_signer(expected_signer: &str, document: &str, identity: Option<&Identity>) -> bool {
+    let expected_signer = expected_signer.trim().to_ascii_lowercase();
+    if is_address(&expected_signer) {
+        return expected_signer.eq_ignore_ascii_case(document)
+            || identity.is_some_and(|identity| identity.chain.iter().any(|address| address.eq_ignore_ascii_case(&expected_signer)));
+    }
+    match (parse_public_key(&expected_signer), identity.and_then(|identity| parse_public_key(&identity.public_key).ok())) {
+        (Ok(expected), Some(signer)) => expected.to_bytes() == signer.to_bytes(),
+        _ => false,
+    }
+}
+
+/// Whether what the identity document at `document` signed is known not to be signed by
+/// `expected_signer`. It isn't known while `verified` is pending, as the chain was cut short by a
+/// failed lookup, so the expected document may be in the rest of it. A public key is only compared
+/// with that of the document, so it is always known.
+pub fn is_other_signer(expected_signer: &str, document: &str, identity: Option<&Identity>, verified: Option<Verified>) -> bool {
+    let is_unknown = verified == Some(Verified::Pending) && is_address(expected_signer.trim());
+    !is_unknown && !is_expected_signer(expected_signer, document, identity)
+}
+
 /// An address is 64 hex characters, and a public key 3,904.
 pub fn is_address(signer: &str) -> bool {
     signer.len() == 64 && parse_address(signer).is_ok()
@@ -789,6 +857,13 @@ mod tests {
     const APP_SEED: &str = "the app seed of the identity tests";
     const NEXT_SEED: &str = "the next seed of the identity tests";
     const AFTER_SEED: &str = "the seed after the next of the identity tests";
+
+    #[test]
+    fn test_signer_check() {
+        assert_eq!(SignerCheck::parse(" "), None);
+        assert_eq!(SignerCheck::parse(" Declared "), Some(SignerCheck::Declared));
+        assert_eq!(SignerCheck::parse(" abcd "), Some(SignerCheck::Expected("abcd")));
+    }
 
     type Chunks = Arc<Mutex<HashMap<XorName, bytes::Bytes>>>;
     type Pointers = Arc<Mutex<HashMap<XorName, PointerRecord>>>;
@@ -1020,6 +1095,35 @@ mod tests {
         // the cache is only looked at for local writes
         let cached = service.resolve_identity(d0, StoreType::Memory).await.unwrap();
         assert_eq!(cached.key_status, KeyStatus::Current);
+    }
+
+    #[tokio::test]
+    async fn test_expected_signer_is_pending_while_the_chain_is_unresolved() {
+        let store = Store::default();
+        let service = store.service(APP_SEED);
+        let d0 = service.create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap().document;
+        let d1 = store.service(NEXT_SEED).rotate_identity(d0.clone(), with_seed("third"), StoreType::Network).await.unwrap().document;
+        let other = "ab".repeat(32);
+        let data = b"signed data";
+        let data_hex = hex::encode(data);
+        let (by_d0, by_d1) = (sign(APP_SEED, data), sign(NEXT_SEED, data));
+        let service = &service;
+        let data_hex = &data_hex;
+        let check = |document: String, expected: String, signature: String| async move {
+            service.verify_declared(&document, Some(&expected), &signature, data_hex, StoreType::Network).await.verified
+        };
+        assert_eq!(check(d0.clone(), d1.clone(), by_d0.clone()).await, Some(Verified::True));
+        assert_eq!(check(d1.clone(), d0.clone(), by_d1.clone()).await, Some(Verified::True));
+        assert_eq!(check(d0.clone(), other.clone(), by_d0.clone()).await, Some(Verified::False));
+
+        // the pointer of D0 can't be looked up, so its chain may lead to D1, or to any other
+        *store.failing.lock().unwrap() = true;
+        assert_eq!(check(d0.clone(), d1.clone(), by_d0.clone()).await, Some(Verified::Pending));
+        assert_eq!(check(d1.clone(), d0.clone(), by_d1.clone()).await, Some(Verified::Pending));
+        // but an invalid signature, or another key, can't become valid
+        assert_eq!(check(d0.clone(), d1, by_d1).await, Some(Verified::False));
+        let other_key = hex::encode(keypair(NEXT_SEED).0.to_bytes());
+        assert_eq!(check(d0, other_key, by_d0).await, Some(Verified::False));
     }
 
     #[tokio::test]

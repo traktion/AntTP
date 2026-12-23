@@ -54,7 +54,12 @@ pub async fn get_archive(
     path = "/multipart/archive",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = CREATED, description = "Archive created successfully", body = Upload)
+        (status = CREATED, description = "Archive created successfully", body = Upload),
+        (status = PRECONDITION_FAILED, description = "No app private seed is configured to sign the files with"),
+        (status = FORBIDDEN, description = "The app key's identity document was rotated to another key, or is marked as compromised, so the files can't be signed"),
+        (status = CONFLICT, description = "The identity of the app key is not valid"),
+        (status = BAD_GATEWAY, description = "The app key's identity document could not be looked up on the network"),
+        (status = SERVICE_UNAVAILABLE, description = "Whether the app key's identity document is current could not be checked")
     ),
     params(
         ("x-store-type" = Option<String>, Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish")
@@ -76,7 +81,12 @@ pub async fn post_archive_root(
     path = "/multipart/archive/{path}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = CREATED, description = "Archive created successfully", body = Upload)
+        (status = CREATED, description = "Archive created successfully", body = Upload),
+        (status = PRECONDITION_FAILED, description = "No app private seed is configured to sign the files with"),
+        (status = FORBIDDEN, description = "The app key's identity document was rotated to another key, or is marked as compromised, so the files can't be signed"),
+        (status = CONFLICT, description = "The identity of the app key is not valid"),
+        (status = BAD_GATEWAY, description = "The app key's identity document could not be looked up on the network"),
+        (status = SERVICE_UNAVAILABLE, description = "Whether the app key's identity document is current could not be checked")
     ),
     params(
         ("path" = String, Path, description = "Target path (directory) for all uploads"),
@@ -101,7 +111,12 @@ pub async fn post_archive(
     path = "/multipart/archive/{address}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = OK, description = "Archive updated successfully", body = Upload)
+        (status = OK, description = "Archive updated successfully", body = Upload),
+        (status = PRECONDITION_FAILED, description = "No app private seed is configured to sign the files with"),
+        (status = FORBIDDEN, description = "The app key's identity document was rotated to another key, or is marked as compromised, so the files can't be signed"),
+        (status = CONFLICT, description = "The identity of the app key is not valid"),
+        (status = BAD_GATEWAY, description = "The app key's identity document could not be looked up on the network"),
+        (status = SERVICE_UNAVAILABLE, description = "Whether the app key's identity document is current could not be checked")
     ),
     params(
         ("address" = String, Path, description = "Archive address"),
@@ -133,7 +148,12 @@ pub async fn put_archive_root(
     path = "/multipart/archive/{address}/{path}",
     request_body(content = ArchiveForm, content_type = "multipart/form-data"),
     responses(
-        (status = OK, description = "Archive updated successfully", body = Upload)
+        (status = OK, description = "Archive updated successfully", body = Upload),
+        (status = PRECONDITION_FAILED, description = "No app private seed is configured to sign the files with"),
+        (status = FORBIDDEN, description = "The app key's identity document was rotated to another key, or is marked as compromised, so the files can't be signed"),
+        (status = CONFLICT, description = "The identity of the app key is not valid"),
+        (status = BAD_GATEWAY, description = "The app key's identity document could not be looked up on the network"),
+        (status = SERVICE_UNAVAILABLE, description = "Whether the app key's identity document is current could not be checked")
     ),
     params(
         ("address" = String, Path, description = "Archive address"),

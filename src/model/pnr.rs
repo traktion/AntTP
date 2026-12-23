@@ -150,14 +150,24 @@ pub struct PnrSignature {
     /// Address of the newest document of the signer's identity, as far as it could be followed
     pub head: Option<String>,
     /// `true` or `false`, or `pending` when the signature and the chain of the identity are valid,
-    /// but the status of its key could not be found. Not set when writing
+    /// but the status of its key could not be found. Not set when writing, or when reading without
+    /// a signer to verify with
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified: Option<Verified>,
-    /// Status of the key of the signer's document: current, superseded, compromised or unresolved
-    pub key_status: KeyStatus,
+    /// Status of the key of the signer's document: current, superseded, compromised or unresolved.
+    /// Not set when reading without a signer to verify with
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_status: Option<KeyStatus>,
     /// Why the zone is not verified
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid_reason: Option<String>,
+}
+
+impl PnrSignature {
+    /// The signer that a zone declares, when its signature is not to be verified.
+    pub fn unverified(document: String) -> Self {
+        PnrSignature { document, identity: None, head: None, verified: None, key_status: None, invalid_reason: None }
+    }
 }
 
 /// A record of a zone, with the version and signature of the zone.

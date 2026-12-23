@@ -28,6 +28,53 @@ pub struct DataAddressOffset {
     pub size: u64,
     pub modified: u64,
     pub signature: Option<String>,
+    /// Address of the identity document holding the key that made the signature, as the index
+    /// says. It is not signed: the signature is only valid for the key of the right document.
+    #[serde(default)]
+    pub signer_document: Option<String>,
+}
+
+/// What signs the files added to an archive: the app key, and the address of its identity
+/// document, if it has one.
+#[derive(Clone)]
+pub struct FileSigner {
+    pub secret_key: MlDsaSecretKey,
+    pub document: Option<String>,
+}
+
+impl FileSigner {
+    /// The end of the index line of a file: its `xorname`, signature and document address.
+    /// Only the `xorname` is signed, so the signature is the same as for the file on its own.
+    fn sign(&self, xor_name: &XorName) -> String {
+        let signature = ml_dsa_65().sign(&self.secret_key, xor_name).unwrap();
+        let signed = format!("{} {}", hex::encode(xor_name), hex::encode(signature.to_bytes()));
+        match &self.document {
+            Some(document) => format!("{} {}", signed, document),
+            None => signed,
+        }
+    }
+}
+
+/// What the index of an existing archive says of the content of a file in it, which is kept when
+/// the archive is changed. Signing it again would claim the files of other signers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeptSignature(Option<(XorName, String, Option<String>)>);
+
+impl KeptSignature {
+    fn of(file: &DataAddressOffset) -> Self {
+        KeptSignature(file.content_address.zip(file.signature.clone())
+            .map(|(content_address, signature)| (content_address, signature, file.signer_document.clone())))
+    }
+
+    /// The end of the index line of the file. The signed `xorname` is kept even if it isn't that
+    /// of the content, so that the file is still not verified.
+    fn index_fields(&self, xor_name: &XorName) -> String {
+        match &self.0 {
+            Some((content_address, signature, Some(document))) => format!("{} {} {}", hex::encode(content_address), signature, document),
+            Some((content_address, signature, None)) => format!("{} {}", hex::encode(content_address), signature),
+            None => hex::encode(xor_name),
+        }
+    }
 }
 
 impl Archive {
@@ -57,6 +104,7 @@ impl Archive {
                     let size = parts.get(2).expect("size missing from tar").parse::<u64>().unwrap_or_else(|_| 0);
                     let xorname_hex = parts.get(3);
                     let signature = parts.get(4);
+                    let signer_document = parts.get(5);
 
                     let content_address = xorname_hex.and_then(|hex| XorName::from_hex(hex).ok());
 
@@ -68,6 +116,7 @@ impl Archive {
                         size,
                         modified: entry_counter, // note: use a counter to derive date sequence by archive file order, as times are only embedded in the tar file itself
                         signature: signature.map(|s| s.to_string()),
+                        signer_document: signer_document.map(|s| s.to_string()),
                     };
                     debug!("insert into archive: path_string [{}], data address offset: [{:?}]", path_string, data_address_offset);
                     data_address_offsets_map.insert(
@@ -94,10 +143,14 @@ impl Archive {
     }
 
     /// Generates the archive.tar.idx content for the given tar file.
-    /// Each line is "path offset size xorname signature", for each file in the tar.
-    pub fn index<R: Read + Seek>(reader: &mut R, app_private_key: &MlDsaSecretKey) -> Result<String, std::io::Error> {
+    /// Each line is "path offset size xorname signature document", for each file in the tar.
+    ///
+    /// The first files are those copied from an existing archive, whose signatures are `kept`. The
+    /// rest are signed by `signer`, or not signed if there is none.
+    pub fn index<R: Read + Seek>(reader: &mut R, signer: Option<&FileSigner>, kept: &[KeptSignature]) -> Result<String, std::io::Error> {
         let mut tar_archive = tar::Archive::new(reader);
         let mut index = String::new();
+        let mut kept = kept.iter();
 
         let entries = tar_archive.entries()?;
         for entry_result in entries {
@@ -114,16 +167,25 @@ impl Archive {
                 let mut content = Vec::new();
                 entry.read_to_end(&mut content)?;
                 let xor_name = xor_name::XorName::from_content(&content).0;
-                let xor_name_hex = hex::encode(xor_name);
-                let dsa = ml_dsa_65();
-                let signature = dsa.sign(app_private_key, &xor_name).unwrap();
-                let signature_hex = hex::encode(signature.to_bytes());
+                let signed = match (kept.next(), signer) {
+                    (Some(kept), _) => kept.index_fields(&xor_name),
+                    (None, Some(signer)) => signer.sign(&xor_name),
+                    (None, None) => hex::encode(xor_name),
+                };
 
-                index.push_str(&format!("{} {} {} {} {}\n", path_str, offset, size, xor_name_hex, signature_hex));
+                index.push_str(&format!("{} {} {} {}\n", path_str, offset, size, signed));
             }
         }
 
         Ok(index)
+    }
+
+    /// The signature of the file at `offset` of the tar, for when it is copied to another archive.
+    pub fn kept_signature(files_by_offset: &HashMap<u64, &DataAddressOffset>, path: &str, offset: u64, size: u64) -> KeptSignature {
+        files_by_offset.get(&offset)
+            .filter(|file| file.size == size && file.path == Self::sanitise_path(path))
+            .map(|file| KeptSignature::of(file))
+            .unwrap_or_default()
     }
 
     pub fn find_file(&self, search_key: &String) -> Option<&DataAddressOffset> {
@@ -356,7 +418,7 @@ mod tests {
 
         //let mut buf2 = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
-        let index = Archive::index(&mut cursor, &app_private_key).unwrap();
+        let index = Archive::index(&mut cursor, Some(&FileSigner { secret_key: app_private_key, document: None }), &[]).unwrap();
         
         let lines: Vec<&str> = index.lines().collect();
         assert_eq!(lines.len(), 2);

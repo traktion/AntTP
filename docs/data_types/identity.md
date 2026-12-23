@@ -212,13 +212,15 @@ Anywhere a signer's public key is taken, the address of an identity document can
 *   `POST http://v1.rest.api/crypto/verify/{public_key}` checks each signature with the `public_key` of the document, and returns `key_status`, `identity` and `head` with each `verified`.
 *   `x-signer-public-key` on files does the same, and returns `x-signer-identity` and `x-signer-key-status` with `x-data-signature-verified`.
 
+Files in archives and PNR zones hold the address of their signer's document, so `x-signer-public-key: declared` checks them with it (see [Signatures](../rest.md#signatures)). It shows which identity signed them, so compare `x-signer-identity` with one you trust.
+
 `verified` is:
 
 | Value | When |
 |---|---|
 | `true` | The signature is valid, the chain is valid back to D0, and the key is `current` or `superseded` |
 | `false` | The signature is invalid, the chain is broken, or the key is `compromised` |
-| `pending` | The signature and chain are valid, but the key is `unresolved` |
+| `pending` | The signature is valid, and so is the chain as far as it could be followed, but the key is `unresolved`. If an identity's address was sent for a file or zone that declares its signer, it may not be known yet whether they are the same identity |
 
 In JSON, `true` and `false` are booleans, and `pending` is a string. Over gRPC, `verified` is only `true` for `true`, and `pending` is set for `pending`.
 

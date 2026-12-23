@@ -332,15 +332,16 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     let chunk_service_data = Data::new(ChunkService::new(chunk_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let pointer_service_data = Data::new(PointerService::new(pointer_caching_client.clone(), ant_tp_config.clone(), resolver_service_data.get_ref().clone()));
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
+    let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
+    let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
     let archive_service_data = Data::new(ArchiveService::new(
         public_data_service_data.get_ref().clone(),
         archive_caching_client.clone(),
         file_service.clone(),
         resolver_service_data.get_ref().clone(),
+        identity_service_data.clone(),
         ant_tp_config.clone()
     ));
-    let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
-    let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
     let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
     let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone()));
 

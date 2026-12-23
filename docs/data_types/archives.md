@@ -2,7 +2,7 @@
 
 Archives are used to group multiple files together on the Autonomi Network, allowing them to be retrieved by name.
 
-An archive is a standard tar file, uploaded as public data, with an `archive.tar.idx` index as the last entry. The index has one line per file: `path offset size xorname signature`. Combining many small files into one upload needs fewer chunks, and the index lets AntTP fetch individual files by byte range. See [Archives](../archive.md) for details of the format.
+An archive is a standard tar file, uploaded as public data, with an `archive.tar.idx` index as the last entry. The index has one line per file: `path offset size xorname signature document`, where `document` is the address of the signer's [identity document](identity.md), if they have one. Combining many small files into one upload needs fewer chunks, and the index lets AntTP fetch individual files by byte range. See [Archives](../archive.md) for details of the format.
 
 ## Data Flow
 

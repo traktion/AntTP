@@ -84,7 +84,11 @@ impl From<ServiceArchiveRaw> for ArchiveResponse {
 
 impl From<ArchiveError> for Status {
     fn from(error: ArchiveError) -> Self {
-        super::status_of(&error)
+        match error {
+            // signing was refused, as the app key's identity isn't current
+            ArchiveError::IdentityError(identity_error) => Status::from(*identity_error),
+            error => super::status_of(&error),
+        }
     }
 }
 

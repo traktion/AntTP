@@ -12,7 +12,22 @@ AntTP creates pointers from a **name** and the private key of a seed (`x-data-se
 2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the pointer's key pair.
 3.  The pointer address is derived from its public key by the network.
 
-Anywhere a pointer address is accepted, you may instead pass the pointer's name, together with the `x-data-seed` used to create it.
+Anywhere a pointer address is accepted, you may instead pass the pointer's name, together with the `x-data-seed` used to create it. 64 hex characters are always an address, and anything else must be a name.
+
+### Format of Names and Seeds
+
+Names of pointers and [PNR](../pnr.md) zones, custom seeds and `--resolver-seed` all have the same format, so that a name means the same in a browser and in the APIs:
+
+*   1 to 63 characters
+*   only `a-z`, `0-9` and `-`. Upper-case letters are made lowercase, so `My-Recipes` is `my-recipes`
+*   doesn't start or end with `-`
+*   no `--` as the 3rd and 4th characters, which is used for encoded names such as `xn--`
+*   not a number, e.g. `123` or `0x1f`, which is an IP address in a URL
+*   not [reserved](../pnr.md#reserved-names), e.g. `com` or `uk`. In `x-data-seed`, `personal` and `resolver` have a meaning of their own
+
+Anything else is refused with a `400` that says which rule it breaks, before anything is paid for.
+
+> **Breaking change in 0.27.39:** names and seeds could be any text before, and their case mattered. Pointers whose name or seed isn't in this format, or has upper-case letters, can't be found by name any more, nor updated.
 
 ## Targets
 
@@ -107,16 +122,16 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 The private key that owns a pointer is derived from a seed. Choose it with the `x-data-seed` header, or with `data_seed` in gRPC and MCP requests:
 *   `personal` (default): Uses your personal (app) key, derived from the `--app-private-seed` passphrase provided at startup.
 *   `resolver`: Uses the public PNR resolver key, derived from the resolver seed.
-*   Anything else, e.g. `my-recipes`: Uses a custom seed. The key is derived exactly as it is from `--resolver-seed`, so the same text gives the same pointers on any AntTP instance. Upper and lower case letters are different, and the text must be UTF-8, without spaces at the start or end.
+*   Anything else, e.g. `my-recipes`: Uses a custom seed. The key is derived exactly as it is from `--resolver-seed`, so the same text gives the same pointers on any AntTP instance. It must be in the [format of names and seeds](#format-of-names-and-seeds).
 
-Anyone who knows or guesses a custom seed can update the pointers made with it, unless they are [final](#final-pointers). To keep control of a pointer, use a seed that is as hard to guess as your app seed should be.
+Anyone who knows or guesses a custom seed can update the pointers made with it, unless they are [final](#final-pointers). Seeds are public on purpose, so that others can look up the names made with them. To keep control of a pointer, use `personal`.
 
 The personal key is derived from the app seed in the same way as the resolver key, but with its own context, so the same passphrase never gives the same key for both:
 
 1.  `seed = BLAKE3::derive_key("anttp.app.seed.v1", app_private_seed)` gives a 32-byte ML-DSA-65 seed.
 2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the personal key.
 
-Unlike the resolver seed, the app seed must stay private: anyone who knows it can update your pointers. Owner public keys are visible on the network, so a short or common passphrase could be guessed offline. Use a long, random seed (AntTP suggests one at startup if none is given).
+Unlike the resolver seed, the app seed must stay private, and can be any text: anyone who knows it can update your pointers. Owner public keys are visible on the network, so a short or common passphrase could be guessed offline. Use a long, random seed (AntTP suggests one at startup if none is given).
 
 ---
 [<< Previous](files.md) | [Up](../../README.md) | [Next >>](archives.md)

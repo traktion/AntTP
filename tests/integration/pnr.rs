@@ -377,6 +377,31 @@ mod data_seed {
     }
 
     #[tokio::test]
+    async fn names_seeds_and_records_that_are_not_in_the_format_are_refused() {
+        let api = api();
+        let home = "ab".repeat(32);
+        for (invalid, rule) in [("my_site", "only the letters"), ("my site", "only the letters"), ("xn--caf-dma", "3rd and 4th"),
+                                ("123", "a number"), ("com", "reserved"), ("resolver", "reserved"), (home.as_str(), "an address")] {
+            send_json_error(create(&api, "mutable", invalid, &home), rule).await;
+            send_json_error(create(&api, "immutable", invalid, &home), rule).await;
+            // `resolver` is the seed of the public namespace
+            if invalid != "resolver" {
+                send_json_error(with_seed(create(&api, "mutable", "any-name", &home), invalid), rule).await;
+            }
+        }
+
+        let name = unique_name("pnr-labels");
+        let zone = |key: &str| json!({ "name": name, "records": { key: record(&home) } });
+        send_json_error(api.post("http://v1.rest.api/pnr/mutable").json(&zone("_dmarc")), "only the letters").await;
+        send_json(api.post("http://v1.rest.api/pnr/mutable").json(&zone("2026")), 201).await;
+        send_json(api.put(&format!("{}/uk", zone_url(&name))).json(&record(&home)), 200).await;
+        for key in ["2026", "uk"] {
+            let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}.{}", key, name)), 200).await;
+            assert_eq!(str_field(&resolved, "content"), home);
+        }
+    }
+
+    #[tokio::test]
     async fn seed_that_is_not_utf8_is_refused() {
         let api = api();
         let request = api.get(&zone_url("any")).header("x-data-seed", reqwest::header::HeaderValue::from_bytes(b"caf\xe9").unwrap());

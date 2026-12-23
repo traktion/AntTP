@@ -1,6 +1,7 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use actix_web::HttpRequest;
 use crate::error::CreateError;
+use crate::model::pnr_name::parse_name;
 
 pub mod archive_controller;
 pub mod pointer_controller;
@@ -61,17 +62,12 @@ pub enum DataSeed {
 impl TryFrom<String> for DataSeed {
     type Error = CreateError;
 
-    /// Spaces around a seed are refused. They are lost from HTTP headers, so the seed would give another
-    /// key there, and `personal` with a stray space would be a custom seed that is easy to guess.
+    /// A custom seed has the same format as a name, so that there is one rule to learn.
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s.trim() != s {
-            return Err(CreateError::InvalidData("data seed must not start or end with spaces".to_string()));
-        }
         Ok(match s.to_lowercase().as_str() {
             "resolver" => DataSeed::Resolver,
             "personal" | "" => DataSeed::Personal,
-            // not the lowercased value, as the case of a seed matters
-            _ => DataSeed::Custom(s)
+            _ => DataSeed::Custom(parse_name(&s).map_err(|e| CreateError::InvalidData(e.to_string()))?)
         })
     }
 }
@@ -163,11 +159,11 @@ mod tests {
         for resolver in ["resolver", "RESOLVER"] {
             assert_eq!(DataSeed::try_from(resolver.to_string()).unwrap(), DataSeed::Resolver);
         }
-        for custom in ["My-Recipes", "my recipes"] {
-            assert_eq!(DataSeed::try_from(custom.to_string()).unwrap(), DataSeed::Custom(custom.to_string()));
+        for custom in ["My-Recipes", "my-recipes"] {
+            assert_eq!(DataSeed::try_from(custom.to_string()).unwrap(), DataSeed::Custom("my-recipes".to_string()));
         }
-        for spaced in [" ", "personal ", " resolver", "my-recipes\n"] {
-            assert!(matches!(DataSeed::try_from(spaced.to_string()), Err(CreateError::InvalidData(_))), "[{}]", spaced);
+        for refused in [" ", "personal ", " resolver", "my-recipes\n", "my recipes", "my.recipes", "café", "123", "com"] {
+            assert!(matches!(DataSeed::try_from(refused.to_string()), Err(CreateError::InvalidData(_))), "[{}]", refused);
         }
     }
 
@@ -195,7 +191,8 @@ mod tests {
             .to_http_request());
         assert_eq!(seed_of(b"").unwrap(), DataSeed::Personal);
         assert_eq!(seed_of(b"resolver").unwrap(), DataSeed::Resolver);
-        assert_eq!(seed_of("Café".as_bytes()).unwrap(), DataSeed::Custom("Café".to_string()));
+        assert_eq!(seed_of(b"My-Recipes").unwrap(), DataSeed::Custom("my-recipes".to_string()));
+        assert!(matches!(seed_of("café".as_bytes()), Err(CreateError::InvalidData(_))));
         assert!(matches!(seed_of(b"caf\xe9"), Err(CreateError::InvalidData(_))));
 
         assert_eq!(data_seed(&TestRequest::default().to_http_request()).unwrap(), DataSeed::Personal);

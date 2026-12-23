@@ -84,7 +84,7 @@ Names are first-come, first-served. AntTP checks the name is free before paying 
 A zone is always the last label of a name, and owns every name beneath it. `blog.mysite` is the `blog` record of the zone `mysite`, and `a.b.mysite` is its `a.b` record. Nobody else can take them, even by registering a zone called `blog`, and a name without a record is not found.
 
 *   **Only zones can be registered.** Registering `blog.mysite` is refused with a `400`: add a `blog` record to the zone `mysite` instead.
-*   **Format:** each label between the dots has 1-63 letters, digits or `-`, and must not start or end with `-`. A whole name has 247 characters at most.
+*   **Format:** the zone has the [format of names and seeds](data_types/pointers.md#format-of-names-and-seeds): 1-63 letters, digits or `-`, and not a number. Each label of a record has the same format, but can be a number or a reserved name, e.g. `2026.mysite`. A whole name has 247 characters at most.
 *   **Lowercase:** names and the keys of records are made lowercase, as browsers do with hosts, so `MySite` and `mysite` are the same name.
 
 **You don't need a TLD.** DNS needs top level domains so that each can be managed separately, but a PNR zone is managed by its owner, so prefer `mysite` to a longer name. Use records to divide it, e.g. `uk.mysite` and `us.mysite`.
@@ -95,6 +95,7 @@ These can't be zones, so registering them, or any name that ends with them, is r
 
 *   `api` and `anttp`, which AntTP uses for its own services, e.g. `v1.rest.api`.
 *   `localhost`, see [Hosts](#hosts).
+*   `personal` and `resolver`, which have a meaning of their own in `x-data-seed`.
 *   DNS top level domains, so that PNR names can't imitate DNS names such as `example.com`: every name of two letters, and a fixed copy of the IANA list, e.g. `com`, `app` and `google`. Domains that are added to DNS later are not reserved, unless they have two letters.
 
 They can be used as records, e.g. `uk.mysite` or `api.mysite`.
@@ -203,7 +204,7 @@ A manager can also point their pointer at a consumer's pointer *without* making 
 
 ## Resolver Seed
 
-The shared namespace is derived from the resolver seed (`--resolver-seed`, default `anttp.resolver.v1`):
+The shared namespace is derived from the resolver seed (`--resolver-seed`, default `anttp-resolver-v1`):
 
 1.  `seed = BLAKE3::derive_key("anttp.resolver.seed.v1", resolver_seed)` gives a 32-byte ML-DSA-65 seed (FIPS 204 ξ).
 2.  `ml_dsa_65().generate_keypair_from_seed(seed)` gives the resolver key.
@@ -211,9 +212,13 @@ The shared namespace is derived from the resolver seed (`--resolver-seed`, defau
 
 For the default resolver seed, the 32-byte ML-DSA-65 seed is:
 
-`eefce76f971addf828ed3fd0a97a19e0119daf5968c82a2469a322f814da8eac`
+`978ce0bfad653dfed4e76c16240f14cc1b1aafa8938dcdc062b75658a62cbca4`
 
 Other software can use this seed directly with any FIPS 204 ML-DSA-65 implementation. Changing the resolver seed creates a separate namespace, for anyone who knows the seed. A client can use the same namespace on any AntTP instance, by sending the seed in `x-data-seed`.
+
+The resolver seed must be in the [format of names and seeds](data_types/pointers.md#format-of-names-and-seeds), or AntTP doesn't start.
+
+> **Breaking change in 0.27.39:** the default was `anttp.resolver.v1` before. Names registered with it must be registered again.
 
 ## Performance and Caching
 

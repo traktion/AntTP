@@ -24,7 +24,7 @@ struct CreatePointerRequest {
     is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name")]
     data_seed: Option<String>,
 }
 
@@ -42,7 +42,7 @@ struct UpdatePointerRequest {
     is_final: Option<bool>,
     #[schemars(description = "Store pointer on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name")]
     data_seed: Option<String>,
 }
 
@@ -50,7 +50,7 @@ struct UpdatePointerRequest {
 struct GetPointerRequest {
     #[schemars(description = "Address or name of the pointer")]
     address: String,
-    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed")]
+    #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name")]
     data_seed: Option<String>,
 }
 

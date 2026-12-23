@@ -4,6 +4,7 @@ use crate::config::anttp_config::AntTpConfig;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
+use crate::model::pnr_name::parse_name;
 use crate::service::{get_secret_key, pointer_key_from_name};
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -99,6 +100,7 @@ impl PointerService {
             Some(name) => name,
             None => return Err(CreateError::InvalidData("Name must be provided".to_string()).into())
         };
+        let name = parse_name(&name).map_err(|e| CreateError::InvalidData(e.to_string()))?;
         let (owner, secret_key) = self.pointer_key(&name, data_seed)?;
         let target = parse_target(&pointer.content, &pointer.target_kind)?;
 
@@ -118,6 +120,7 @@ impl PointerService {
             Some(name) => name,
             None => return Err(UpdateError::InvalidData("Name must be provided".to_string()).into())
         };
+        let name = parse_name(&name).map_err(|e| UpdateError::InvalidData(e.to_string()))?;
         let resolved_address = self.resolve_address(address, data_seed.clone()).await?;
         let (owner, secret_key) = self.pointer_key(&name, data_seed)?;
         if resolved_address != pointer_address(&owner) {
@@ -182,7 +185,8 @@ impl PointerService {
 
     /// Address of the pointer named `name` that is owned by the key of the data seed.
     pub fn get_named_address(&self, name: &str, data_seed: DataSeed) -> Result<String, CreateError> {
-        let (owner, _) = self.pointer_key(name, data_seed)?;
+        let name = parse_name(name).map_err(|e| CreateError::InvalidData(e.to_string()))?;
+        let (owner, _) = self.pointer_key(&name, data_seed)?;
         Ok(hex::encode(pointer_address(&owner)))
     }
 
@@ -193,12 +197,14 @@ impl PointerService {
         if self.resolver_service.is_immutable_address(&address) {
             Ok(XorName::from_hex(address.as_str())?)
         } else {
-            let (owner, _) = self.pointer_key(&address, data_seed)
+            let name = parse_name(&address).map_err(|e| GetError::BadAddress(e.to_string()))?;
+            let (owner, _) = self.pointer_key(&name, data_seed)
                 .map_err(|e| GetError::DerivationKeyMissing(e.to_string()))?;
             Ok(pointer_address(&owner))
         }
     }
 
+    /// The name must have been parsed, so that it gives the same key however it was written.
     fn pointer_key(&self, name: &str, data_seed: DataSeed) -> Result<(MlDsaPublicKey, MlDsaSecretKey), CreateError> {
         let secret_key = get_secret_key(&self.ant_tp_config, data_seed)?;
         Ok(pointer_key_from_name(&secret_key, name))
@@ -233,7 +239,7 @@ mod tests {
     }
 
     fn custom_data_seed() -> (DataSeed, MlDsaSecretKey) {
-        let seed = "My-Recipes";
+        let seed = "my-recipes";
         (DataSeed::Custom(seed.to_string()), AntTpConfig::get_private_key_from_seed(seed))
     }
 
@@ -277,7 +283,7 @@ mod tests {
     async fn test_create_pointer_success() {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let (data_seed, secret_key) = custom_data_seed();
-        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test-pointer");
         let expected_address = pointer_address(&owner);
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Chunk, 0);
 
@@ -289,9 +295,9 @@ mod tests {
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), MockResolverService::default());
-        let created = service.create_pointer(pointer_request(Some("test_pointer"), None), StoreType::Network, data_seed).await.unwrap();
+        let created = service.create_pointer(pointer_request(Some("test-pointer"), None), StoreType::Network, data_seed).await.unwrap();
 
-        assert_eq!(created.name, Some("test_pointer".to_string()));
+        assert_eq!(created.name, Some("test-pointer".to_string()));
         assert_eq!(created.content, TARGET_HEX);
         assert_eq!(created.address, Some(hex::encode(expected_address)));
         assert_eq!(created.counter, Some(0));
@@ -310,7 +316,7 @@ mod tests {
     async fn test_create_pointer_missing_key_error() {
         // default config has no (valid) app private key
         let service = PointerService::new(MockPointerCachingClient::default(), test_config(), MockResolverService::default());
-        let result = service.create_pointer(pointer_request(Some("test_pointer"), None), StoreType::Network, DataSeed::Personal).await;
+        let result = service.create_pointer(pointer_request(Some("test-pointer"), None), StoreType::Network, DataSeed::Personal).await;
         assert!(matches!(result, Err(PointerError::CreateError(CreateError::DataKeyMissing(_)))));
     }
 
@@ -318,7 +324,7 @@ mod tests {
     async fn test_create_pointer_invalid_target_kind_error() {
         let (data_seed, _) = custom_data_seed();
         let service = PointerService::new(MockPointerCachingClient::default(), test_config(), MockResolverService::default());
-        let result = service.create_pointer(pointer_request(Some("test_pointer"), Some("scratchpad")), StoreType::Network, data_seed).await;
+        let result = service.create_pointer(pointer_request(Some("test-pointer"), Some("scratchpad")), StoreType::Network, data_seed).await;
         assert!(matches!(result, Err(PointerError::CreateError(CreateError::InvalidData(_)))));
     }
 
@@ -327,7 +333,7 @@ mod tests {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
         let (data_seed, secret_key) = custom_data_seed();
-        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test-pointer");
         let address_hex = hex::encode(pointer_address(&owner));
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Pointer, 1);
 
@@ -339,7 +345,7 @@ mod tests {
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let updated = service.update_pointer(address_hex.clone(), pointer_request(Some("test_pointer"), Some("pointer")), StoreType::Memory, data_seed).await.unwrap();
+        let updated = service.update_pointer(address_hex.clone(), pointer_request(Some("test-pointer"), Some("pointer")), StoreType::Memory, data_seed).await.unwrap();
 
         assert_eq!(updated.address, Some(address_hex));
         assert_eq!(updated.counter, Some(1));
@@ -351,7 +357,7 @@ mod tests {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
         let (data_seed, secret_key) = custom_data_seed();
-        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test-pointer");
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Chunk, 1);
 
         mock_resolver_service.expect_is_immutable_address().returning(|_| false);
@@ -361,7 +367,7 @@ mod tests {
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let updated = service.update_pointer("test_pointer".to_string(), pointer_request(Some("test_pointer"), None), StoreType::Network, data_seed).await.unwrap();
+        let updated = service.update_pointer("test-pointer".to_string(), pointer_request(Some("test-pointer"), None), StoreType::Network, data_seed).await.unwrap();
 
         assert_eq!(updated.address, Some(hex::encode(pointer_address(&owner))));
         assert_eq!(updated.command_ids, Some(vec!["3".to_string()]));
@@ -375,7 +381,7 @@ mod tests {
         mock_resolver_service.expect_is_immutable_address().returning(|_| true);
 
         let service = PointerService::new(MockPointerCachingClient::default(), test_config(), mock_resolver_service);
-        let result = service.update_pointer(TARGET_HEX.to_string(), pointer_request(Some("test_pointer"), None), StoreType::Network, data_seed).await;
+        let result = service.update_pointer(TARGET_HEX.to_string(), pointer_request(Some("test-pointer"), None), StoreType::Network, data_seed).await;
 
         assert!(matches!(result, Err(PointerError::UpdateError(UpdateError::NotDerivedAddress(_)))));
     }
@@ -454,7 +460,7 @@ mod tests {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
         let (data_seed, secret_key) = custom_data_seed();
-        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test-pointer");
         let address = pointer_address(&owner);
         let record = create_record(&owner, &pointer_sk, PointerTargetKind::Chunk, 0);
 
@@ -466,7 +472,7 @@ mod tests {
             .returning(move |_| Ok(record.clone()));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let retrieved_pointer = service.get_pointer("test_pointer".to_string(), data_seed).await.unwrap();
+        let retrieved_pointer = service.get_pointer("test-pointer".to_string(), data_seed).await.unwrap();
 
         assert_eq!(retrieved_pointer.address, Some(hex::encode(address)));
     }
@@ -504,7 +510,7 @@ mod tests {
         let mut mock_pointer_caching_client = MockPointerCachingClient::default();
         let mut mock_resolver_service = MockResolverService::default();
         let (data_seed, secret_key) = custom_data_seed();
-        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test_pointer");
+        let (owner, pointer_sk) = pointer_key_from_name(&secret_key, "test-pointer");
         let target = PointerTarget::new(PointerTargetKind::Pointer, XorName::from_hex(TARGET_HEX).unwrap());
         let record = ant_core::data::Pointer::sign(&pointer_sk, &owner, ant_core::data::FINAL_COUNTER, target).unwrap();
 
@@ -517,8 +523,8 @@ mod tests {
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let request = pointer_request(Some("test_pointer"), Some("pointer")).with_final(true);
-        let updated = service.update_pointer("test_pointer".to_string(), request, StoreType::Network, data_seed).await.unwrap();
+        let request = pointer_request(Some("test-pointer"), Some("pointer")).with_final(true);
+        let updated = service.update_pointer("test-pointer".to_string(), request, StoreType::Network, data_seed).await.unwrap();
 
         assert_eq!(updated.is_final, Some(true));
         assert_eq!(updated.counter, Some(ant_core::data::FINAL_COUNTER));
@@ -556,5 +562,27 @@ mod tests {
 
         assert_eq!(service.get_named_address("example", DataSeed::Resolver).unwrap(), hex::encode(pointer_address(&owner)));
         assert_ne!(service.get_named_address("example", DataSeed::Resolver).unwrap(), service.get_named_address("other", DataSeed::Resolver).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_names_have_one_format() {
+        let config = AntTpConfig::try_parse_from(&["anttp", "--app-private-seed", "the seed of the owner"]).unwrap();
+        let mut mock_resolver_service = MockResolverService::default();
+        mock_resolver_service.expect_is_immutable_address().returning(|_| false);
+        // the pointer client panics on any lookup or write
+        let service = PointerService::new(MockPointerCachingClient::default(), config, mock_resolver_service);
+        let seed = DataSeed::Personal;
+        assert_eq!(service.get_named_address("My-Cat", seed.clone()).unwrap(), service.get_named_address("my-cat", seed.clone()).unwrap());
+
+        for name in ["", "my.cat", "my cat", "my_cat", "café", "123", "com", "personal", TARGET_HEX] {
+            let created = service.create_pointer(pointer_request(Some(name), None), StoreType::Network, seed.clone()).await;
+            assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))), "[{}]", name);
+            let updated = service.update_pointer("my-cat".to_string(), pointer_request(Some(name), None), StoreType::Network, seed.clone()).await;
+            assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::InvalidData(_)))), "[{}]", name);
+            if name != TARGET_HEX {
+                let fetched = service.get_pointer(name.to_string(), seed.clone()).await;
+                assert!(matches!(fetched, Err(PointerError::GetError(GetError::BadAddress(_)))), "[{}]", name);
+            }
+        }
     }
 }

@@ -23,7 +23,7 @@ struct PnrRequest {
     ttl: u64,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
     #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. A new zone isn't signed without it, and an update keeps whether the zone is signed unless it is set")]
     is_signed: Option<bool>,
@@ -39,7 +39,7 @@ struct UpdatePnrRequest {
     ttl: u64,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
     #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. A new zone isn't signed without it, and an update keeps whether the zone is signed unless it is set")]
     is_signed: Option<bool>,
@@ -65,7 +65,7 @@ struct ImmutablePnrRequest {
     records: HashMap<String, ImmutablePnrRecord>,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
     #[schemars(description = "Whether to sign the zone with the app key, which needs an identity for the app key (see create_identity). Signing publicly links the names of an author. The zone isn't signed without it")]
     is_signed: Option<bool>,
@@ -87,7 +87,7 @@ struct UpdatePnrRecordRequest {
     record_type: Option<PnrRecordType>,
     #[schemars(description = "Store PNR zone on memory, disk or network")]
     store_type: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
 }
 
@@ -95,7 +95,7 @@ struct UpdatePnrRecordRequest {
 struct GetPnrRequest {
     #[schemars(description = "Name of a PNR zone, or of a record in it (e.g. blog.mysite), which returns the zone with only that record")]
     name: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
     #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,
@@ -109,7 +109,7 @@ struct GetPnrRecordRequest {
     name: String,
     #[schemars(description = "Name of the PNR record, or empty for the default one")]
     record: String,
-    #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
+    #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
     #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,

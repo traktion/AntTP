@@ -15,7 +15,7 @@ use crate::tool::McpTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PnrRequest {
-    #[schemars(description = "Name of the PNR zone")]
+    #[schemars(description = "Name of the PNR zone, without dots")]
     name: String,
     #[schemars(description = "Target address of the default PNR record")]
     address: String,
@@ -59,7 +59,7 @@ struct ImmutablePnrRecord {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ImmutablePnrRequest {
-    #[schemars(description = "Name of the PNR zone")]
+    #[schemars(description = "Name of the PNR zone, without dots")]
     name: String,
     #[schemars(description = "Records of the zone, by name. The empty name is the record of the bare name, e.g. an ID record there makes http://<name>/ serve the latest document of the identity")]
     records: HashMap<String, ImmutablePnrRecord>,
@@ -73,7 +73,7 @@ struct ImmutablePnrRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UpdatePnrRecordRequest {
-    #[schemars(description = "Existing name of the PNR zone to update")]
+    #[schemars(description = "Existing name of the PNR zone to update. For a name beneath it (e.g. blog.mysite), the record is beneath that name")]
     name: String,
     #[schemars(description = "Name of the PNR record to add/update")]
     record: String,
@@ -93,7 +93,7 @@ struct UpdatePnrRecordRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetPnrRequest {
-    #[schemars(description = "Name of the PNR zone")]
+    #[schemars(description = "Name of a PNR zone, or of a record in it (e.g. blog.mysite), which returns the zone with only that record")]
     name: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
@@ -105,7 +105,7 @@ struct GetPnrRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetPnrRecordRequest {
-    #[schemars(description = "Name of the PNR zone")]
+    #[schemars(description = "Name of the PNR zone. For a name beneath it (e.g. blog.mysite), the record is beneath that name")]
     name: String,
     #[schemars(description = "Name of the PNR record, or empty for the default one")]
     record: String,

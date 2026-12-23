@@ -231,7 +231,7 @@ mod tests {
     async fn test_create_pnr_request_mapping() {
         let req = CreatePnrRequest {
             pnr_zone: Some(PnrZone {
-                name: "example.com".to_string(),
+                name: "mysite".to_string(),
                 records: HashMap::new(),
                 resolver_address: None,
                 personal_address: None,
@@ -244,7 +244,7 @@ mod tests {
             is_immutable: true,
             data_seed: None,
         };
-        assert_eq!(req.pnr_zone.unwrap().name, "example.com");
+        assert_eq!(req.pnr_zone.unwrap().name, "mysite");
         assert_eq!(req.store_type.unwrap(), "memory");
         assert!(req.is_immutable);
     }
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(service_record.ttl, proto_record.ttl);
         
         let proto_zone = PnrZone {
-            name: "example.com".to_string(),
+            name: "mysite".to_string(),
             records: HashMap::from([("www".to_string(), proto_record)]),
             resolver_address: None,
             personal_address: None,
@@ -284,9 +284,9 @@ mod tests {
     #[tokio::test]
     async fn test_update_pnr_request_mapping() {
         let req = UpdatePnrRequest {
-            name: "example.com".to_string(),
+            name: "mysite".to_string(),
             pnr_zone: Some(PnrZone {
-                name: "example.com".to_string(),
+                name: "mysite".to_string(),
                 records: HashMap::new(),
                 resolver_address: None,
                 personal_address: None,
@@ -298,26 +298,26 @@ mod tests {
             store_type: Some("memory".to_string()),
             data_seed: None,
         };
-        assert_eq!(req.name, "example.com");
-        assert_eq!(req.pnr_zone.unwrap().name, "example.com");
+        assert_eq!(req.name, "mysite");
+        assert_eq!(req.pnr_zone.unwrap().name, "mysite");
         assert_eq!(req.store_type.unwrap(), "memory");
     }
 
     #[tokio::test]
     async fn test_get_pnr_request_mapping() {
         let req = GetPnrRequest {
-            name: "example.com".to_string(),
+            name: "mysite".to_string(),
             data_seed: None,
             signer_public_key: None,
             store_type: None,
         };
-        assert_eq!(req.name, "example.com");
+        assert_eq!(req.name, "mysite");
     }
 
     #[tokio::test]
     async fn test_update_pnr_record_request_mapping() {
         let req = UpdatePnrRecordRequest {
-            name: "example.com".to_string(),
+            name: "mysite".to_string(),
             record: "www".to_string(),
             pnr_record: Some(PnrRecord {
                 address: Some("address1".to_string()),
@@ -328,7 +328,7 @@ mod tests {
             store_type: Some("memory".to_string()),
             data_seed: None,
         };
-        assert_eq!(req.name, "example.com");
+        assert_eq!(req.name, "mysite");
         assert_eq!(req.record, "www");
         assert_eq!(req.pnr_record.unwrap().address.as_deref(), Some("address1"));
         assert_eq!(req.store_type.unwrap(), "memory");

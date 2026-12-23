@@ -15,7 +15,7 @@ use crate::service::pnr_service::PnrService;
     ),
     responses(
         (status = CREATED, description = "PNR zone created successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, zone body or x-data-seed was invalid. The name must be that of a zone, without dots, and not reserved"),
         (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
@@ -49,7 +49,7 @@ pub async fn post_mutable_pnr(
     ),
     responses(
         (status = CREATED, description = "Immutable PNR zone created successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, zone body or x-data-seed was invalid. The name must be that of a zone, without dots, and not reserved"),
         (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "The zone is to be signed, but the app key has no identity document"),
@@ -79,7 +79,7 @@ pub async fn post_immutable_pnr(
     put,
     path = "/pnr/{name}",
     params(
-        ("name", description = "PNR name"),
+        ("name", description = "Name of the PNR zone. The name in the body is ignored"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
@@ -90,7 +90,7 @@ pub async fn post_immutable_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone updated successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, zone body or x-data-seed was invalid. The name must be that of a zone, without dots, and not reserved"),
         (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
@@ -117,7 +117,7 @@ pub async fn put_pnr(
     patch,
     path = "/pnr/{name}",
     params(
-        ("name", description = "PNR name"),
+        ("name", description = "Name of the PNR zone. The name in the body is ignored"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
@@ -128,7 +128,7 @@ pub async fn put_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone records appended/replaced successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR zone body or x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, zone body or x-data-seed was invalid. The name must be that of a zone, without dots, and not reserved"),
         (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
@@ -155,7 +155,7 @@ pub async fn patch_pnr(
     get,
     path = "/pnr/{name}",
     params(
-        ("name", description = "PNR name"),
+        ("name", description = "Name of a PNR zone, or of a record in it (e.g. blog.mysite), which returns the zone with only that record"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
@@ -163,8 +163,8 @@ pub async fn patch_pnr(
     ),
     responses(
         (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer in `signature`, with the verification result if x-signer-public-key was sent", body = PnrZone),
-        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
-        (status = NOT_FOUND, description = "PNR zone not found"),
+        (status = BAD_REQUEST, description = "PNR name, x-data-seed or x-signer-public-key was invalid"),
+        (status = NOT_FOUND, description = "PNR zone or record not found, or the name is reserved"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
 )]
@@ -185,7 +185,7 @@ pub async fn get_pnr(
     put,
     path = "/pnr/{name}/{record}",
     params(
-        ("name", description = "PNR zone name"),
+        ("name", description = "Name of the PNR zone. For a name beneath it (e.g. blog.mysite), the record is beneath that name"),
         ("record", description = "PNR record key"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
@@ -197,7 +197,7 @@ pub async fn get_pnr(
     ),
     responses(
         (status = OK, description = "PNR record added/updated successfully", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR record body or x-data-seed was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, record or x-data-seed was invalid, or the name is reserved"),
         (status = PAYLOAD_TOO_LARGE, description = "PNR zone would be larger than a chunk (4 MiB)"),
         (status = PRECONDITION_FAILED, description = "The zone is to be signed, but no app private seed is configured"),
         (status = NOT_FOUND, description = "PNR zone not found, or the zone is to be signed, but the app key has no identity document"),
@@ -224,7 +224,7 @@ pub async fn put_pnr_record(
     get,
     path = "/pnr/{name}/{record}",
     params(
-        ("name", description = "PNR zone name"),
+        ("name", description = "Name of the PNR zone. For a name beneath it (e.g. blog.mysite), the record is beneath that name"),
         ("record", description = "PNR record key"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
@@ -233,7 +233,7 @@ pub async fn put_pnr_record(
     ),
     responses(
         (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone. An ID record has its identity too, resolved to the head of its chain, unless it could not be resolved", body = PnrZoneRecord),
-        (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, x-data-seed or x-signer-public-key was invalid"),
         (status = NOT_FOUND, description = "PNR zone or record not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),

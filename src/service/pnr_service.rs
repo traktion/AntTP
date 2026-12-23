@@ -6,9 +6,9 @@ use crate::error::identity_error::IdentityError;
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord, ZoneChunk, ZoneSignature};
+use crate::model::pnr_name::{normalise_record_key, PnrName, PnrNameError};
 use crate::service::crypto_service::Verified;
 use crate::service::identity_service::{is_other_signer, Identity, IdentityService, SignerCheck};
-use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::{validate_immutable_record, validate_immutable_records};
 use actix_web::web::Data;
@@ -95,7 +95,8 @@ impl PnrService {
     }
 
     pub async fn create_mutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        pnr_zone.name = validate_name(&pnr_zone.name)?;
+        pnr_zone.name = new_zone_name(&pnr_zone.name)?;
+        pnr_zone.records = normalise_records(pnr_zone.records).map_err(CreateError::InvalidData)?;
         validate_records(&pnr_zone.records, Mutability::Mutable).map_err(CreateError::InvalidData)?;
         let signer = self.signer(pnr_zone.is_signed == Some(true), &store_type).await?;
         let _zone_lock = self.lock_zone(&pnr_zone.name).await;
@@ -131,7 +132,8 @@ impl PnrService {
     }
 
     pub async fn create_immutable_pnr(&self, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        pnr_zone.name = validate_name(&pnr_zone.name)?;
+        pnr_zone.name = new_zone_name(&pnr_zone.name)?;
+        pnr_zone.records = normalise_records(pnr_zone.records).map_err(CreateError::InvalidData)?;
         validate_records(&pnr_zone.records, Mutability::Immutable).map_err(CreateError::InvalidData)?;
         validate_immutable_records(&pnr_zone.records)?;
         let signer = self.signer(pnr_zone.is_signed == Some(true), &store_type).await?;
@@ -154,8 +156,10 @@ impl PnrService {
         Ok(written(pnr_zone, resolver_pointer.address, None, version, signer, command_ids))
     }
 
-    pub async fn update_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        let name = name.trim().to_string();
+    /// Replaces the records of the zone called `name`. The name in `pnr_zone` is not used.
+    pub async fn update_pnr(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
+        let name = updated_zone_name(&name)?;
+        pnr_zone.records = normalise_records(pnr_zone.records).map_err(UpdateError::InvalidData)?;
         validate_records(&pnr_zone.records, Mutability::Mutable).map_err(UpdateError::InvalidData)?;
         let _zone_lock = self.lock_zone(&name).await;
         self.write_update(name, pnr_zone, store_type, data_seed).await
@@ -164,7 +168,8 @@ impl PnrService {
     /// Replaces the zone. It is signed if `is_signed` is set, or else if the zone it replaces is
     /// signed. The lock of the name must be held.
     async fn write_update(&self, name: String, mut pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        pnr_zone.name = pnr_zone.name.trim().to_string();
+        // the name that is stored, and signed
+        pnr_zone.name = name.clone();
 
         let chain = self.resolve_chain(&name, data_seed.clone()).await?;
         let personal_address = match chain.personal_address {
@@ -208,23 +213,33 @@ impl PnrService {
         ).await?;
         command_ids.extend(personal_pointer.command_ids.unwrap_or_default());
 
-        pnr_zone.name = name;
         Ok(written(pnr_zone, Some(chain.resolver_address), Some(personal_address), personal_pointer.counter, signer, command_ids))
     }
 
     /// The zone of the name, with its version. If it is signed, its signature is verified, looking
     /// up the identity of the signer as `store_type` does. `expected_signer` is a public key, or the
     /// address of an identity document, that the zone must be signed by.
+    ///
+    /// A name beneath a zone, e.g. `blog.mysite`, gives the zone with only that record.
     pub async fn get_pnr(&self, name: String, data_seed: DataSeed, store_type: StoreType, signer: Option<String>) -> Result<PnrZone, PointerError> {
-        let name = name.trim().to_string();
+        let name = read_name(&name)?;
+        let mut pnr_zone = self.get_zone(&name.zone, data_seed, store_type, signer).await?;
+        if !name.is_zone() {
+            let record = take_record(&mut pnr_zone, &name.record)?;
+            pnr_zone.records = [(name.record, record)].into();
+        }
+        Ok(pnr_zone)
+    }
+
+    async fn get_zone(&self, name: &str, data_seed: DataSeed, store_type: StoreType, signer: Option<String>) -> Result<PnrZone, PointerError> {
         let check = signer.as_deref().and_then(SignerCheck::parse);
-        let (chain, zone) = self.read_named_zone(&name, data_seed).await?;
+        let (chain, zone) = self.read_named_zone(name, data_seed).await?;
         let signature = match (&zone.signature, check) {
             (Some(signature), Some(check)) => Some(self.verify_zone(signature, &chain.resolver_address, store_type, check).await),
             (Some(signature), None) => Some(PnrSignature::unverified(signature.signer.clone())),
             (None, _) => None,
         };
-        let mut pnr_zone = PnrZone::new(name, zone.records, Some(chain.resolver_address), chain.personal_address)
+        let mut pnr_zone = PnrZone::new(name.to_string(), zone.records, Some(chain.resolver_address), chain.personal_address)
             .with_signed(signature.is_some());
         pnr_zone.version = chain.counter;
         pnr_zone.signature = signature;
@@ -235,16 +250,16 @@ impl PnrService {
     /// An `ID` record has its identity too, resolved to the head of its chain. If it can't be resolved,
     /// the record is still returned, without it.
     pub async fn get_pnr_record(&self, name: String, record_key: String, data_seed: DataSeed, store_type: StoreType, signer: Option<String>) -> Result<PnrZoneRecord, PointerError> {
-        let record_key = record_key.trim();
-        let mut pnr_zone = self.get_pnr(name.clone(), data_seed, store_type.clone(), signer).await?;
-        let record = pnr_zone.records.remove(record_key)
-            .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", name.trim(), record_key)))?;
+        let name = read_name(&name)?;
+        let record_key = name.record_key(&normalise_record_key(&record_key).map_err(GetError::BadAddress)?);
+        let mut pnr_zone = self.get_zone(&name.zone, data_seed, store_type.clone(), signer).await?;
+        let record = take_record(&mut pnr_zone, &record_key)?;
         // only zones that can't change keep their ID records
         let identity = match (record.record_type, &record.address) {
             (PnrRecordType::ID, Some(address)) => match self.identity_service.resolve_head(address.clone(), store_type).await {
                 Ok(identity) => Some(identity),
                 Err(e) => {
-                    warn!("Cannot resolve identity [{}] of ID record '{}' in PNR zone '{}': {}", address, record_key, name.trim(), e);
+                    warn!("Cannot resolve identity [{}] of ID record '{}' in PNR zone '{}': {}", address, record_key, name.zone, e);
                     None
                 }
             },
@@ -254,17 +269,20 @@ impl PnrService {
     }
 
     pub async fn append_pnr(&self, name: String, pnr_zone: PnrZone, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
+        let name = updated_zone_name(&name)?;
         self.merge_into_pnr(name, pnr_zone.records, pnr_zone.is_signed, store_type, data_seed).await
     }
 
     pub async fn update_pnr_record(&self, name: String, record_key: String, record: PnrRecord, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        self.merge_into_pnr(name, [(record_key, record)].into(), None, store_type, data_seed).await
+        let name = updated_name(&name)?;
+        let record_key = name.record_key(&normalise_record_key(&record_key).map_err(UpdateError::InvalidData)?);
+        self.merge_into_pnr(name.zone, [(record_key, record)].into(), None, store_type, data_seed).await
     }
 
     /// Adds the records to the zone, replacing the ones with the same names. The zone stays signed,
     /// or not, unless `is_signed` is set.
     async fn merge_into_pnr(&self, name: String, records: HashMap<String, PnrRecord>, is_signed: Option<bool>, store_type: StoreType, data_seed: DataSeed) -> Result<PnrZone, PointerError> {
-        let name = name.trim().to_string();
+        let records = normalise_records(records).map_err(UpdateError::InvalidData)?;
         validate_records(&records, Mutability::Mutable).map_err(UpdateError::InvalidData)?;
         let _zone_lock = self.lock_zone(&name).await;
 
@@ -272,7 +290,7 @@ impl PnrService {
         let (_, existing) = self.read_named_zone(&name, data_seed.clone()).await?;
         let mut existing_pnr_zone = PnrZone::new(name.clone(), existing.records, None, None)
             .with_signed(is_signed.unwrap_or(existing.signature.is_some()));
-        merge_records(&mut existing_pnr_zone, records);
+        existing_pnr_zone.records.extend(records);
 
         self.write_update(name, existing_pnr_zone, store_type, data_seed).await
     }
@@ -454,14 +472,50 @@ impl PnrService {
     }
 }
 
-fn validate_name(name: &str) -> Result<String, PointerError> {
-    let name = name.trim().to_string();
-    if PointerNameResolver::validate_pnr_name(&name) {
-        Ok(name)
-    } else {
-        Err(CreateError::InvalidData(format!(
-            "Invalid PNR name [{}]: use 1-63 letters, digits, '-' or '.', not starting or ending with '-'", name)).into())
+/// The name of a zone to register. Names beneath a zone belong to its owner, so they can't be registered.
+fn new_zone_name(name: &str) -> Result<String, CreateError> {
+    let name = PnrName::parse(name.trim()).map_err(|e| CreateError::InvalidData(e.to_string()))?;
+    if !name.is_zone() {
+        return Err(CreateError::InvalidData(format!(
+            "PNR name [{0}.{1}] can't be registered, as it belongs to the zone [{1}]: add a record [{0}] to that zone instead", name.record, name.zone)));
     }
+    Ok(name.zone)
+}
+
+/// The name of a zone whose records are to be changed all at once. Refused for a name beneath a zone, as
+/// the other records of the zone could be lost.
+fn updated_zone_name(name: &str) -> Result<String, UpdateError> {
+    let name = updated_name(name)?;
+    if !name.is_zone() {
+        return Err(UpdateError::InvalidData(format!(
+            "PNR name [{0}.{1}] is not a zone: update the record [{0}] of the zone [{1}] instead", name.record, name.zone)));
+    }
+    Ok(name.zone)
+}
+
+fn updated_name(name: &str) -> Result<PnrName, UpdateError> {
+    PnrName::parse(name.trim()).map_err(|e| UpdateError::InvalidData(e.to_string()))
+}
+
+/// The name to read. There is nothing in a reserved zone, so it is not found.
+fn read_name(name: &str) -> Result<PnrName, GetError> {
+    PnrName::parse(name.trim()).map_err(|e| match e {
+        PnrNameError::Malformed(_) => GetError::BadAddress(e.to_string()),
+        PnrNameError::Reserved(_) => GetError::RecordNotFound(e.to_string()),
+    })
+}
+
+/// The records with their keys as they are stored. Two that only differ by case are refused.
+fn normalise_records(records: HashMap<String, PnrRecord>) -> Result<HashMap<String, PnrRecord>, String> {
+    let mut normalised = HashMap::with_capacity(records.len());
+    for (key, record) in records {
+        let key = normalise_record_key(&key)?;
+        if normalised.contains_key(&key) {
+            return Err(format!("PNR record '{}' is given more than once: upper-case letters are made lowercase", key));
+        }
+        normalised.insert(key, record);
+    }
+    Ok(normalised)
 }
 
 /// Whether a zone can be changed after it is created.
@@ -493,10 +547,9 @@ fn written(pnr_zone: PnrZone, resolver_address: Option<String>, personal_address
     written
 }
 
-fn merge_records(pnr_zone: &mut PnrZone, records: HashMap<String, PnrRecord>) {
-    for (key, record) in records {
-        pnr_zone.records.insert(key.trim().to_string(), record);
-    }
+fn take_record(pnr_zone: &mut PnrZone, key: &str) -> Result<PnrRecord, GetError> {
+    pnr_zone.records.remove(key)
+        .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", pnr_zone.name, key)))
 }
 
 /// Why a zone was not stored. A refused write keeps its status, e.g. when the write queue is full.
@@ -521,24 +574,14 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn test_merge_records_trims_and_replaces() {
-        let mut zone = PnrZone::new("example".to_string(), HashMap::from([
-            ("old".to_string(), PnrRecord::a("addr1".to_string(), 60)),
-            ("keep".to_string(), PnrRecord::a("addr2".to_string(), 60)),
-        ]), None, None);
-
-        merge_records(&mut zone, HashMap::from([
-            ("old".to_string(), PnrRecord::a("addr3".to_string(), 120)),
-            ("text".to_string(), PnrRecord::txt("hello".to_string(), 60)),
-            (" new ".to_string(), PnrRecord::a("addr4".to_string(), 60)),
-        ]));
-
-        assert_eq!(zone.records.len(), 4);
-        assert_eq!(zone.records.get("old").unwrap().address.as_deref(), Some("addr3"));
-        assert_eq!(zone.records.get("old").unwrap().ttl, 120);
-        assert_eq!(zone.records.get("text").unwrap().text.as_deref(), Some("hello"));
-        assert_eq!(zone.records.get("keep").unwrap().address.as_deref(), Some("addr2"));
-        assert_eq!(zone.records.get("new").unwrap().address.as_deref(), Some("addr4"));
+    fn test_normalise_records() {
+        let records = |keys: &[&str]| keys.iter().map(|key| (key.to_string(), PnrRecord::a("addr".to_string(), 60))).collect();
+        let normalised = normalise_records(records(&["", " WWW ", "a.B"])).unwrap();
+        let mut keys: Vec<_> = normalised.into_keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["", "a.b", "www"]);
+        assert!(normalise_records(records(&["www", "WWW"])).is_err());
+        assert!(normalise_records(records(&["a..b"])).is_err());
     }
 
     #[test]
@@ -550,11 +593,86 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_name() {
-        assert_eq!(validate_name("  my-site ").unwrap(), "my-site");
-        assert!(validate_name("").is_err());
-        assert!(validate_name("-bad").is_err());
-        assert!(validate_name("bad name").is_err());
+    fn test_new_zone_name() {
+        assert_eq!(new_zone_name("  My-Site ").unwrap(), "my-site");
+        for refused in ["", "-bad", "bad name", "squatter.mysite", "mysite.", "api", "com", "example.com"] {
+            assert!(new_zone_name(refused).is_err(), "{}", refused);
+        }
+        assert!(new_zone_name("squatter.mysite").unwrap_err().to_string().contains("add a record [squatter]"));
+    }
+
+    #[tokio::test]
+    async fn test_names_that_are_not_zones_are_refused_without_a_lookup() {
+        let config = config("the seed of the creator");
+        // the mocks panic on any lookup or write
+        let service = PnrService::new(MockChunkCachingClient::default(),
+            Data::new(PointerService::new(MockPointerCachingClient::default(), config.clone(), MockResolverService::default())),
+            Data::new(IdentityService::without_lookups(config)));
+        let (store, seed) = (StoreType::Network, DataSeed::Resolver);
+        for name in ["squatter.mysite", "api", "foo.anttp", "example.com", "uk", "localhost", "a..b", "mysite."] {
+            let zone = || PnrZone::new(name.to_string(), HashMap::new(), None, None);
+            for created in [
+                service.create_mutable_pnr(zone(), store.clone(), seed.clone()).await,
+                service.create_immutable_pnr(zone(), store.clone(), seed.clone()).await,
+            ] {
+                assert!(matches!(created, Err(PointerError::CreateError(CreateError::InvalidData(_)))), "{} {:?}", name, created);
+            }
+            for updated in [
+                service.update_pnr(name.to_string(), zone(), store.clone(), seed.clone()).await,
+                service.append_pnr(name.to_string(), zone(), store.clone(), seed.clone()).await,
+            ] {
+                assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::InvalidData(_)))), "{} {:?}", name, updated);
+            }
+        }
+        for name in ["api", "foo.anttp", "example.com"] {
+            let read = service.get_pnr(name.to_string(), seed.clone(), store.clone(), None).await;
+            assert!(matches!(read, Err(PointerError::GetError(GetError::RecordNotFound(_)))), "{} {:?}", name, read);
+            let record = service.get_pnr_record(name.to_string(), "www".to_string(), seed.clone(), store.clone(), None).await;
+            assert!(matches!(record, Err(PointerError::GetError(GetError::RecordNotFound(_)))), "{}", name);
+            let updated = service.update_pnr_record(name.to_string(), "www".to_string(), PnrRecord::txt("hi".to_string(), 60), store.clone(), seed.clone()).await;
+            assert!(matches!(updated, Err(PointerError::UpdateError(UpdateError::InvalidData(_)))), "{} {:?}", name, updated);
+        }
+        let malformed = service.get_pnr("a..b".to_string(), seed, store, None).await;
+        assert!(matches!(malformed, Err(PointerError::GetError(GetError::BadAddress(_)))), "{:?}", malformed);
+    }
+
+    #[tokio::test]
+    async fn test_names_beneath_a_zone_are_its_records() {
+        let service = Store::default().service("the seed of the creator");
+        let (store, seed) = (StoreType::Network, DataSeed::Resolver);
+        let text = |text: &str| PnrRecord::txt(text.to_string(), 60);
+        let mut zone = PnrZone::new("MyCat".to_string(), HashMap::from([("".to_string(), text("home")), ("Blog".to_string(), text("blog"))]), None, None);
+        let created = service.create_mutable_pnr(zone.clone(), store.clone(), seed.clone()).await.unwrap();
+        assert_eq!(created.name, "mycat");
+        // the same name in another case is taken
+        zone.name = "mycat".to_string();
+        assert!(service.create_mutable_pnr(zone, store.clone(), seed.clone()).await.is_err());
+
+        service.update_pnr_record("Blog.MyCat".to_string(), "".to_string(), text("new blog"), store.clone(), seed.clone()).await.unwrap();
+        service.update_pnr_record("blog.mycat".to_string(), "Old".to_string(), text("old blog"), store.clone(), seed.clone()).await.unwrap();
+        let read = get(&service, "mycat", None).await;
+        assert_eq!(read.records.len(), 3);
+        assert_eq!(read.records["blog"].text.as_deref(), Some("new blog"));
+        assert_eq!(read.records["old.blog"].text.as_deref(), Some("old blog"));
+
+        let read = get(&service, "blog.mycat", None).await;
+        assert_eq!((read.name.as_str(), read.records.len(), read.records["blog"].text.as_deref()), ("mycat", 1, Some("new blog")));
+        let record = service.get_pnr_record("blog.mycat".to_string(), "old".to_string(), seed.clone(), store.clone(), None).await.unwrap();
+        assert_eq!(record.record.text.as_deref(), Some("old blog"));
+        let missing = service.get_pnr("missing.mycat".to_string(), seed, store, None).await;
+        assert!(matches!(missing, Err(PointerError::GetError(GetError::RecordNotFound(_)))), "{:?}", missing);
+    }
+
+    #[tokio::test]
+    async fn test_update_stores_the_name_of_the_zone_not_of_the_body() {
+        let store = Store::default();
+        let service = store.service("the seed of the creator");
+        service.create_mutable_pnr(signed_zone("mycat", None), StoreType::Network, DataSeed::Resolver).await.unwrap();
+        let updated = service.update_pnr("mycat".to_string(), signed_zone("mydog", None), StoreType::Network, DataSeed::Resolver).await.unwrap();
+        assert_eq!(updated.name, "mycat");
+        let address = XorName::from_hex(zone_address_of(&service, "mycat").await).unwrap();
+        let chunk = store.chunks.lock().unwrap()[&address].clone();
+        assert_eq!(ZoneChunk::parse(&chunk).unwrap().name, "mycat");
     }
 
     #[test]

@@ -120,6 +120,48 @@ async fn invalid_pnr_name_is_rejected() {
     assert!(response.status().is_client_error(), "unexpected status [{}]", response.status());
 }
 
+#[tokio::test]
+async fn only_zones_that_are_not_reserved_can_be_registered() {
+    let api = api();
+    let taken = unique_name("pnr-zone");
+    for kind in ["mutable", "immutable"] {
+        for name in [format!("squatter.{}", taken), "api".to_string(), "foo.anttp".to_string(), "com".to_string(), "example.com".to_string(), "uk".to_string(), format!("{}.", taken)] {
+            send(api.post(&format!("http://v1.rest.api/pnr/{}", kind)).json(&json!({ "name": name, "records": {} })), 400).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn names_beneath_a_zone_are_its_records() {
+    let api = api();
+    let name = unique_name("PNR-Case");
+    let zone = name.to_lowercase();
+    let url = |name: &str| format!("http://v1.rest.api/pnr/{}", name);
+    let text = |text: &str| json!({ "text": text, "record_type": "TXT", "ttl": 60 });
+    let created = send_json(api.post("http://v1.rest.api/pnr/mutable")
+        .json(&json!({ "name": name, "records": { "Blog": text("blog"), "uk": text("uk") } })), 201).await;
+    assert_eq!(str_field(&created, "name"), zone);
+
+    // the API and a host agree
+    let read = send_json(api.get(&url(&format!("blog.{}", zone))), 200).await;
+    assert_eq!((str_field(&read, "name"), &read["records"]), (zone.as_str(), &json!({ "blog": text("blog") })));
+    assert_eq!(send(api.get(&format!("http://blog.{}/", name)), 200).await.text().await.unwrap(), "blog");
+    assert_eq!(send(api.get(&format!("http://uk.{}/", zone)), 200).await.text().await.unwrap(), "uk");
+    send(api.get(&url(&format!("missing.{}", zone))), 404).await;
+
+    // one record is updated, but the zone can't be replaced through one
+    send_json(api.put(&format!("{}/OLD", url(&format!("blog.{}", name)))).json(&text("old")), 200).await;
+    assert_eq!(send(api.get(&format!("http://old.blog.{}/", zone)), 200).await.text().await.unwrap(), "old");
+    let body = json!({ "name": zone, "records": { "": text("gone") } });
+    send(api.put(&url(&format!("blog.{}", zone))).json(&body), 400).await;
+    send(api.patch(&url(&format!("blog.{}", zone))).json(&body), 400).await;
+
+    // the name in the URL is used, not the one in the body
+    let updated = send_json(api.put(&url(&zone)).json(&json!({ "name": "someone-else", "records": { "": text("home") } })), 200).await;
+    assert_eq!(str_field(&updated, "name"), zone);
+    assert_eq!(send(api.get(&format!("http://{}/", zone)), 200).await.text().await.unwrap(), "home");
+}
+
 /// Namespaces of PNR names, which are chosen with `x-data-seed`.
 mod data_seed {
     use super::*;

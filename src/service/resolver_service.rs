@@ -3,6 +3,7 @@ use ant_core::data::XorName;
 use hex::{FromHex, ToHex};
 use log::{debug, error, info};
 use mockall::mock;
+use std::net::Ipv4Addr;
 #[double]
 use crate::client::ArchiveCachingClient;
 /*#[double]
@@ -117,18 +118,16 @@ impl ResolverService {
                          path: &str,
                          headers: &HeaderMap
     ) -> Result<Option<ResolvedAddress>, GetError> {
-        let path_parts = self.get_path_parts(&hostname, &path).await;
-        let (archive_addr, archive_file_name, file_path) = self.assign_path_parts(&path_parts);
+        let (source, file_path) = split_source(site_name(hostname), path);
         /*let is_allowed_default = self.access_checker.lock().await.is_allowed_default();*/
         let is_allowed_default = true;
         self.resolve_archive_or_file(
-            &archive_addr, &archive_file_name, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await
+            &source, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await
     }
 
     async fn resolve_archive_or_file(
         &self,
         archive_directory: &String,
-        archive_file_name: &String,
         archive_file_path: &String,
         is_resolved_from_mutable: bool,
         is_allowed: bool,
@@ -144,20 +143,14 @@ impl ResolverService {
             let resolved_address = &self.resolve_bookmark(archive_directory).await.unwrap_or_default();
             let is_allowed = is_allowed || self.is_allowed(archive_directory).await;
             Box::pin(self.resolve_archive_or_file(
-                resolved_address, archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, ttl)).await
-        } else if self.is_bookmark(archive_file_name).await {
-            debug!("found bookmark for [{}]", archive_file_name);
-            let resolved_address = &self.resolve_bookmark(archive_file_name).await.unwrap_or_default();
-            let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
-            Box::pin(self.resolve_archive_or_file(
-                archive_directory, resolved_address, archive_file_path, true, is_allowed, headers, iteration + 1, ttl)).await
+                resolved_address, archive_file_path, true, is_allowed, headers, iteration + 1, ttl)).await
         } else if self.is_mutable_address(&archive_directory) {
             debug!("found mutable address for [{}]", archive_directory);
             /*let is_allowed = is_allowed || self.is_allowed(archive_directory).await;
             match self.analyze_simple(archive_directory).await {
                 Some(data_address) => {
                     Box::pin(self.resolve_archive_or_file(
-                        &data_address.to_hex(), archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, ttl)).await
+                        &data_address.to_hex(), archive_file_path, true, is_allowed, headers, iteration + 1, ttl)).await
                 }
                 None => None
             }*/
@@ -188,24 +181,13 @@ impl ResolverService {
                     }
                 }
             }
-        } else if self.is_immutable_address(&archive_file_name) {
-            let archive_address = match XorName::from_hex(archive_file_name) {
-                Ok(archive_address) => archive_address,
-                Err(_) => return Ok(None)
-            };
-            let archive_file_name_xor_name = archive_address.clone();
-            let archive_file_name_xor_name_hex: String = archive_file_name_xor_name.encode_hex();
-            let is_modified = self.is_modified(headers, &archive_file_name);
-            let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
-            info!("Found XOR address at [{}]", archive_file_name_xor_name_hex);
-            Ok(Some(ResolvedAddress::new(true, None, archive_file_name_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
         } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_directory).await {
             debug!("found PNR record for [{}]", archive_directory);
 
-            let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
+            let is_allowed = is_allowed || self.is_allowed(archive_directory).await;
             match resolved_address.content {
                 ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
-                    &address, archive_file_name, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
+                    &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
                 ResolvedContent::Text(text) if archive_file_path.is_empty() => Ok(Some(ResolvedAddress::from_text(
                     text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag)))),
                 // a text has no files in it
@@ -215,18 +197,8 @@ impl ResolverService {
                 // an identity document has no files in it
                 ResolvedContent::Identity(_) => Ok(None),
             }
-        } else if let Some(resolved_address) = self.pointer_name_resolver.resolve(archive_file_name).await {
-            debug!("found PNR record for [{}]", archive_file_name);
-
-            let is_allowed = is_allowed || self.is_allowed(archive_file_name).await;
-            match resolved_address.content {
-                ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
-                    archive_directory, &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
-                // only served by its own name, not as a file of something that wasn't found
-                ResolvedContent::Text(_) | ResolvedContent::Identity(_) => Ok(None),
-            }
         } else {
-            debug!("Failed to find archive or filename [{:?}]", archive_file_name);
+            debug!("Nothing found for [{}]", archive_directory);
             Ok(None)
         }
     }
@@ -296,55 +268,33 @@ impl ResolverService {
             content: resolved_address,
         })
     }
+}
 
-    fn assign_path_parts(&self, path_parts: &Vec<String>) -> (String, String, String) {
-        if path_parts.len() > 1 {
-            (path_parts[0].to_string(), path_parts[1].to_string(), path_parts[1..].join("/").to_string())
-        } else if path_parts.len() > 0 {
-            (path_parts[0].to_string(), "".to_string(), "".to_string())
-        } else {
-            ("".to_string(), "".to_string(), "".to_string())
-        }
+/// The name or address of the site that a host is for, without its port. Empty if the host is AntTP
+/// itself: an IP address or `localhost`. `.localhost` is removed, as `<name>.localhost:<port>` reaches
+/// AntTP without a proxy.
+fn site_name(hostname: &str) -> &str {
+    const LOCALHOST: &str = "localhost";
+    // an IPv6 address
+    if hostname.starts_with('[') {
+        return "";
     }
+    let name = hostname.split_once(':').map_or(hostname, |(name, _)| name);
+    if name.parse::<Ipv4Addr>().is_ok() || name.eq_ignore_ascii_case(LOCALHOST) {
+        return "";
+    }
+    match name.rsplit_once('.') {
+        Some((site, last)) if last.eq_ignore_ascii_case(LOCALHOST) => site,
+        _ => name,
+    }
+}
 
-    async fn get_path_parts(&self, hostname: &str, path: &str) -> Vec<String> {
-        // assert: <address>.any.domain.name as acceptable format
-        let hostname_parts = hostname.split(".").map(|s| s.to_string()).collect::<Vec<String>>();
-        let address = if hostname_parts.len() > 1 {
-            hostname_parts[0].clone()
-        } else {
-            hostname.to_string()
-        };
-        if self.is_valid_address(&address).await {
-            let mut subdomain_parts = Vec::new();
-            subdomain_parts.push(address);
-            let path_parts = path.split("/")
-                .map(str::to_string)
-                .collect::<Vec<String>>();
-            subdomain_parts.append(&mut path_parts.clone());
-            subdomain_parts
-        } else if self.pointer_name_resolver.is_resolved(&hostname.to_string()).await {
-            let mut subdomain_parts = Vec::new();
-            subdomain_parts.push(hostname.to_string());
-            let path_parts = path.split("/")
-                .map(str::to_string)
-                .collect::<Vec<String>>();
-            subdomain_parts.append(&mut path_parts.clone());
-            subdomain_parts
-        } else {
-            path.split("/")
-                .map(str::to_string)
-                .collect::<Vec<String>>()
-        }
-    }
-
-    async fn is_valid_address(&self, address: &String) -> bool {
-        // todo: convert to proxy enabled check?
-        self.is_immutable_address(address)
-            || self.is_mutable_address(address)
-            || self.is_bookmark(address).await
-            || self.pointer_name_resolver.is_resolved(address).await
-    }
+/// The name or address to resolve, and the path of the file in it. The path only has the name or address
+/// if the host has none: a host that leads nowhere is not found, whatever its path is, or anyone's
+/// content could be served with its origin.
+fn split_source(site: &str, path: &str) -> (String, String) {
+    let (source, file_path) = if site.is_empty() { path.split_once('/').unwrap_or((path, "")) } else { (site, path) };
+    (source.to_string(), file_path.to_string())
 }
 
 #[cfg(test)]
@@ -366,7 +316,6 @@ mod tests {
     /// PNR mock resolving only `name` to `TARGET_ADDRESS` with the given TTL.
     fn pnr_resolving(name: &'static str, ttl: u64) -> MockPointerNameResolver {
         let mut mock_pnr = MockPointerNameResolver::default();
-        mock_pnr.expect_is_resolved().returning(move |n| n == name);
         mock_pnr.expect_resolve().returning(move |n| {
             if n == name { Some(ResolvedRecord::address(TARGET_ADDRESS.to_string(), ttl)) } else { None }
         });
@@ -424,10 +373,52 @@ mod tests {
         assert!(service.resolve("unknown", "", &HeaderMap::new()).await.unwrap().is_none());
     }
 
+    #[test]
+    fn test_site_name() {
+        for (host, site) in [
+            ("mysite", "mysite"), ("docs.mysite", "docs.mysite"), ("mysite:8080", "mysite"),
+            ("mysite.localhost:18888", "mysite"), ("docs.mysite.LocalHost", "docs.mysite"),
+            ("", ""), ("localhost", ""), ("localhost:18888", ""), ("127.0.0.1:18888", ""), ("192.168.1.10", ""), ("[::1]:18888", ""),
+            ("mylocalhost", "mylocalhost"), ("localhost.mysite", "localhost.mysite"),
+        ] {
+            assert_eq!(site_name(host), site, "{}", host);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_host_that_is_not_found_does_not_use_the_path() {
+        // the archive mock panics if an address is used
+        let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("docs", 60));
+        for host in ["docs.mysite", "docs.mysite.localhost:18888", "unknown", "docs.example.com", &format!("{}.mysite", TARGET_ADDRESS), &format!("{}.com", TARGET_ADDRESS)] {
+            for path in ["", "docs", "docs/page.html", TARGET_ADDRESS, &format!("docs/{}", TARGET_ADDRESS)] {
+                assert!(service.resolve(host, path, &HeaderMap::new()).await.unwrap().is_none(), "{} {}", host, path);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_only_the_first_part_of_a_path_is_resolved() {
+        let service = create_test_service(MockArchiveCachingClient::default(), pnr_resolving("docs", 60));
+        for path in ["squatter.mysite/docs".to_string(), format!("unknown/{}", TARGET_ADDRESS), "/docs".to_string()] {
+            assert!(service.resolve("127.0.0.1:18888", &path, &HeaderMap::new()).await.unwrap().is_none(), "{}", path);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_localhost_and_ports_are_removed_from_hosts() {
+        for (host, path) in [("docs.mysite", "a/b.txt"), ("docs.mysite:80", "a/b.txt"), ("docs.mysite.localhost:18888", "a/b.txt"),
+                             ("localhost:18888", "docs.mysite/a/b.txt"), ("10.0.0.1:80", "docs.mysite/a/b.txt")] {
+            let mut mock_archive = MockArchiveCachingClient::default();
+            mock_archive.expect_archive_get().returning(|_| Err(ArchiveError::GetError(GetError::RecordNotFound("test".to_string()))));
+            let service = create_test_service(mock_archive, pnr_resolving("docs.mysite", 60));
+            let resolved = service.resolve(host, path, &HeaderMap::new()).await.unwrap().unwrap();
+            assert_eq!((hex::encode(resolved.xor_name).as_str(), resolved.file_path.as_str()), (TARGET_ADDRESS, "a/b.txt"), "{}", host);
+        }
+    }
+
     #[tokio::test]
     async fn test_resolve_text() {
         let mut mock_pnr = MockPointerNameResolver::default();
-        mock_pnr.expect_is_resolved().returning(|name| name == "note");
         mock_pnr.expect_resolve().returning(|name| (name == "note").then(|| ResolvedRecord::text("hello".to_string(), 60)));
         let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
 
@@ -448,7 +439,6 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_identity() {
         let mut mock_pnr = MockPointerNameResolver::default();
-        mock_pnr.expect_is_resolved().returning(|name| name == "alice");
         mock_pnr.expect_resolve().returning(|name| (name == "alice").then(|| ResolvedRecord::identity(TARGET_ADDRESS.to_string(), 60)));
         let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
 

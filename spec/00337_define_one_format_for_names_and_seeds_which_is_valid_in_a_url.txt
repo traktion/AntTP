@@ -17,7 +17,7 @@ A name or a seed is:
 - doesn't start or end with `-`
 - no `--` as the 3rd and 4th characters
 - not a number: not all digits, and not `0x` followed only by hex digits (or nothing)
-- not reserved: `personal`, `resolver`, `api`, `anttp`, `localhost` or a DNS top level domain (see [Reserved top level domains](#reserved-top-level-domains)). In `x-data-seed`, `personal` and `resolver` keep their special meaning
+- not reserved: `personal`, `resolver`, `api`, `anttp`, `localhost`, `local`, `test`, `internal`, `onion` or a DNS top level domain (see [Reserved top level domains](#reserved-top-level-domains)). In `x-data-seed`, `personal` and `resolver` keep their special meaning
 
 After making it lowercase, and apart from the reserved names:
 
@@ -134,6 +134,8 @@ Every DNS top level domain is reserved, as the 38 in `PUBLIC_SUFFIX_LIST` were o
 | Longer, e.g. `com`, `app`, `google` | 1,036 | A fixed copy of the list |
 | Encoded, `xn--` | 151 | Never in the format |
 
+`local`, `test`, `internal` and `onion` are reserved too. They are not in the IANA list, as they are not DNS top level domains, but they are set aside for other uses: `local` for devices on the local network (mDNS), `test` for testing, `internal` for private networks and `onion` for Tor. Otherwise whoever registers `local` would own every `<name>.local` that is requested through the proxy.
+
 - The list is fixed at release. A domain that is added to DNS later is not reserved, as that could take a zone from its owner.
 - Words such as `blog`, `music`, `news` and `shop` can't be zones, but can be records (`blog.mysite`).
 - Some are brands (`google`, `apple`, `amazon`). They can't be registered by anyone, including their owners.
@@ -149,6 +151,14 @@ Then no name or address in it is used
 
 `localhost` as the last label is the exception, as `mysite.localhost:18888` reaches AntTP without a proxy. See #308.
 
+Given a zone or seed is `local`, `test`, `internal` or `onion`
+When it is sent to the REST, gRPC or MCP API
+Then refuse it, before anything is paid
+
+Given a host ends in one of them, e.g. `mypc.local`
+When it is requested
+Then it isn't found, without a network lookup
+
 ## Notes
 
 - Use one function for names and seeds, called by `DataSeed::try_from` and `PnrService`, so that REST, gRPC and MCP share it.
@@ -159,9 +169,6 @@ Then no name or address in it is used
 - Checked with the built chromium-anttp and a stand-in proxy, with and without the AntTP defaults: 60 valid names, each alone and as the last label, all arrived unchanged. About 450,000 generated labels were also checked with the URL parser of Node.js: no valid one was changed or refused. Firefox and Safari were not tested.
 - Related: #308, #328, #330 and #335.
 - Update `docs/data_types/pointers.md`, `docs/pnr.md` and `docs/configuration.md`, include the spec file for this issue, and bump the patch version.
-
-
-
 
 
 ## Amendments

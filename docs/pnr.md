@@ -95,6 +95,7 @@ These can't be zones, so registering them, or any name that ends with them, is r
 
 *   `api` and `anttp`, which AntTP uses for its own services, e.g. `v1.rest.api`.
 *   `localhost`, see [Hosts](#hosts).
+*   `local`, `test`, `internal` and `onion`, which are set aside for devices on the local network (mDNS), testing, private networks and Tor. Hosts such as `mypc.local` are not found.
 *   `personal` and `resolver`, which have a meaning of their own in `x-data-seed`.
 *   DNS top level domains, so that PNR names can't imitate DNS names such as `example.com`: every name of two letters, and a fixed copy of the IANA list, e.g. `com`, `app` and `google`. Domains that are added to DNS later are not reserved, unless they have two letters.
 

@@ -16,6 +16,10 @@ const MAX_LABEL_LENGTH: usize = 63;
 /// Limit of a whole name. Browsers can't store data for longer hosts.
 const MAX_NAME_LENGTH: usize = 247;
 
+/// Not DNS top level domains, but set aside for other uses: devices on the local network (mDNS), testing,
+/// private networks and Tor.
+const SPECIAL_USE_NAMES: [&str; 4] = ["local", "test", "internal", "onion"];
+
 static DNS_TLDS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     include_str!("reserved_tlds.txt").lines().filter(|line| !line.is_empty() && !line.starts_with('#')).collect()
 });
@@ -42,7 +46,7 @@ impl fmt::Display for PnrNameError {
         match self {
             PnrNameError::Malformed(name, rule) => write!(f, "Invalid name or seed [{}]: {}", name, rule),
             PnrNameError::Reserved(name) => write!(f,
-                "Invalid name or seed [{}]: it is reserved, as AntTP's own names, localhost and DNS top level domains are. It can still be a record of a zone", name),
+                "Invalid name or seed [{}]: it is reserved, as AntTP's own names, DNS top level domains, and names with another use such as localhost and local are. It can still be a record of a zone", name),
         }
     }
 }
@@ -134,6 +138,7 @@ fn is_reserved_name(zone: &str) -> bool {
         || zone == "personal" || zone == "resolver"
         // removed from hosts, as `<name>.localhost` reaches AntTP without a proxy
         || zone == "localhost"
+        || SPECIAL_USE_NAMES.contains(&zone)
         // country codes, including any added later
         || (zone.len() == 2 && zone.bytes().all(|b| b.is_ascii_alphabetic()))
         || DNS_TLDS.contains(zone)
@@ -178,13 +183,13 @@ mod tests {
 
     #[test]
     fn test_reserved_names_are_not_zones_but_can_be_records() {
-        for reserved in ["api", "anttp", "localhost", "personal", "resolver", "uk", "zz", "com", "app", "museum", "COM"] {
+        for reserved in ["api", "anttp", "localhost", "local", "test", "internal", "onion", "personal", "resolver", "uk", "zz", "com", "app", "museum", "COM"] {
             for in_zone in [reserved.to_string(), format!("mysite.{}", reserved)] {
                 assert_eq!(PnrName::parse(&in_zone), Err(PnrNameError::Reserved(reserved.to_lowercase())));
             }
             assert_eq!(PnrName::parse(&format!("{}.mysite", reserved)).unwrap(), name("mysite", &reserved.to_lowercase()));
         }
-        for allowed in ["a", "a1", "4x", "comx", "mysite"] {
+        for allowed in ["a", "a1", "4x", "comx", "locals", "mysite"] {
             assert!(PnrName::parse(allowed).is_ok(), "{}", allowed);
         }
     }

@@ -381,7 +381,7 @@ mod data_seed {
         let api = api();
         let home = "ab".repeat(32);
         for (invalid, rule) in [("my_site", "only the letters"), ("my site", "only the letters"), ("xn--caf-dma", "3rd and 4th"),
-                                ("123", "a number"), ("com", "reserved"), ("resolver", "reserved"), (home.as_str(), "an address")] {
+                                ("123", "a number"), ("com", "reserved"), ("local", "reserved"), ("onion", "reserved"), ("resolver", "reserved"), (home.as_str(), "an address")] {
             send_json_error(create(&api, "mutable", invalid, &home), rule).await;
             send_json_error(create(&api, "immutable", invalid, &home), rule).await;
             // `resolver` is the seed of the public namespace

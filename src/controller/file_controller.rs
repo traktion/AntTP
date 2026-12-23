@@ -33,7 +33,7 @@ use crate::service::resolver_service::ResolverService;
 use crate::service::resolver_service::ResolvedAddress;
 use crate::controller::get_store_type;
 use crate::service::crypto_service::{Crypto, Verified};
-use crate::service::identity_service::IdentityService;
+use crate::service::identity_service::{is_address, IdentityService, SignerCheck};
 use crate::service::content_hash_service::{ArchiveFile, ContentHashService, HashWaiter, HashingBody};
 #[double]
 use crate::service::public_data_service::PublicDataService;
@@ -116,14 +116,14 @@ async fn fetch_public_data(
                 
                 let public_data_service = PublicDataService::new(public_data_caching_client, resolver_service.clone());
                 let archive_caching_client = ArchiveCachingClient::new(caching_client, streaming_client);
-                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), ant_tp_config);
+                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), identity_service_data.clone(), ant_tp_config);
                 let content_hash_service = content_hash_service_data.get_ref();
 
                 let archive_info = archive_service.get_archive_info(&resolved_address, &request).await;
 
                 match archive_info.action {
                     ArchiveAction::Data => {
-                        let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), &identity_service).await;
+                        let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), archive_info.signer_document.as_deref(), &identity_service).await;
                         let file = ArchiveFile {
                             archive_address: resolved_address.xor_name,
                             path: archive_info.path_string.clone(),
@@ -147,7 +147,7 @@ async fn fetch_public_data(
                 debug!("Retrieving file from XOR [{}]", hex::encode(resolved_address.xor_name));
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
-                let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, &identity_service).await;
+                let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, None, &identity_service).await;
                 get_data_xor(&request, &resolved_address, &header_builder, file_service, signature).await
             }
         },
@@ -186,18 +186,30 @@ impl ContentCheck {
 }
 
 impl DataSignature {
-    /// Verifies the signature in the request, or else the one in the index of the archive, with the
-    /// public key or identity document address in `x-signer-public-key`. The signed address is that
-    /// of the content: for a file in an archive, it is not the address of the archive.
-    async fn verify(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<String>, identity_service: &IdentityService) -> Self {
-        let signature_hex = match request.headers().get("x-data-signature") {
-            Some(data_signature_header) => data_signature_header.to_str().ok(),
-            None => indexed.as_deref(),
+    /// Verifies the signature in the request, or else the one in the index of the archive, if there
+    /// is an `x-signer-public-key`: a public key or identity document address, or `declared` for the
+    /// document that the index has for the file. The signed address is that of the content: for a
+    /// file in an archive, it is not the address of the archive.
+    async fn verify(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<String>, document: Option<&str>, identity_service: &IdentityService) -> Self {
+        let (signature_hex, is_indexed) = match request.headers().get("x-data-signature") {
+            Some(data_signature_header) => (data_signature_header.to_str().ok(), false),
+            None => (indexed.as_deref(), true),
         };
-        let public_key_hex = request.headers().get("x-signer-public-key").and_then(|header| header.to_str().ok());
-        let verified = match (public_key_hex, signature_hex, signed_address) {
-            (Some(public_key_hex), Some(signature_hex), Some(signed_address)) =>
-                Some(identity_service.verify(public_key_hex, signature_hex, &hex::encode(signed_address), get_store_type(request)).await),
+        let check = request.headers().get("x-signer-public-key").and_then(|header| header.to_str().ok()).and_then(SignerCheck::parse);
+        let verified = match (check, signature_hex, signed_address) {
+            (Some(check), Some(signature_hex), Some(signed_address)) => {
+                let (data_hex, store_type) = (hex::encode(signed_address), get_store_type(request));
+                match (check, document) {
+                    (SignerCheck::Declared, Some(document)) =>
+                        Some(identity_service.verify_declared(document, None, signature_hex, &data_hex, store_type).await),
+                    // there is no signer to verify with
+                    (SignerCheck::Declared, None) => None,
+                    // the file may be signed by another document of the expected identity
+                    (SignerCheck::Expected(signer), Some(document)) if is_indexed && is_address(signer) =>
+                        Some(identity_service.verify_declared(document, Some(signer), signature_hex, &data_hex, store_type).await),
+                    (SignerCheck::Expected(signer), _) => Some(identity_service.verify(signer, signature_hex, &data_hex, store_type).await),
+                }
+            }
             _ => None,
         };
         DataSignature { indexed, verified, content: ContentCheck::NotNeeded }
@@ -439,7 +451,7 @@ mod tests {
     fn verify(request: HttpRequest, signed_address: Option<&XorName>, indexed: Option<&str>) -> Option<bool> {
         let identity_service = IdentityService::without_lookups(AntTpConfig::parse_from(&["anttp"]));
         let signature = futures_util::FutureExt::now_or_never(
-            DataSignature::verify(&request, signed_address, indexed.map(|signature| signature.to_string()), &identity_service)).unwrap();
+            DataSignature::verify(&request, signed_address, indexed.map(|signature| signature.to_string()), None, &identity_service)).unwrap();
         signature.verified.map(|crypto| crypto.verified == Some(Verified::True))
     }
 
@@ -470,6 +482,15 @@ mod tests {
         // a signature in the request is used instead of the one in the index
         assert_eq!(verify(signed_request(&public_key, Some(&other_signature)), Some(&ADDRESS), Some(&signature)), Some(false));
         assert_eq!(verify(signed_request(&public_key, Some(&signature)), Some(&ADDRESS), Some(&other_signature)), Some(true));
+    }
+
+    #[test]
+    fn test_nothing_is_verified_without_a_declared_signer() {
+        let (_, signature) = sign_with_new_key(&ADDRESS);
+
+        assert_eq!(verify(signed_request("declared", None), Some(&ADDRESS), Some(&signature)), None);
+        assert_eq!(verify(signed_request("declared", Some(&signature)), Some(&ADDRESS), None), None);
+        assert_eq!(verify(signed_request("", None), Some(&ADDRESS), Some(&signature)), None);
     }
 
     #[test]

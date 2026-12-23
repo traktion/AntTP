@@ -1,15 +1,14 @@
 use std::{env, fs, io};
 use std::fs::create_dir;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use saorsa_pqc::api::sig::MlDsaSecretKey;
 use actix_multipart::form::MultipartForm;
 use actix_multipart::form::tempfile::TempFile;
 use actix_web::HttpRequest;
-use actix_web::web::Bytes;
+use actix_web::web::{Bytes, Data};
 use ant_core::data::XorName;
 use log::{debug, info, warn};
 use sanitize_filename::sanitize;
@@ -28,8 +27,9 @@ use crate::config::anttp_config::AntTpConfig;
 use crate::config::app_config::AppConfig;
 use crate::controller::StoreType;
 use crate::error::archive_error::ArchiveError;
+use crate::error::identity_error::IdentityError;
 use crate::error::UpdateError;
-use crate::model::archive::Archive;
+use crate::model::archive::{Archive, DataAddressOffset, FileSigner, KeptSignature};
 use crate::model::path_detail::PathDetail;
 use crate::service::archive_helper::{ArchiveHelper, ArchiveInfo};
 #[double]
@@ -40,6 +40,7 @@ use crate::service::public_data_service::PublicDataService;
 use crate::service::resolver_service::ResolverService;
 use crate::service::resolver_service::ResolvedAddress;
 use crate::service::chunk_service::Chunk;
+use crate::service::identity_service::IdentityService;
 
 #[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 pub struct Upload {
@@ -104,14 +105,15 @@ pub struct ArchiveService {
     archive_caching_client: ArchiveCachingClient,
     file_service: FileService,
     resolver_service: ResolverService,
+    identity_service: Data<IdentityService>,
     ant_tp_config: AntTpConfig,
     // Per-address async mutexes to serialize updates to the same archive address
     address_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
 }
 
 impl ArchiveService {
-    pub fn new(public_data_service: PublicDataService, archive_caching_client: ArchiveCachingClient, file_service: FileService, resolver_service: ResolverService, ant_tp_config: AntTpConfig) -> Self {
-        ArchiveService { public_data_service, archive_caching_client, file_service, resolver_service, ant_tp_config, address_locks: Arc::new(TokioMutex::new(HashMap::new())) }
+    pub fn new(public_data_service: PublicDataService, archive_caching_client: ArchiveCachingClient, file_service: FileService, resolver_service: ResolverService, identity_service: Data<IdentityService>, ant_tp_config: AntTpConfig) -> Self {
+        ArchiveService { public_data_service, archive_caching_client, file_service, resolver_service, identity_service, ant_tp_config, address_locks: Arc::new(TokioMutex::new(HashMap::new())) }
     }
 
     /// Gets a file (content base64 encoded) or a directory listing (items) from an archive.
@@ -143,7 +145,7 @@ impl ArchiveService {
 
     pub async fn create_archive(&self, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>, store_type: StoreType) -> Result<Upload, ArchiveError> {
         info!("Creating new archive");
-        let app_private_key = self.app_private_key()?;
+        let signer = self.file_signer(&store_type).await?;
         let tar_data = Self::build_tar_blocking(move |tmp_dir| {
             let tar_path = tmp_dir.join("archive.tar");
             {
@@ -151,7 +153,7 @@ impl ArchiveService {
                 Self::build_tar_from_form(&mut builder, target_path, archive_form)?;
                 builder.finish()?;
             }
-            Self::build_indexed_tar(&tar_path, tmp_dir, &app_private_key)
+            Self::build_indexed_tar(&tar_path, tmp_dir, Some(&signer), &[])
         }).await?;
 
         self.upload_tar(tar_data, store_type).await
@@ -173,21 +175,23 @@ impl ArchiveService {
 
         let resolved_address = self.resolve_archive(address).await?;
         info!("Updating archive at address [{}]", resolved_address);
+        let signer = self.file_signer(&store_type).await?;
 
         // Download existing tar, failing before anything is built or uploaded if it can't be read in full
         let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
-        let app_private_key = self.app_private_key()?;
 
-        // Create a new tar from the existing entries AND the new files from the form
+        // Create a new tar from the existing entries AND the new files from the form. The existing
+        // entries keep their signatures: only the new files are signed
         let tar_data = Self::build_tar_blocking(move |tmp_dir| {
             let updated_tar_path = tmp_dir.join("updated_archive.tar");
-            {
+            let kept = {
                 let mut builder = Builder::new(fs::File::create(&updated_tar_path)?);
-                Self::copy_entries(&mut builder, &existing_data, |_| true)?;
+                let kept = Self::copy_entries(&mut builder, &existing_data, |_| true)?;
                 Self::build_tar_from_form(&mut builder, target_path, archive_form)?;
                 builder.finish()?;
-            }
-            Self::build_indexed_tar(&updated_tar_path, tmp_dir, &app_private_key)
+                kept
+            };
+            Self::build_indexed_tar(&updated_tar_path, tmp_dir, Some(&signer), &kept)
         }).await?;
 
         self.upload_tar(tar_data, store_type).await
@@ -206,16 +210,16 @@ impl ArchiveService {
 
         // Download existing tar, failing before anything is built or uploaded if it can't be read in full
         let existing_data = self.public_data_service.get_public_data_binary(resolved_address).await?;
-        let app_private_key = self.app_private_key()?;
 
-        // Create a new tar from the existing entries, omitting files at path
+        // Create a new tar from the existing entries, omitting files at path. They keep their
+        // signatures, so nothing is signed
         let tar_data = Self::build_tar_blocking(move |tmp_dir| {
             let sanitised_delete_path = path.trim_start_matches('/').trim_end_matches('/').to_string();
             let delete_prefix = format!("{}/", sanitised_delete_path);
             let updated_tar_path = tmp_dir.join("updated_archive.tar");
-            {
+            let kept = {
                 let mut builder = Builder::new(fs::File::create(&updated_tar_path)?);
-                Self::copy_entries(&mut builder, &existing_data, |entry_path| {
+                let kept = Self::copy_entries(&mut builder, &existing_data, |entry_path| {
                     let deleted = entry_path == sanitised_delete_path || entry_path.starts_with(&delete_prefix);
                     if deleted {
                         info!("Skipping file [{}] from truncated archive", entry_path);
@@ -223,8 +227,9 @@ impl ArchiveService {
                     !deleted
                 })?;
                 builder.finish()?;
-            }
-            Self::build_indexed_tar(&updated_tar_path, tmp_dir, &app_private_key)
+                kept
+            };
+            Self::build_indexed_tar(&updated_tar_path, tmp_dir, None, &kept)
         }).await?;
 
         self.upload_tar(tar_data, store_type).await
@@ -251,8 +256,12 @@ impl ArchiveService {
     }
 
     /// Copies the entries of an existing tar, except its index (which is rebuilt) and any entry
-    /// whose path `keep` rejects.
-    fn copy_entries<W: Write>(builder: &mut Builder<W>, tar_data: &[u8], keep: impl Fn(&str) -> bool) -> Result<(), ArchiveError> {
+    /// whose path `keep` rejects. Returns the signatures that the index has for the files copied,
+    /// in order, to keep them in the rebuilt index.
+    fn copy_entries<W: Write>(builder: &mut Builder<W>, tar_data: &[u8], keep: impl Fn(&str) -> bool) -> Result<Vec<KeptSignature>, ArchiveError> {
+        let existing_index = Self::read_index(tar_data)?;
+        let files_by_offset: HashMap<u64, &DataAddressOffset> = existing_index.vec().iter().map(|file| (file.offset, file)).collect();
+        let mut kept = vec![];
         let mut archive = tar::Archive::new(tar_data);
         for entry_result in archive.entries()? {
             let mut entry = entry_result?;
@@ -263,10 +272,27 @@ impl ArchiveService {
                 path_str == "archive.tar.idx" || !keep(path_str)
             };
             if !skip {
+                if header.entry_type().is_file() {
+                    kept.push(Archive::kept_signature(&files_by_offset, path.to_str().unwrap_or_default(), entry.raw_file_position(), entry.size()));
+                }
                 builder.append_data(&mut header, path, &mut entry)?;
             }
         }
-        Ok(())
+        Ok(kept)
+    }
+
+    /// The index of an existing tar, which is its last `archive.tar.idx` entry. Empty if it has none.
+    fn read_index(tar_data: &[u8]) -> Result<Archive, ArchiveError> {
+        let mut index = Bytes::new();
+        for entry_result in tar::Archive::new(tar_data).entries()? {
+            let mut entry = entry_result?;
+            if entry.path()?.to_str() == Some("archive.tar.idx") {
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content)?;
+                index = Bytes::from(content);
+            }
+        }
+        Ok(Archive::build_from_tar(&XorName::default(), index))
     }
 
     fn build_tar_from_form<W: Write>(builder: &mut Builder<W>, target_path: Option<String>, archive_form: MultipartForm<ArchiveForm>) -> Result<(), ArchiveError> {
@@ -292,16 +318,24 @@ impl ArchiveService {
         Ok(())
     }
 
-    fn app_private_key(&self) -> Result<MlDsaSecretKey, ArchiveError> {
-        self.ant_tp_config.get_app_private_key()
-            .map_err(|_| ArchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))
+    /// The app key, with the address of its identity document, if it has one (#349). Refused if
+    /// the document is not current, or if that can't be checked, rather than signing without it.
+    async fn file_signer(&self, store_type: &StoreType) -> Result<FileSigner, ArchiveError> {
+        let secret_key = self.ant_tp_config.get_app_private_key()
+            .map_err(|_| ArchiveError::UpdateError(UpdateError::AppKeyMissing("App private key missing or invalid".to_string())))?;
+        match self.identity_service.get_app_signer(store_type.clone()).await {
+            Ok((secret_key, identity)) => Ok(FileSigner { secret_key, document: Some(identity.document) }),
+            Err(IdentityError::NoAppIdentity(_)) => Ok(FileSigner { secret_key, document: None }),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// Copies the tar entries to a new tar, then appends a signed archive.tar.idx as the last entry.
-    fn build_indexed_tar(tar_path: &Path, tmp_dir: &Path, app_private_key: &MlDsaSecretKey) -> Result<PathBuf, ArchiveError> {
+    /// Copies the tar entries to a new tar, then appends an archive.tar.idx as the last entry. The
+    /// first files have the signatures in `kept`, and the rest are signed by `signer`.
+    fn build_indexed_tar(tar_path: &Path, tmp_dir: &Path, signer: Option<&FileSigner>, kept: &[KeptSignature]) -> Result<PathBuf, ArchiveError> {
         let index_str = {
             let mut tar_file = fs::File::open(tar_path)?;
-            Archive::index(&mut tar_file, app_private_key)?
+            Archive::index(&mut tar_file, signer, kept)?
         };
 
         let final_tar_path = tmp_dir.join("final_archive.tar");
@@ -411,9 +445,9 @@ mod index_tests {
             builder.append(&header, &data[..]).unwrap();
             builder.finish().unwrap();
         }
-        let (_, app_private_key) = ml_dsa_65().generate_keypair().unwrap();
+        let (_, secret_key) = ml_dsa_65().generate_keypair().unwrap();
 
-        let final_tar_path = ArchiveService::build_indexed_tar(&tar_path, &tmp_dir, &app_private_key).unwrap();
+        let final_tar_path = ArchiveService::build_indexed_tar(&tar_path, &tmp_dir, Some(&FileSigner { secret_key, document: None }), &[]).unwrap();
 
         // index header has sensible permissions and time, so it extracts normally
         let mut archive = tar::Archive::new(fs::File::open(&final_tar_path).unwrap());
@@ -448,7 +482,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use clap::Parser;
-    use crate::client::MockArchiveCachingClient;
+    use crate::client::{MockArchiveCachingClient, MockChunkCachingClient, MockPointerCachingClient};
+    use crate::service::crypto_service::CryptoService;
+    use crate::service::pointer_service::PointerService;
     use crate::error::GetError;
     use crate::error::public_data_error::PublicDataError;
     use crate::service::chunk_service::Chunk;
@@ -476,8 +512,17 @@ mod tests {
         archive_caching_client
     }
 
+    /// Finds no identity document for the app key.
+    fn identity_service() -> Data<IdentityService> {
+        let mut pointer_client = MockPointerCachingClient::default();
+        pointer_client.expect_pointer_get_fresh().returning(|_| Err(GetError::RecordNotFound("none".to_string()).into()));
+        pointer_client.expect_pointer_get_cached().returning(|_| Ok(None));
+        let pointer_service = PointerService::new(pointer_client, config(), MockResolverService::default());
+        Data::new(IdentityService::new(MockChunkCachingClient::default(), Data::new(pointer_service), CryptoService::new(config()), config()))
+    }
+
     fn service(public_data_service: MockPublicDataService, archive_caching_client: MockArchiveCachingClient, file_service: MockFileService) -> ArchiveService {
-        ArchiveService::new(public_data_service, archive_caching_client, file_service, resolver(), config())
+        ArchiveService::new(public_data_service, archive_caching_client, file_service, resolver(), identity_service(), config())
     }
 
     fn tar_of(files: &[(&str, &[u8])]) -> Bytes {
@@ -521,6 +566,50 @@ mod tests {
         assert_eq!(tar_paths(&uploaded.lock().unwrap()), vec!["keep.txt", "archive.tar.idx"]);
     }
 
+    #[test]
+    fn test_copied_files_keep_their_signatures() {
+        let xorname = |data: &[u8]| hex::encode(xor_name::XorName::from_content(data).0);
+        let (document, other) = ("d0".repeat(32), "ab".repeat(32));
+        // signed with a document, signed before there were any, not signed, of other content, and not in the index
+        let files: [(&str, &[u8]); 6] = [("a.txt", b"a"), ("gone.txt", b"gone"), ("b.txt", b"bb"), ("c.txt", b"ccc"), ("d.txt", b"dddd"), ("e.txt", b"eeeee")];
+        let index = format!("a.txt 512 1 {} aa {}\ngone.txt 1536 4 {} 99\nb.txt 2560 2 {} bb\nc.txt 3584 3\nd.txt 4608 4 {} dd {}\n",
+            xorname(b"a"), document, xorname(b"gone"), xorname(b"bb"), other, document);
+        let existing = tar_of(&[&files[..], &[("archive.tar.idx", index.as_bytes())]].concat());
+
+        let mut tar = Vec::new();
+        let kept = {
+            let mut builder = Builder::new(&mut tar);
+            let kept = ArchiveService::copy_entries(&mut builder, &existing, |path| path != "gone.txt").unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(3);
+            builder.append_data(&mut header, "new.txt", &b"new"[..]).unwrap();
+            builder.finish().unwrap();
+            kept
+        };
+        let (_, secret_key) = saorsa_pqc::ml_dsa_65().generate_keypair().unwrap();
+        let signer = FileSigner { secret_key, document: Some(other.clone()) };
+        let index = Archive::index(&mut std::io::Cursor::new(tar), Some(&signer), &kept).unwrap();
+
+        let lines: Vec<&str> = index.lines().collect();
+        assert_eq!(lines[..5], [
+            format!("a.txt 512 1 {} aa {}", xorname(b"a"), document),
+            format!("b.txt 1536 2 {} bb", xorname(b"bb")),
+            format!("c.txt 2560 3 {}", xorname(b"ccc")),
+            format!("d.txt 3584 4 {} dd {}", other, document),
+            format!("e.txt 4608 5 {}", xorname(b"eeeee")),
+        ]);
+        let new: Vec<&str> = lines[5].split(' ').collect();
+        assert_eq!((new[0], new[3], new[4].len(), new[5]), ("new.txt", xorname(b"new").as_str(), 6618, other.as_str()));
+        assert_eq!(lines.len(), 6);
+    }
+
+    #[test]
+    fn test_refused_signer_keeps_its_status() {
+        use actix_web::ResponseError;
+        assert_eq!(ArchiveError::from(IdentityError::KeyMismatch("rotated".to_string())).status_code().as_u16(), 403);
+        assert_eq!(ArchiveError::from(IdentityError::Unresolved("offline".to_string())).status_code().as_u16(), 503);
+    }
+
     #[tokio::test]
     async fn test_get_archive_directory_listing() {
         let service = service(MockPublicDataService::default(), archive_client("file1.txt 512 11\n"), MockFileService::default());
@@ -560,15 +649,16 @@ mod tests {
         assert_eq!(upload.address, Some(expected_hex));
     }
 
-    #[test]
-    fn test_build_indexed_tar_with_app_private_key() {
+    #[tokio::test]
+    async fn test_build_indexed_tar_with_app_private_key() {
         let service = service(MockPublicDataService::default(), MockArchiveCachingClient::default(), MockFileService::default());
         let tmp_dir = ArchiveService::create_tmp_dir().unwrap();
         let tar_path = tmp_dir.join("test.tar");
         fs::write(&tar_path, tar_of(&[("test.txt", b"content")])).unwrap();
 
-        let app_private_key = service.app_private_key().unwrap();
-        let final_tar_path = ArchiveService::build_indexed_tar(&tar_path, &tmp_dir, &app_private_key).unwrap();
+        let signer = service.file_signer(&StoreType::Network).await.unwrap();
+        assert_eq!(signer.document, None);
+        let final_tar_path = ArchiveService::build_indexed_tar(&tar_path, &tmp_dir, Some(&signer), &[]).unwrap();
 
         assert_eq!(tar_paths(&fs::read(final_tar_path).unwrap()), vec!["test.txt", "archive.tar.idx"]);
         ArchiveService::purge_tmp_dir(&tmp_dir);

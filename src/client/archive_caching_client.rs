@@ -144,6 +144,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use saorsa_pqc::ml_dsa_65;
     use tar::{Builder, Header};
+    use crate::model::archive::FileSigner;
 
     /// Builds an archive with `files` signed entries, as `ArchiveService::rebuild_with_index` does.
     /// Above 100 files, dummy signatures of the real ML-DSA-65 length are used, as signing in debug
@@ -164,12 +165,12 @@ mod tests {
         }
         let index = if files <= 100 {
             let (_, app_private_key) = ml_dsa_65().generate_keypair().unwrap();
-            Archive::index(&mut Cursor::new(&tar), &app_private_key).unwrap()
+            Archive::index(&mut Cursor::new(&tar), Some(&FileSigner { secret_key: app_private_key, document: Some("ef".repeat(32)) }), &[]).unwrap()
         } else {
             let mut archive = tar::Archive::new(Cursor::new(&tar));
             archive.entries().unwrap().map(|entry| {
                 let entry = entry.unwrap();
-                format!("{} {} {} {} {}\n", entry.path().unwrap().display(), entry.raw_file_position(), entry.size(), "ab".repeat(32), "cd".repeat(3309))
+                format!("{} {} {} {} {} {}\n", entry.path().unwrap().display(), entry.raw_file_position(), entry.size(), "ab".repeat(32), "cd".repeat(3309), "ef".repeat(32))
             }).collect()
         };
         tar.truncate(tar.len() - 1024); // drop end-of-archive blocks, then append the index

@@ -186,6 +186,7 @@ mod tests {
             size: 100,
             modified: 0,
             signature: None,
+            signer_document: None,
         });
         
         // Subdirectory file
@@ -197,6 +198,7 @@ mod tests {
             size: 200,
             modified: 0,
             signature: None,
+            signer_document: None,
         });
 
         let vec = map.values().cloned().collect();

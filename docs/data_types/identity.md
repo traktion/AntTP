@@ -212,6 +212,8 @@ Anywhere a signer's public key is taken, the address of an identity document can
 *   `POST http://v1.rest.api/crypto/verify/{public_key}` checks each signature with the `public_key` of the document, and returns `key_status`, `identity` and `head` with each `verified`.
 *   `x-signer-public-key` on files does the same, and returns `x-signer-identity` and `x-signer-key-status` with `x-data-signature-verified`.
 
+Files in archives and PNR zones hold the address of their signer's document, so `x-signer-public-key: declared` checks them with it (see [Signatures](../rest.md#signatures)). It shows which identity signed them, so compare `x-signer-identity` with one you trust.
+
 `verified` is:
 
 | Value | When |

@@ -666,7 +666,12 @@ mod signing {
         assert_eq!((&created["is_signed"], &created["version"]), (&json!(true), &json!(0)));
         assert_eq!((&created["signature"]["document"], &created["signature"]["key_status"]), (&json!(document), &json!("current")));
 
-        let fetched = get(&api, &zone_url(&name), None).await;
+        // nothing is verified unless asked, but the signer that the zone declares is returned
+        for url in [zone_url(&name), format!("{}/note", zone_url(&name))] {
+            assert_eq!(get(&api, &url, None).await["signature"], json!({ "document": document, "identity": null, "head": null }));
+        }
+
+        let fetched = get(&api, &zone_url(&name), Some("declared")).await;
         assert_eq!((&fetched["is_signed"], &fetched["version"]), (&json!(true), &json!(0)));
         let signature = &fetched["signature"];
         assert_eq!((&signature["verified"], &signature["key_status"]), (&json!(true), &json!("current")));
@@ -674,7 +679,7 @@ mod signing {
         assert_eq!(fetched["records"]["note"], text("hello"));
 
         // a single record has the same signer and result
-        let record = get(&api, &format!("{}/note", zone_url(&name)), None).await;
+        let record = get(&api, &format!("{}/note", zone_url(&name)), Some("declared")).await;
         assert_eq!((&record["is_signed"], &record["signature"]), (&json!(true), signature));
         assert_eq!(record_of(record), text("hello"));
 
@@ -694,7 +699,7 @@ mod signing {
         // an update keeps it signed, with a higher version
         let updated = send_json(api.put(&format!("{}/note", zone_url(&name))).json(&text("bye")), 200).await;
         assert_eq!((&updated["is_signed"], &updated["version"]), (&json!(true), &json!(1)));
-        let fetched = get(&api, &zone_url(&name), None).await;
+        let fetched = get(&api, &zone_url(&name), Some("declared")).await;
         assert_eq!((&fetched["version"], &fetched["signature"]["verified"]), (&json!(1), &json!(true)));
         assert_eq!(fetched["records"]["note"], text("bye"));
         // and hosts are resolved as for any zone

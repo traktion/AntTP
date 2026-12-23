@@ -25,6 +25,8 @@ pub struct ArchiveInfo {
     /// Address of the file content, which `signature` signs (both from the index, if it has them).
     pub content_address: Option<XorName>,
     pub signature: Option<String>,
+    /// Address of the identity document of the signer, from the index
+    pub signer_document: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -37,7 +39,7 @@ impl ArchiveInfo {
         // note: offset is 0 indexed, size is 1 indexed
         //       offset is never 0 in an archive, due to header
         let limit = if size > 0 { size - 1 } else { 0 };
-        ArchiveInfo { path_string, resolved_xor_addr, action, is_modified, offset, size, limit, modified_time, content_address: None, signature: None }
+        ArchiveInfo { path_string, resolved_xor_addr, action, is_modified, offset, size, limit, modified_time, content_address: None, signature: None, signer_document: None }
     }
 
     /// Data of a file in the archive.
@@ -45,6 +47,7 @@ impl ArchiveInfo {
         ArchiveInfo {
             content_address: file.content_address,
             signature: file.signature.clone(),
+            signer_document: file.signer_document.clone(),
             ..ArchiveInfo::new(path_string, file.data_address, ArchiveAction::Data, is_modified, file.offset, file.size, file.modified)
         }
     }
@@ -180,6 +183,7 @@ mod tests {
             size: 100,
             modified: 1,
             signature: None,
+            signer_document: None,
         };
         map.insert("index.html".to_string(), file1.clone());
         vec.push(file1);
@@ -192,6 +196,7 @@ mod tests {
             size: 50,
             modified: 2,
             signature: None,
+            signer_document: None,
         };
         map.insert("style.css".to_string(), file2.clone());
         vec.push(file2);
@@ -204,6 +209,7 @@ mod tests {
             size: 20,
             modified: 3,
             signature: None,
+            signer_document: None,
         };
         map.insert("sub/test.txt".to_string(), file3.clone());
         vec.push(file3);

@@ -97,7 +97,7 @@ struct GetPnrRequest {
     name: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
-    #[schemars(description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity")]
+    #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,
     #[schemars(description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)")]
     store_type: Option<String>,
@@ -111,7 +111,7 @@ struct GetPnrRecordRequest {
     record: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed")]
     data_seed: Option<String>,
-    #[schemars(description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity")]
+    #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,
     #[schemars(description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)")]
     store_type: Option<String>,
@@ -213,7 +213,7 @@ impl McpTool {
         ).await?.into())
     }
 
-    #[tool(description = "Get PNR zone by name. A signed zone has its signer and verification result in `signature`: a valid signature shows who holds the key, not who they are")]
+    #[tool(description = "Get PNR zone by name. A signed zone has its signer in `signature`, with the verification result if signer_public_key is given: a valid signature shows who holds the key, not who they are")]
     async fn get_pnr_zone(
         &self,
         Parameters(GetPnrRequest { name, data_seed, signer_public_key, store_type }): Parameters<GetPnrRequest>,

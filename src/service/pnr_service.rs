@@ -5,10 +5,9 @@ use crate::error::chunk_error::ChunkError;
 use crate::error::identity_error::IdentityError;
 use crate::error::pointer_error::PointerError;
 use crate::error::{CreateError, GetError, UpdateError};
-use crate::model::identity::parse_public_key;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord, ZoneChunk, ZoneSignature};
 use crate::service::crypto_service::Verified;
-use crate::service::identity_service::{is_address, Identity, IdentityService};
+use crate::service::identity_service::{is_expected_signer, Identity, IdentityService, SignerCheck};
 use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::{validate_immutable_record, validate_immutable_records};
@@ -55,7 +54,7 @@ impl Signer {
             identity: self.identity.identity.clone(),
             head: self.identity.head.clone(),
             verified: None,
-            key_status: self.identity.key_status,
+            key_status: Some(self.identity.key_status),
             invalid_reason: None,
         }
     }
@@ -216,14 +215,14 @@ impl PnrService {
     /// The zone of the name, with its version. If it is signed, its signature is verified, looking
     /// up the identity of the signer as `store_type` does. `expected_signer` is a public key, or the
     /// address of an identity document, that the zone must be signed by.
-    pub async fn get_pnr(&self, name: String, data_seed: DataSeed, store_type: StoreType, expected_signer: Option<String>) -> Result<PnrZone, PointerError> {
+    pub async fn get_pnr(&self, name: String, data_seed: DataSeed, store_type: StoreType, signer: Option<String>) -> Result<PnrZone, PointerError> {
         let name = name.trim().to_string();
-        // an empty signer is no signer, as for a missing header
-        let expected_signer = expected_signer.map(|signer| signer.trim().to_string()).filter(|signer| !signer.is_empty());
+        let check = signer.as_deref().and_then(SignerCheck::parse);
         let (chain, zone) = self.read_named_zone(&name, data_seed).await?;
-        let signature = match &zone.signature {
-            Some(signature) => Some(self.verify_zone(signature, &chain.resolver_address, store_type, expected_signer.as_deref()).await),
-            None => None,
+        let signature = match (&zone.signature, check) {
+            (Some(signature), Some(check)) => Some(self.verify_zone(signature, &chain.resolver_address, store_type, check).await),
+            (Some(signature), None) => Some(PnrSignature::unverified(signature.signer.clone())),
+            (None, _) => None,
         };
         let mut pnr_zone = PnrZone::new(name, zone.records, Some(chain.resolver_address), chain.personal_address)
             .with_signed(signature.is_some());
@@ -235,9 +234,9 @@ impl PnrService {
     /// A record of the zone of the name, with the version and signature of the zone, as [`Self::get_pnr`] gives them.
     /// An `ID` record has its identity too, resolved to the head of its chain. If it can't be resolved,
     /// the record is still returned, without it.
-    pub async fn get_pnr_record(&self, name: String, record_key: String, data_seed: DataSeed, store_type: StoreType, expected_signer: Option<String>) -> Result<PnrZoneRecord, PointerError> {
+    pub async fn get_pnr_record(&self, name: String, record_key: String, data_seed: DataSeed, store_type: StoreType, signer: Option<String>) -> Result<PnrZoneRecord, PointerError> {
         let record_key = record_key.trim();
-        let mut pnr_zone = self.get_pnr(name.clone(), data_seed, store_type.clone(), expected_signer).await?;
+        let mut pnr_zone = self.get_pnr(name.clone(), data_seed, store_type.clone(), signer).await?;
         let record = pnr_zone.records.remove(record_key)
             .ok_or_else(|| GetError::RecordNotFound(format!("PNR zone [{}] has no record [{}]", name.trim(), record_key)))?;
         // only zones that can't change keep their ID records
@@ -309,14 +308,14 @@ impl PnrService {
 
     /// Verifies the signature of a zone found at `resolver_address`. It must be signed for that
     /// address, so that it can't be copied to another name, and by `expected_signer`, if given.
-    async fn verify_zone(&self, signature: &ZoneSignature, resolver_address: &str, store_type: StoreType, expected_signer: Option<&str>) -> PnrSignature {
+    async fn verify_zone(&self, signature: &ZoneSignature, resolver_address: &str, store_type: StoreType, check: SignerCheck<'_>) -> PnrSignature {
         let checked = self.identity_service
             .verify_signed_by_document(&signature.signer, store_type, |public_key| signature.is_signed_by(public_key)).await;
         let identity = checked.identity.as_ref();
         let mismatch = if !signature.resolver_address.eq_ignore_ascii_case(resolver_address) {
             Some(format!("the zone was signed for the name at [{}], not for this one at [{}]", signature.resolver_address, resolver_address))
-        } else if let Some(expected_signer) = expected_signer && !is_expected_signer(expected_signer, &signature.signer, identity) {
-            Some(format!("the zone was not signed by [{}]", expected_signer.trim()))
+        } else if let SignerCheck::Expected(expected_signer) = check && !is_expected_signer(expected_signer, &signature.signer, identity) {
+            Some(format!("the zone was not signed by [{}]", expected_signer))
         } else {
             None
         };
@@ -329,7 +328,7 @@ impl PnrService {
             identity: identity.and_then(|identity| identity.identity.clone()),
             head: identity.and_then(|identity| identity.head.clone()),
             verified: Some(verified),
-            key_status: checked.key_status,
+            key_status: Some(checked.key_status),
             invalid_reason,
         }
     }
@@ -492,21 +491,6 @@ fn written(pnr_zone: PnrZone, resolver_address: Option<String>, personal_address
     written.version = version;
     written.signature = signer.as_ref().map(Signer::signature);
     written
-}
-
-/// Whether a zone signed by the identity document at `document` is signed by `expected_signer`: a
-/// public key, which must be the key of the document, or the address of a document of the same
-/// identity, so that the identity's own address matches zones signed after it was rotated.
-fn is_expected_signer(expected_signer: &str, document: &str, identity: Option<&Identity>) -> bool {
-    let expected_signer = expected_signer.trim().to_ascii_lowercase();
-    if is_address(&expected_signer) {
-        return expected_signer.eq_ignore_ascii_case(document)
-            || identity.is_some_and(|identity| identity.chain.iter().any(|address| address.eq_ignore_ascii_case(&expected_signer)));
-    }
-    match (parse_public_key(&expected_signer), identity.and_then(|identity| parse_public_key(&identity.public_key).ok())) {
-        (Ok(expected), Some(signer)) => expected.to_bytes() == signer.to_bytes(),
-        _ => false,
-    }
 }
 
 fn merge_records(pnr_zone: &mut PnrZone, records: HashMap<String, PnrRecord>) {
@@ -865,12 +849,14 @@ mod tests {
         assert_eq!(created.is_signed, Some(true));
         assert_eq!(created.version, Some(0));
         let signature = created.signature.unwrap();
-        assert_eq!((signature.document.as_str(), signature.key_status, signature.verified), (identity.document.as_str(), KeyStatus::Current, None));
+        assert_eq!((signature.document.as_str(), signature.key_status, signature.verified), (identity.document.as_str(), Some(KeyStatus::Current), None));
 
         let read = get(&service, "mycat", None).await;
+        assert_eq!((read.is_signed, read.version, read.signature), (Some(true), Some(0), Some(PnrSignature::unverified(identity.document.clone()))));
+        let read = get(&service, "mycat", Some("declared")).await;
         assert_eq!((read.is_signed, read.version, verified(&read)), (Some(true), Some(0), Some(Verified::True)));
         assert_eq!(read.signature.as_ref().unwrap().identity, identity.identity);
-        let record = service.get_pnr_record("mycat".to_string(), "".to_string(), DataSeed::Resolver, StoreType::Network, None).await.unwrap();
+        let record = service.get_pnr_record("mycat".to_string(), "".to_string(), DataSeed::Resolver, StoreType::Network, Some("declared".to_string())).await.unwrap();
         assert_eq!((record.is_signed, record.version, record.signature), (true, Some(0), read.signature.clone()));
 
         // an update without is_signed keeps it signed, with a higher version
@@ -878,7 +864,7 @@ mod tests {
         assert_eq!((updated.is_signed, updated.version), (Some(true), Some(1)));
         let updated = service.update_pnr("mycat".to_string(), signed_zone("mycat", None), StoreType::Network, DataSeed::Resolver).await.unwrap();
         assert_eq!((updated.is_signed, updated.version), (Some(true), Some(2)));
-        let read = get(&service, "mycat", None).await;
+        let read = get(&service, "mycat", Some("declared")).await;
         assert_eq!((read.version, verified(&read)), (Some(2), Some(Verified::True)));
 
         // the expected signer, by its key or by any document of the identity
@@ -948,7 +934,7 @@ mod tests {
 
         let read = get(&old, "mycat", Some(identity.identity.as_deref().unwrap())).await;
         let signature = read.signature.unwrap();
-        assert_eq!((signature.verified, signature.key_status), (Some(Verified::True), KeyStatus::Superseded));
+        assert_eq!((signature.verified, signature.key_status), (Some(Verified::True), Some(KeyStatus::Superseded)));
         assert_eq!(signature.head.as_deref(), Some(rotated.document.as_str()));
         // the new document of the same identity matches it too
         assert_eq!(verified(&get(&old, "mycat", Some(&rotated.document)).await), Some(Verified::True));
@@ -974,7 +960,7 @@ mod tests {
         copier.pointer_service.create_pointer(
             Pointer::new(Some("mydog".to_string()), zone_address, None, None, None, Some("chunk".to_string())).with_final(true),
             StoreType::Network, DataSeed::Resolver).await.unwrap();
-        let read = get(&copier, "mydog", None).await;
+        let read = get(&copier, "mydog", Some("declared")).await;
         assert_eq!((read.is_signed, verified(&read)), (Some(true), Some(Verified::False)));
         assert!(read.signature.unwrap().invalid_reason.unwrap().contains("signed for the name"));
         // or the same name in another namespace
@@ -982,9 +968,9 @@ mod tests {
         copier.pointer_service.create_pointer(
             Pointer::new(Some("mycat".to_string()), zone_address_of(&service, "mycat").await, None, None, None, Some("chunk".to_string())).with_final(true),
             StoreType::Network, seed.clone()).await.unwrap();
-        let copied = copier.get_pnr("mycat".to_string(), seed, StoreType::Network, None).await.unwrap();
+        let copied = copier.get_pnr("mycat".to_string(), seed, StoreType::Network, Some("declared".to_string())).await.unwrap();
         assert_eq!(verified(&copied), Some(Verified::False));
-        assert_eq!(verified(&get(&copier, "mycat", None).await), Some(Verified::True));
+        assert_eq!(verified(&get(&copier, "mycat", Some("declared")).await), Some(Verified::True));
     }
 
     async fn zone_address_of(service: &PnrService, name: &str) -> String {

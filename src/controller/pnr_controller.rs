@@ -158,11 +158,11 @@ pub async fn patch_pnr(
         ("name", description = "PNR name"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
-        ("x-signer-public-key", Header, description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity. Without it, a signed zone is verified with the identity document it refers to, which shows who signed it, but not that they are who you expect"),
+        ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
         ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)", example = "network"),
     ),
     responses(
-        (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer and verification result in `signature`", body = PnrZone),
+        (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer in `signature`, with the verification result if x-signer-public-key was sent", body = PnrZone),
         (status = BAD_REQUEST, description = "x-data-seed or x-signer-public-key was invalid"),
         (status = NOT_FOUND, description = "PNR zone not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
@@ -228,7 +228,7 @@ pub async fn put_pnr_record(
         ("record", description = "PNR record key"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or any other text as a custom seed. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
-        ("x-signer-public-key", Header, description = "Public key, or address of an identity document, that a signed zone must be signed by. An identity document address matches zones signed by any document of the same identity. Without it, a signed zone is verified with the identity document it refers to, which shows who signed it, but not that they are who you expect"),
+        ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
         ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)", example = "network"),
     ),
     responses(
@@ -251,7 +251,7 @@ pub async fn get_pnr_record(
     ))
 }
 
-/// The public key or identity document address that a signed zone must be signed by.
+/// What to verify a signed zone with: `declared`, a public key or an identity document address.
 /// An empty header is treated as absent; a header that can't be read is refused, rather than
 /// skipping the check of who signed the zone.
 fn signer_header(request: &HttpRequest) -> Result<Option<String>, CreateError> {
@@ -259,7 +259,7 @@ fn signer_header(request: &HttpRequest) -> Result<Option<String>, CreateError> {
         return Ok(None);
     };
     let signer = header.to_str()
-        .map_err(|_| CreateError::InvalidData("x-signer-public-key must be a public key or an address, in hex".to_string()))?
+        .map_err(|_| CreateError::InvalidData("x-signer-public-key must be declared, or a public key or an address in hex".to_string()))?
         .trim();
     Ok((!signer.is_empty()).then(|| signer.to_string()))
 }

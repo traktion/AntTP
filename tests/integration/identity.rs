@@ -8,7 +8,9 @@ use anttp::model::identity::{parse_public_key, Claims, IdentityDocument};
 use serde_json::{json, Value};
 use crate::api;
 use crate::common::{call_tool, mcp_client, send, send_json, start_server, str_field, unique_name, Api, ServerOptions, TestServer};
+use crate::archive::{create_archive, files_form};
 use crate::crypto::{public_key, sign};
+use crate::file::tar_with_index;
 
 const DATA_HEX: &str = "68656c6c6f20776f726c64"; // "hello world"
 
@@ -67,7 +69,7 @@ pub async fn identity_of_its_own(api: &Api) -> (String, MlDsaSecretKey) {
     store_first_document(api, &ml_dsa_65().generate_keypair().unwrap().0).await
 }
 
-fn sign_with(secret_key: &MlDsaSecretKey, data_hex: &str) -> String {
+pub fn sign_with(secret_key: &MlDsaSecretKey, data_hex: &str) -> String {
     hex::encode(ml_dsa_65().sign(secret_key, &hex::decode(data_hex).unwrap()).unwrap().to_bytes())
 }
 
@@ -191,6 +193,93 @@ async fn file_signature_is_verified_with_an_identity() {
         assert_eq!(response.headers()["x-data-signature-verified"], verified);
         assert_eq!(response.headers()["x-signer-identity"], identity);
         assert_eq!(response.headers()["x-signer-key-status"], "current");
+    }
+}
+
+/// Requests a file, with `signer` as `x-signer-public-key`, returning whether it is verified, and
+/// the identity and key status of its signer.
+async fn file_signer(api: &Api, url: &str, signer: Option<&str>) -> (Option<String>, Option<String>, Option<String>) {
+    let mut results = vec![];
+    for request in [api.get(url), api.head(url)] {
+        let request = match signer {
+            Some(signer) => request.header("x-signer-public-key", signer),
+            None => request,
+        };
+        let response = send(request, 200).await;
+        let header = |name: &str| response.headers().get(name).map(|value| value.to_str().unwrap().to_string());
+        results.push((header("x-data-signature-verified"), header("x-signer-identity"), header("x-signer-key-status")));
+    }
+    assert_eq!(results[0], results[1], "GET and HEAD of {}", url);
+    results.remove(0)
+}
+
+fn signer(verified: &str, identity: &str, key_status: &str) -> (Option<String>, Option<String>, Option<String>) {
+    (Some(verified.to_string()), Some(identity.to_string()), Some(key_status.to_string()))
+}
+
+#[tokio::test]
+async fn archive_files_declare_their_signer() {
+    let server = server_with_own_key("archive-signer");
+    let api = Api::new(&server, "memory");
+    // without an identity, files are signed without a document
+    let before = create_archive(&api, &[("old.txt", "before the identity")]).await;
+    let old_url = format!("/{}/old.txt", before);
+    let app_public_key = public_key(&api).await;
+    assert_eq!(file_signer(&api, &old_url, Some("declared")).await, (None, None, None));
+    assert_eq!(file_signer(&api, &old_url, Some(&app_public_key)).await, (Some("true".to_string()), None, None));
+
+    let identity = str_field(&create_identity(&api).await, "document").to_string();
+    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}", before)).multipart(files_form(&[("new.txt", "with an identity")])), 200).await;
+    let archive = str_field(&updated, "address");
+    let url = format!("/{}/new.txt", archive);
+    assert_eq!(file_signer(&api, &url, None).await, (None, None, None));
+    assert_eq!(file_signer(&api, &url, Some("declared")).await, signer("true", &identity, "current"));
+    assert_eq!(file_signer(&api, &url, Some(&identity)).await, signer("true", &identity, "current"));
+    assert_eq!(file_signer(&api, &url, Some(&app_public_key)).await, (Some("true".to_string()), None, None));
+    // someone else is expected
+    let (other, _) = identity_of_its_own(&api).await;
+    assert_eq!(file_signer(&api, &url, Some(&other)).await, signer("false", &identity, "current"));
+    // the file from before is not signed again
+    assert_eq!(file_signer(&api, &format!("/{}/old.txt", archive), Some("declared")).await, (None, None, None));
+
+    // the signature is the same as for the content on its own
+    let xorname = hex::encode(xor_name::XorName::from_content(b"with an identity").0);
+    let signature = send(api.head(&url), 200).await.headers()["x-data-signature"].to_str().unwrap().to_string();
+    let verified = send_json(api.post(&format!("http://v1.rest.api/crypto/verify/{}", identity)).json(&json!({ &xorname: { "signature": signature } })), 200).await;
+    assert_eq!(verified[&xorname]["verified"], true);
+
+    // a range is only verified once the file was hashed
+    let range = api.get(&url).header("x-signer-public-key", "declared").header("range", "bytes=0-3");
+    assert_eq!(send(range, 206).await.headers()["x-data-signature-verified"], "true");
+}
+
+#[tokio::test]
+async fn archive_files_keep_their_signer_after_a_rotation() {
+    const CONTENT: &str = "signed before the rotation";
+    for (name, is_compromised) in [("archive-signer-rotated", false), ("archive-signer-compromised", true)] {
+        let server = server_with_own_key(name);
+        let api = Api::new(&server, "memory");
+        let (d0, old_key) = identity_rotating_to_app_key(&api).await;
+        let xorname = hex::encode(xor_name::XorName::from_content(CONTENT.as_bytes()).0);
+        let signature = sign_with(&old_key, &xorname);
+        let tar = tar_with_index(CONTENT, |offset, size| format!("data.txt {} {} {} {} {}\n", offset, size, xorname, signature, d0));
+        let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(tar), 201).await;
+        let compromised = if is_compromised { vec![d0.clone()] } else { vec![] };
+        let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0))
+            .json(&json!({ "next_seed": unique_name("next-seed"), "compromised": compromised })), 200).await;
+        let d1 = str_field(&rotated, "document");
+
+        let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}", str_field(&created, "address")))
+            .multipart(files_form(&[("new.txt", "signed after the rotation"), ("extra.txt", "removed")])), 200).await;
+        let truncated = send_json(api.delete(&format!("http://v1.rest.api/archive/{}/extra.txt", str_field(&updated, "address"))), 200).await;
+        let archive = str_field(&truncated, "address");
+        let (old_file, new_file) = (format!("/{}/data.txt", archive), format!("/{}/new.txt", archive));
+        // any document of the identity can be expected for both
+        for expected in ["declared", &d0, d1] {
+            let old = if is_compromised { signer("false", &d0, "compromised") } else { signer("true", &d0, "superseded") };
+            assert_eq!(file_signer(&api, &old_file, Some(expected)).await, old, "{}", expected);
+            assert_eq!(file_signer(&api, &new_file, Some(expected)).await, signer("true", &d0, "current"), "{}", expected);
+        }
     }
 }
 

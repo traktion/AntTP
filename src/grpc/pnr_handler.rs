@@ -109,7 +109,7 @@ impl From<ServicePnrSignature> for PnrSignature {
             identity: s.identity,
             head: s.head,
             verified: s.verified.map(|verified| verified.to_string()),
-            key_status: s.key_status.to_string(),
+            key_status: s.key_status.map(|key_status| key_status.to_string()),
             invalid_reason: s.invalid_reason,
         }
     }

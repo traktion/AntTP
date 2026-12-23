@@ -143,7 +143,7 @@ The version of a zone is not signed: it is the counter of the pointer that leads
 
 ### Verifying
 
-`GET v1.rest.api/pnr/{name}` and `GET v1.rest.api/pnr/{name}/{record}` report every zone's `is_signed` and `version`. A signed zone also has a `signature`, verified with the key of the identity document it refers to, as [identity signatures](identity.md#verifying-signatures) are:
+`GET v1.rest.api/pnr/{name}` and `GET v1.rest.api/pnr/{name}/{record}` report every zone's `is_signed` and `version`. A signed zone also has a `signature`, with the `document` that it says it was signed by. It is only verified if `x-signer-public-key` is sent, as [identity signatures](identity.md#verifying-signatures) are. With `x-signer-public-key: declared`, it is verified with the key of that document:
 
 ```json
 {
@@ -163,13 +163,13 @@ The version of a zone is not signed: it is the counter of the pointer that leads
 
 `verified` is `true`, `false` or `pending`, and `key_status` is `current`, `superseded`, `compromised` or `unresolved`, as in [identity documents](identity.md). A zone signed before its identity was rotated still verifies, with its key `superseded`, unless the key is marked as compromised. `invalid_reason` says why a zone is not verified, e.g. because its records were changed without signing it again, or it was copied to another name. A zone that isn't signed is returned as before, with `is_signed: false`, rather than as invalid.
 
-Send the signer you expect in `x-signer-public-key`: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else. `x-store-type: memory` or `disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
+To verify that a zone is from a signer you expect, send them in `x-signer-public-key` instead: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else. `x-store-type: memory` or `disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
 
 Hosts are resolved from signed zones as from any other, without checking the signature: whether to refuse a host whose zone isn't verified is left for later.
 
 ### What a signature doesn't prove
 
-A valid signature shows that the holder of a key signed the zone, not who they are. Without `x-signer-public-key`, a zone is verified with the identity it names itself, so an impostor's zone verifies with their own identity. Check the identity against one published somewhere that you already trust, e.g. the author's website or GitHub profile, and don't describe a zone as being from a named person because its signature is valid. The limits of [key status](identity.md#what-a-signature-doesnt-prove) apply too.
+A valid signature shows that the holder of a key signed the zone, not who they are. With `declared`, a zone is verified with the identity it names itself, so an impostor's zone verifies with their own identity. Check the identity against one published somewhere that you already trust, e.g. the author's website or GitHub profile, and don't describe a zone as being from a named person because its signature is valid. The limits of [key status](identity.md#what-a-signature-doesnt-prove) apply too.
 
 ## Ownership and Chains
 PNR names can be transferred between owners. Each transfer adds a final pointer to the chain. AntTP's caching ensures that even long chains resolve quickly after the first lookup.

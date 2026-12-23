@@ -1,0 +1,89 @@
+As a signer of archives
+I want each signed file to refer to my identity (#349)
+So that readers can verify its signature without finding my public key elsewhere, and check whether my key is still trusted
+
+## Background
+
+Each line of an archive's index is `path offset size xorname signature`. The signature is made with the app key, but nothing in the archive says which key, so a reader has to send it as `x-signer-public-key` (3,904 hex characters) to verify a file. #349 adds identity documents, which hold a public key at a 32-byte address, and can be rotated.
+
+## Signing
+
+Given the app key has an identity (#349)
+When an archive is created, or files are added to one
+Then the address of the identity document holding the app key is stored with the signature of each file that is added
+
+Given the app key has no identity
+When an archive is created
+Then the files are signed as now, without a document address
+
+Given the identity document of the app key was rotated to another key, is marked as compromised, or can't be looked up
+When an archive is created, or files are added to one
+Then it is refused before anything is uploaded, as for PNR zones (#333)
+
+Given an archive with files in it
+When files are added or removed
+Then the other files keep the signature and document address they had, if any, whoever signed them
+And only the files that are added are signed
+
+## Verifying
+
+Signatures are only checked if `x-signer-public-key` is sent, so that ordinary page loads don't wait for a file to be hashed or an identity to be looked up. A new value, `declared`, checks a signature with the signer that the content itself declares.
+
+| `x-signer-public-key` | File in an archive |
+|---|---|
+| Not sent | Nothing is checked |
+| `declared` | Checked with the key of the document in the index |
+| A public key | Checked with that key, as now |
+| The address of an identity document | Checked with the key of the document in the index, which must be of the same identity |
+
+Given a file has a signature and a document address
+When it is requested with `x-signer-public-key: declared`
+Then the signature is checked with the key and chain of that document
+And the response has `x-data-signature-verified`, `x-signer-identity` and `x-signer-key-status`
+
+Given the address of an identity document is sent
+When the document in the index is another one of the same identity, e.g. the key was rotated since
+Then the file is verified
+And if it is of another identity, `x-data-signature-verified` is `false`
+
+Given a file has a signature but no document address, e.g. it was signed before this change
+When it is requested with `declared`
+Then nothing is checked, and there is no `x-data-signature-verified`
+And with a public key or document address, it is verified as now
+
+## PNR zones
+
+The same rule applies to `GET /pnr/{name}` and `GET /pnr/{name}/{record}`, which have verified every signed zone since #333.
+
+Given a signed zone
+When it is read without `x-signer-public-key`
+Then it is not verified: `signature` only has the `document` that the zone declares
+
+Given a signed zone
+When it is read with `declared`
+Then it is verified with the identity document it was signed by, as it was before without the header
+
+## Design notes
+
+- **One address per file:** it is a sixth field on each line of the index, not stored once for the archive, so files signed before and after a rotation each refer to their own document. It adds 65 characters per file.
+- **The signature is unchanged:** it covers only the `xorname` of the file's content, so it is the same whether the file is in an archive or is public data on its own. The document address is not signed: it only says where to find the key, and the signature is not valid with any other key.
+- **`declared` shows who signed the file,** not that they are who the reader expects. Check `x-signer-identity` as well.
+- **With #345:** `true` also needs the content to match the `xorname`. `pending` can mean the content is still being hashed, or that the key status is `unresolved`. The `x-signer-key-status` header tells them apart.
+
+## Notes
+
+- Depends on #349.
+- `signer_public_key` takes `declared` over gRPC and MCP too.
+- Update the docs, and add HTTP integration tests in `tests/integration`.
+- Include the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+- The issue was amended before it was implemented. It first asked for the document address to be signed too, with an ML-DSA context of its own, and for signatures to be checked without `x-signer-public-key`.
+- **Offline:** as an identity that can't be looked up refuses the write, creating an archive for the network, or adding files to one, needs the pointer at the app key's address to be looked up first, even if the app key has no identity. It is refused with `502` or `503` while that fails. Archives with `x-store-type: memory` or `disk` only look in the local cache.
+- **Removing files** signs nothing, so it no longer needs an app private seed or a current identity.
+- **Files not in the old index:** when an archive is changed, files that its index has no signature for stay unsigned, with only their `xorname`. They were signed with the app key before.
+- **`x-data-signature` in a request** is still used instead of the one in the index. With `declared`, it is checked with the document in the index.
+- An empty `x-signer-public-key` on files is treated as not sent, as for PNR zones. It gave `false` before.
+- `key_status` of the `signature` of a PNR zone is now optional, over REST, gRPC and MCP, as it isn't known without verifying the zone.

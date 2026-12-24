@@ -106,7 +106,7 @@ mod pointer {
         assert_eq!(client.get_pointer(spaced).await.unwrap_err().code(), tonic::Code::InvalidArgument);
 
         // another seed, so there is no pointer to update, or it can't be looked up if the network is offline
-        let mistyped = UpdatePointerRequest { address: name, pointer, store_type, data_seed: Some("my-recipes".to_string()) };
+        let mistyped = UpdatePointerRequest { address: name, pointer, store_type, data_seed: Some("my-recipe".to_string()) };
         let code = client.update_pointer(mistyped).await.unwrap_err().code();
         assert!([tonic::Code::NotFound, tonic::Code::Unavailable].contains(&code), "unexpected code [{:?}]", code);
     }

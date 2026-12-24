@@ -476,7 +476,7 @@ impl PnrService {
 
 /// The name of a zone to register. Names beneath a zone belong to its owner, so they can't be registered.
 fn new_zone_name(name: &str) -> Result<String, CreateError> {
-    let name = PnrName::parse(name.trim()).map_err(|e| CreateError::InvalidData(e.to_string()))?;
+    let name = PnrName::parse(name).map_err(|e| CreateError::InvalidData(e.to_string()))?;
     if !name.is_zone() {
         return Err(CreateError::InvalidData(format!(
             "PNR name [{0}.{1}] can't be registered, as it belongs to the zone [{1}]: add a record [{0}] to that zone instead", name.record, name.zone)));
@@ -496,13 +496,13 @@ fn updated_zone_name(name: &str) -> Result<String, UpdateError> {
 }
 
 fn updated_name(name: &str) -> Result<PnrName, UpdateError> {
-    PnrName::parse(name.trim()).map_err(|e| UpdateError::InvalidData(e.to_string()))
+    PnrName::parse(name).map_err(|e| UpdateError::InvalidData(e.to_string()))
 }
 
 /// The name to read. There is nothing in a reserved zone, so it is not found.
 fn read_name(name: &str) -> Result<PnrName, GetError> {
-    PnrName::parse(name.trim()).map_err(|e| match e {
-        PnrNameError::Malformed(_) => GetError::BadAddress(e.to_string()),
+    PnrName::parse(name).map_err(|e| match e {
+        PnrNameError::Malformed(..) => GetError::BadAddress(e.to_string()),
         PnrNameError::Reserved(_) => GetError::RecordNotFound(e.to_string()),
     })
 }
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn test_normalise_records() {
         let records = |keys: &[&str]| keys.iter().map(|key| (key.to_string(), PnrRecord::a("addr".to_string(), 60))).collect();
-        let normalised = normalise_records(records(&["", " WWW ", "a.B"])).unwrap();
+        let normalised = normalise_records(records(&["", "WWW", "a.B"])).unwrap();
         let mut keys: Vec<_> = normalised.into_keys().collect();
         keys.sort();
         assert_eq!(keys, ["", "a.b", "www"]);
@@ -596,8 +596,8 @@ mod tests {
 
     #[test]
     fn test_new_zone_name() {
-        assert_eq!(new_zone_name("  My-Site ").unwrap(), "my-site");
-        for refused in ["", "-bad", "bad name", "squatter.mysite", "mysite.", "api", "com", "example.com"] {
+        assert_eq!(new_zone_name("My-Site").unwrap(), "my-site");
+        for refused in ["", " my-site ", "123", "personal", "-bad", "bad name", "squatter.mysite", "mysite.", "api", "com", "example.com"] {
             assert!(new_zone_name(refused).is_err(), "{}", refused);
         }
         assert!(new_zone_name("squatter.mysite").unwrap_err().to_string().contains("add a record [squatter]"));

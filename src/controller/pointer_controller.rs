@@ -18,7 +18,7 @@ use crate::service::pointer_service::{Pointer, PointerService};
     params(
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
-        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed. Anyone who knows a custom seed can update its pointers",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),
 )]
@@ -40,7 +40,7 @@ pub async fn post_pointer(
         ("address", description = "Address or name of pointer"),
         ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
         example = "memory"),
-        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or any other text as a custom seed. Anyone who knows a custom seed can update its pointers",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),
     request_body(
@@ -72,7 +72,7 @@ pub async fn put_pointer(
     path = "/pointer/{address}",
     params(
         ("address" = String, Path, description = "Pointer address or name"),
-        ("x-data-seed", Header, description = "Seed of the key that owns the pointer, when it is requested by name: personal (default), resolver, or any other text as a custom seed",
+        ("x-data-seed", Header, description = "Seed of the key that owns the pointer, when it is requested by name: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes",
         example = "personal"),
     ),
     responses(

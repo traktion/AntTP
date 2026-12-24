@@ -1,0 +1,189 @@
+As an AntTP user
+I want names and seeds to have one exact format, which is valid in a URL
+So that there is one rule to learn, and a name means the same in a browser and in the REST, gRPC and MCP APIs
+
+## Background
+
+A PNR zone name is part of a URL. A seed is not: it is only combined with a name to derive its address. They are separate, so a zone and a seed can both be called `my-recipes`, and `mysite.my-recipes` is always the `mysite` record of the zone `my-recipes`.
+
+A seed could be any text, but having the same rules for both is less confusing. #335 (for #328) accepts any UTF-8 text as a custom seed, as long as it doesn't start or end with a space, and keeps its case. Names may have dots and upper-case letters (#308).
+
+## Format
+
+A name or a seed is:
+
+- 1 to 63 characters
+- only `a-z`, `0-9` and `-`, and upper-case letters are made lowercase
+- doesn't start or end with `-`
+- no `--` as the 3rd and 4th characters
+- not a number: not all digits, and not `0x` followed only by hex digits (or nothing)
+- not reserved: `personal`, `resolver`, `api`, `anttp`, `localhost`, `local`, `test`, `internal`, `onion` or a DNS top level domain (see [Reserved top level domains](#reserved-top-level-domains)). In `x-data-seed`, `personal` and `resolver` keep their special meaning
+
+After making it lowercase, and apart from the reserved names:
+
+```
+^(?!..--)(?!\d+$)(?!0x[0-9a-f]*$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+```
+
+The `regex` crate has no look-ahead, so check each rule in code.
+
+| Rule | Why (seen in chromium-anttp) |
+|---|---|
+| Lowercase | `My-Recipes` reaches AntTP as `my-recipes` |
+| No `.` | It separates the zone from its records. `。` is also turned into `.` |
+| No spaces, `_` or other symbols | `my recipes` arrives as `my%20recipes`. Chromium without the AntTP defaults refuses it, and `+`, `~` and `!` |
+| ASCII only | `café` arrives as `xn--caf-dma`, and look-alike letters give another name |
+| No `--` as 3rd and 4th | Reserved for encoded names such as `xn--` |
+| Not a number | `123` becomes the IP address `0.0.0.123`, and `site.123` and `site.0x1f` are refused as URLs |
+| No `-` at the start or end | Chromium without the AntTP defaults refuses `-site`, and it isn't a valid DNS label |
+| 63 characters | See [Length](#length) |
+
+## Addresses
+
+An address is exactly 64 hex characters, e.g. `15df7d1f7cd46d0b1b9f801e79958e1f77c006c84fbe403da710d28690120902`. A name has 63 at most, so the two can never be confused. Where a name or an address is accepted, 64 hex characters are an address, and anything else must be a name.
+
+Given a host, or the `{address}` of a pointer request, is 64 hex characters
+When it is requested
+Then it is used as an address, as now
+
+Given a new name or a seed is 64 hex characters
+When it is sent to the REST, gRPC or MCP API
+Then refuse it, as it is an address
+
+## Names and seeds
+
+Given a name or seed in the format
+When the name is used as a host, or as the last label of one
+Then AntTP receives exactly the same text
+
+Given a name or seed with upper-case letters, e.g. `My-Recipes`
+When it is sent to the REST, gRPC or MCP API
+Then use `my-recipes`, as a browser would
+
+Given a name or seed that isn't in the format, e.g. `my.recipes`, `my recipes`, `café`, `123` or `com`
+When it is sent to the REST, gRPC or MCP API
+Then refuse it with a 400 (or the same in gRPC and MCP) that says which rule it breaks
+And nothing is written or paid for
+
+Given a zone and a custom seed are both called `my-recipes`
+When `mysite.my-recipes` is requested by a browser
+Then it is the `mysite` record of the zone `my-recipes`
+And the seed `my-recipes` is not used
+
+Given `mysite` was created with the seed `my-recipes`
+When it is requested through the API with `x-data-seed: my-recipes`
+Then it is found, and is not affected by the zone `my-recipes`
+
+## Resolver seed
+
+Given no `--resolver-seed` is set
+When AntTP starts
+Then it is `anttp-resolver-v1`, rather than `anttp.resolver.v1`, so that it is in the format
+
+Given a `--resolver-seed` that isn't in the format
+When AntTP starts
+Then it fails, and says which rule is broken
+
+The default hasn't been released, so it can change, but every public PNR name that was registered with the old one must be registered again. The BLAKE3 context `anttp.resolver.seed.v1` is not a seed, and stays the same. Update the 32-byte seed published in `docs/pnr.md`.
+
+Seeds other than `personal` are public by design, so that anyone can resolve the names made with them. `--app-private-seed` is the only secret one, so it can be any text, and isn't limited to this format.
+
+## Length
+
+There is no fixed limit for `anttp://` URLs: a label of 5,000 characters loaded. There are practical ones:
+
+| Limit | Characters |
+|---|---|
+| Label, in Chromium without the AntTP defaults (and in DNS) | 63 |
+| Whole host, in Chromium without the AntTP defaults (and in DNS) | 253 |
+| Whole host, before IndexedDB fails in chromium-anttp (Linux) | 247 |
+| Whole PNR host, in AntTP today (`validate_pnr_name`) | 63, including the dots |
+
+247 is where the folder name of the site's storage (`anttp_<host>_0`) reaches the 255 characters that the file system allows. Other platforms were not tested.
+
+Keep 63 for a name or seed, as names and addresses could be confused if it was longer. Apply it to each label rather than the whole host, and allow 247 for the whole host.
+
+## Zones and DNS names
+
+A zone is always the last label of a host, and `PUBLIC_SUFFIX_LIST` is removed. DNS needs top level domains so that each can be managed separately, but PNR is self-managed, so it doesn't. Owners can make their own divisions with records, e.g. `uk.mysite` and `us.mysite`.
+
+DNS top level domains are reserved as zone names. Otherwise whoever registers `com` would own `<anything>.com`, and could imitate existing DNS names.
+
+Given a zone name is a reserved top level domain, e.g. `com`
+When it is registered
+Then refuse it, before anything is paid
+
+Given a host ends in a reserved top level domain, e.g. `mysite.com` or `mysite.co.uk`
+When it is requested
+Then it isn't found, without a network lookup
+And this is so even if someone registered the zone with other software, as the key of the public namespace is public
+
+Given the zone `mysite` has the records `uk` and `us`
+When `uk.mysite` or `us.mysite` is requested
+Then the record is used, as names are only reserved for zones and seeds, not for records
+
+This stops whole DNS names from being imitated, but not brands: `mysite` is still first come, first served, whoever owns `mysite.com`.
+
+## Reserved top level domains
+
+Every DNS top level domain is reserved, as the 38 in `PUBLIC_SUFFIX_LIST` were only a first attempt (`app`, `dev`, `ai`, `us` and others are missing). The IANA list of 2026-12-19 has 1,435, none of which has a dot: `uk` is one, but `co.uk` is not.
+
+| Kind | Number | How it is reserved |
+|---|---|---|
+| Country codes, e.g. `uk` | 248 | Every name of two letters, which includes any added later |
+| Longer, e.g. `com`, `app`, `google` | 1,036 | A fixed copy of the list |
+| Encoded, `xn--` | 151 | Never in the format |
+
+`local`, `test`, `internal` and `onion` are reserved too. They are not in the IANA list, as they are not DNS top level domains, but they are set aside for other uses: `local` for devices on the local network (mDNS), `test` for testing, `internal` for private networks and `onion` for Tor. Otherwise whoever registers `local` would own every `<name>.local` that is requested through the proxy.
+
+- The list is fixed at release. A domain that is added to DNS later is not reserved, as that could take a zone from its owner.
+- Words such as `blog`, `music`, `news` and `shop` can't be zones, but can be records (`blog.mysite`).
+- Some are brands (`google`, `apple`, `amazon`). They can't be registered by anyone, including their owners.
+- A fork could allow reserved names again, but only its own users would see them.
+
+Given a record has a reserved name, e.g. `uk`, `anttp`, `api`, `localhost`, `personal` or `resolver`
+When `<record>.mysite` is requested
+Then the record is used
+
+Given a host ends in a reserved name, e.g. `mysite.uk`, `mysite.anttp` or `<address>.com`
+When it is requested
+Then no name or address in it is used
+
+`localhost` as the last label is the exception, as `mysite.localhost:18888` reaches AntTP without a proxy. See #308.
+
+Given a zone or seed is `local`, `test`, `internal` or `onion`
+When it is sent to the REST, gRPC or MCP API
+Then refuse it, before anything is paid
+
+Given a host ends in one of them, e.g. `mypc.local`
+When it is requested
+Then it isn't found, without a network lookup
+
+## Notes
+
+- Use one function for names and seeds, called by `DataSeed::try_from` and `PnrService`, so that REST, gRPC and MCP share it.
+- This replaces the rules of #335 for case, UTF-8 and spaces. Release it with #335, or pointers made with seeds that are no longer valid can't be found by name.
+- Records are the labels before the zone, and may have more than one (`v1.rest`). Each must be valid in a URL too, so decide which of these rules apply to them. The bare name has an empty record.
+- The names of ordinary pointers are not used in hosts. Use the same format for them, but check that PNR still works, as it creates a personal pointer with the name of the zone.
+- Change the tests that use `My-Recipes`, `café` and `anttp.resolver.v1` as custom seeds, and the unit tests that use text with dots, spaces or upper-case letters as `--resolver-seed`.
+- Checked with the built chromium-anttp and a stand-in proxy, with and without the AntTP defaults: 60 valid names, each alone and as the last label, all arrived unchanged. About 450,000 generated labels were also checked with the URL parser of Node.js: no valid one was changed or refused. Firefox and Safari were not tested.
+- Related: #308, #328, #330 and #335.
+- Update `docs/data_types/pointers.md`, `docs/pnr.md` and `docs/configuration.md`, include the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+- **Done in #308:** a zone is the last label, `PUBLIC_SUFFIX_LIST` is removed, DNS top level domains, `api`, `anttp` and `localhost` are reserved as zones, a label has 63 characters at most and a host 247, and a host that isn't found never uses its path. This issue adds the rest of the format, and applies it to seeds and ordinary pointers.
+- **Records:** each label of a record has the format too, but can be a number or a reserved name, as only the last label of a host can't be.
+
+Given a record is called `uk` or `2026`
+When it is added to the zone `mysite`
+Then it is stored, and `uk.mysite` or `2026.mysite` leads to it
+
+Given a record is called `_dmarc`, `my page` or `xn--caf-dma`
+When it is added to a zone
+Then it is refused with a 400, before anything is paid for
+
+- **Spaces** around names and records were removed before. They are refused now, as in seeds.
+- **Ordinary pointers** can't have reserved names either, as the format is the same.
+- **`--resolver-seed`** is made lowercase, as `x-data-seed` is, so that the same text gives the same key. An empty one also stops AntTP from starting.

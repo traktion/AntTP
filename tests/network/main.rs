@@ -236,10 +236,10 @@ async fn update_missing_pointer_is_not_found() {
     let before = count().await;
     for is_final in [false, true] {
         let update = json!({ "name": name, "content": TARGET_A, "is_final": is_final });
-        send(api.put(&url).header("x-data-seed", "my-recipes").json(&update), 404).await;
+        send(api.put(&url).header("x-data-seed", "my-recipe").json(&update), 404).await;
     }
     assert_eq!(count().await, before, "a command was queued");
-    send(api.get(&url).header("x-data-seed", "my-recipes"), 404).await;
+    send(api.get(&url).header("x-data-seed", "my-recipe"), 404).await;
     let fetched = send_json(api.get(&url).header("x-data-seed", "My-Recipes"), 200).await;
     assert_eq!(str_field(&fetched, "content"), TARGET_B);
 }

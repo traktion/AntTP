@@ -5,11 +5,12 @@ use log::{info, warn};
 use clap::Parser;
 use crate::cors::parse_origin;
 use crate::error::CreateError;
+use crate::model::pnr_name::parse_name;
 use saorsa_pqc::api::sig::{MlDsaPublicKey, MlDsaSecretKey};
 use saorsa_pqc::ml_dsa_65;
 
 /// Default public passphrase for the shared PNR resolver key. Changing it moves the public namespace.
-pub const DEFAULT_RESOLVER_SEED: &'static str = "anttp.resolver.v1";
+pub const DEFAULT_RESOLVER_SEED: &'static str = "anttp-resolver-v1";
 /// BLAKE3 derive-key context for turning the resolver seed passphrase into the 32-byte ML-DSA-65 seed.
 const RESOLVER_SEED_CONTEXT: &'static str = "anttp.resolver.seed.v1";
 /// BLAKE3 derive-key context for turning the private app seed passphrase into the 32-byte ML-DSA-65 seed.
@@ -42,8 +43,8 @@ pub struct AntTpConfig {
     #[arg(short, long, default_value = "")]
     pub app_private_seed: String,
 
-    /// Public, well-known passphrase used to derive the shared PNR resolver key
-    #[arg(short, long, default_value = DEFAULT_RESOLVER_SEED)]
+    /// Public, well-known seed used to derive the shared PNR resolver key. It has the format of a name
+    #[arg(short, long, default_value = DEFAULT_RESOLVER_SEED, value_parser = parse_name)]
     pub resolver_seed: String,
 
     #[arg(short, long, default_value = "43533a7c56b27cb44ef78d84458dd8494ead68ac71f53781ff166fa1a1b31a64")]
@@ -209,9 +210,6 @@ impl AntTpConfig {
 
     /// Derives the shared resolver key from the public resolver seed passphrase.
     pub fn get_resolver_private_key(&self) -> Result<MlDsaSecretKey, CreateError> {
-        if self.resolver_seed.is_empty() {
-            return Err(CreateError::DataKeyMissing("resolver seed is empty".to_string()));
-        }
         Ok(Self::get_private_key_from_seed(&self.resolver_seed))
     }
 
@@ -240,7 +238,8 @@ mod tests {
         let key_a = config.get_resolver_private_key().unwrap();
         let key_b = AntTpConfig::try_parse_from(&["anttp"]).unwrap().get_resolver_private_key().unwrap();
         assert_eq!(key_a.to_bytes(), key_b.to_bytes());
-        // seed published for other software must reproduce the same key
+        // seed published for other software (docs/pnr.md) must reproduce the same key
+        assert_eq!(hex::encode(AntTpConfig::derive_resolver_seed(DEFAULT_RESOLVER_SEED)), "978ce0bfad653dfed4e76c16240f14cc1b1aafa8938dcdc062b75658a62cbca4");
         let (_, from_seed) = ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_resolver_seed(DEFAULT_RESOLVER_SEED));
         assert_eq!(key_a.to_bytes(), from_seed.to_bytes());
     }
@@ -248,18 +247,19 @@ mod tests {
     #[test]
     fn test_resolver_seed_custom_and_empty() {
         let default_key = AntTpConfig::try_parse_from(&["anttp"]).unwrap().get_resolver_private_key().unwrap();
-        let custom = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "my.private.resolver"]).unwrap();
+        let custom = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "my-resolver"]).unwrap();
         assert_ne!(custom.get_resolver_private_key().unwrap().to_bytes(), default_key.to_bytes());
-        let empty = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", ""]).unwrap();
-        assert!(empty.get_resolver_private_key().is_err());
+        for (refused, rule) in [("", "empty"), ("anttp.resolver.v1", "only the letters"), ("com", "reserved")] {
+            let error = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", refused]).unwrap_err().to_string();
+            assert!(error.contains(rule), "{}", error);
+        }
     }
 
     #[test]
     fn test_client_seed_derives_same_key_as_resolver_seed() {
         let config = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "My-Recipes"]).unwrap();
         let resolver_key = config.get_resolver_private_key().unwrap().to_bytes();
-        assert_eq!(AntTpConfig::get_private_key_from_seed("My-Recipes").to_bytes(), resolver_key);
-        assert_ne!(AntTpConfig::get_private_key_from_seed("my-recipes").to_bytes(), resolver_key);
+        assert_eq!(AntTpConfig::get_private_key_from_seed("my-recipes").to_bytes(), resolver_key);
     }
 
     #[test]
@@ -271,8 +271,7 @@ mod tests {
         let (_, from_seed) = ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_app_seed("my long private app seed"));
         assert_eq!(key_a.to_bytes(), from_seed.to_bytes());
         // same passphrase as a resolver seed must not give the same key (separate contexts)
-        let as_resolver = AntTpConfig::try_parse_from(&["anttp", "--resolver-seed", "my long private app seed"]).unwrap();
-        assert_ne!(as_resolver.get_resolver_private_key().unwrap().to_bytes(), key_a.to_bytes());
+        assert_ne!(AntTpConfig::get_private_key_from_seed("my long private app seed").to_bytes(), key_a.to_bytes());
         let other = AntTpConfig::try_parse_from(&["anttp", "--app-private-seed", "another private app seed"]).unwrap();
         assert_ne!(other.get_app_private_key().unwrap().to_bytes(), key_a.to_bytes());
     }

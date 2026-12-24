@@ -72,7 +72,7 @@ message CreatePnrRequest {
   PnrZone pnr_zone = 1;
   optional string store_type = 2;
   bool is_immutable = 3;
-  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 4;
 }
 
@@ -80,7 +80,7 @@ message UpdatePnrRequest {
   string name = 1;
   PnrZone pnr_zone = 2;
   optional string store_type = 3;
-  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 4;
 }
 
@@ -89,14 +89,14 @@ message UpdatePnrRecordRequest {
   string record = 2;
   PnrRecord pnr_record = 3;
   optional string store_type = 4;
-  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 5;
 }
 
 message GetPnrRequest {
   // Name of a zone, or of a record in it (e.g. blog.mysite), which returns the zone with only that record.
   string name = 1;
-  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 2;
   // Verifies a signed zone. "declared" uses the identity document that the zone says signed it. A
   // public key, or the address of an identity document, must also be that of the signer: an address
@@ -110,7 +110,7 @@ message GetPnrRecordRequest {
   string name = 1;
   // Empty for the record of the bare name.
   string record = 2;
-  // Namespace of the name: resolver (default), personal, or any other text as a custom seed.
+  // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 3;
   // Verifies a signed zone. "declared" uses the identity document that the zone says signed it. A
   // public key, or the address of an identity document, must also be that of the signer: an address

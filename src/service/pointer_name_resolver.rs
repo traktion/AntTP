@@ -267,7 +267,7 @@ mod tests {
     async fn test_reserved_and_malformed_names_are_not_looked_up() {
         // the mocks panic on any lookup
         let resolver = PointerNameResolver::new(MockPointerCachingClient::default(), MockChunkCachingClient::default(), resolver_key(), 3600);
-        for name in ["api", "v1.rest.api", "foo.anttp", "com", "example.com", "example.co.uk", "localhost", "zone.", ".zone", "a..zone", "my_zone", RECORD_ADDRESS] {
+        for name in ["api", "v1.rest.api", "foo.anttp", "com", "example.com", "example.co.uk", "localhost", "mypc.local", "a.test", "a.internal", "a.onion", "zone.", ".zone", "a..zone", "my_zone", RECORD_ADDRESS] {
             assert!(resolver.resolve(&name.to_string()).await.is_none(), "{}", name);
         }
     }

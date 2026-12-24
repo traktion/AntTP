@@ -1,6 +1,6 @@
 use serde_json::json;
 use crate::api;
-use crate::common::{send_json, str_field, unique_name, Api};
+use crate::common::{send, send_json, str_field, unique_name, Api};
 
 async fn create_chunk(api: &Api, content: &[u8]) -> String {
     let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.to_vec()), 201).await;
@@ -134,9 +134,13 @@ async fn pointer_with_custom_seed_is_found_and_updated_by_name() {
     assert_eq!(str_field(&updated, "address"), address);
     assert_eq!(str_field(&updated, "content"), chunk);
 
-    // the case of a seed matters, so this is someone else's key
+    // seeds and names are made lowercase, as a browser would
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name.to_uppercase())).header("x-data-seed", "my-recipes"), 200).await;
+    assert_eq!(str_field(&fetched, "address"), address);
+
+    // someone else's key
     let response = api.put(&format!("http://v1.rest.api/pointer/{}", address))
-        .header("x-data-seed", "my-recipes").json(&body).send().await.unwrap();
+        .header("x-data-seed", "other-recipes").json(&body).send().await.unwrap();
     assert_eq!(response.status(), 400);
 }
 
@@ -151,7 +155,7 @@ async fn update_with_a_mistyped_seed_or_name_does_not_create_a_pointer() {
     let original = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
     let chunk = create_chunk(&api, b"mistyped pointer update").await;
 
-    for (name, seed) in [(&name, "my-recipes"), (&mistyped_name, "My-Recipes")] {
+    for (name, seed) in [(&name, "my-recipe"), (&mistyped_name, "my-recipes")] {
         let url = format!("http://v1.rest.api/pointer/{}", name);
         for is_final in [false, true] {
             let response = api.put(&url).header("x-data-seed", seed)
@@ -182,19 +186,22 @@ async fn custom_seed_matching_the_resolver_seed_gives_the_same_pointer() {
     let name = unique_name("resolver-seed");
     let address = create_with_seed(&api, &name, Some("resolver")).await;
     // the default of --resolver-seed
-    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)).header("x-data-seed", "anttp.resolver.v1"), 200).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)).header("x-data-seed", "anttp-resolver-v1"), 200).await;
     assert_eq!(str_field(&fetched, "address"), address);
 }
 
 #[tokio::test]
-async fn pointer_seed_must_be_utf8() {
+async fn names_and_seeds_that_are_not_in_the_format_are_refused() {
     let api = api();
-    let name = unique_name("utf8-seed");
-    let address = create_with_seed(&api, &name, Some("café")).await;
-    let url = format!("http://v1.rest.api/pointer/{}", name);
-    let fetched = send_json(api.get(&url).header("x-data-seed", "café".as_bytes()), 200).await;
-    assert_eq!(str_field(&fetched, "address"), address);
-
-    let response = api.get(&url).header("x-data-seed", &b"caf\xe9"[..]).send().await.unwrap();
+    let pointer = |name: &str| api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": "ab".repeat(32) }));
+    let address = "cd".repeat(32);
+    for (invalid, rule) in [("my.recipes", "only the letters"), ("my recipes", "only the letters"), ("café", "only the letters"),
+                            ("123", "a number"), ("com", "reserved"), (address.as_str(), "an address")] {
+        let body = send(pointer(invalid), 400).await.text().await.unwrap();
+        assert!(body.contains(rule), "[{}] {}", invalid, body);
+        let body = send(pointer("any-name").header("x-data-seed", invalid.as_bytes()), 400).await.text().await.unwrap();
+        assert!(body.contains(rule), "[{}] {}", invalid, body);
+    }
+    let response = pointer("any-name").header("x-data-seed", &b"caf\xe9"[..]).send().await.unwrap();
     assert_eq!(response.status(), 400);
 }

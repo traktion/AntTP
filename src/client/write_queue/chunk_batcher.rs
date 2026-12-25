@@ -42,8 +42,8 @@ struct ChunkRequest {
     tracker: ChunkTracker,
 }
 
-/// Gathers chunk uploads into batches, so each batch is paid for in one transaction instead of
-/// one per chunk. Each batch is uploaded by a [`ChunkUpload`], which saves its progress to disk.
+/// Gathers chunk uploads into batches, so each batch is paid for in one transaction (which other
+/// writes may share) instead of one per chunk. Each batch is uploaded by a [`ChunkUpload`], which saves its progress to disk.
 ///
 /// A chunk that an earlier batch paid for, or may have, is finished in that batch instead.
 pub struct ChunkBatcher {
@@ -110,7 +110,7 @@ impl ChunkBatcher {
         let asked_at = std::time::Instant::now();
         let mut progress = batch.progress.lock().await;
         // paid for before now, by an earlier run or by the attempt this chunk waited for
-        stages.paid(&batch.id, &progress.saved.paid);
+        stages.paid(&progress.saved.paid);
         if let Some(outcome) = progress.outcomes.remove(address) && asked_at <= progress.tried_at {
             return outcome;
         }
@@ -342,7 +342,7 @@ mod tests {
         let addresses: Vec<XorName> = chunks.iter().map(|chunk| chunk.address).collect();
         let write = SavedWrite::PublicData { address: addresses[0], chunks: addresses.clone(), size: 0 };
         store.add_command(&SavedCommand::new(1, write), &chunks).unwrap();
-        let batch = SavedBatch { addresses: addresses.clone(), paid: addresses.iter().copied().collect(), state: Default::default() };
+        let batch = SavedBatch { addresses: addresses.clone(), paid: addresses.iter().map(|address| (*address, "batch".to_string())).collect(), state: Default::default() };
         store.save_batch("batch", &batch).unwrap();
         store.unfinished.add("batch".to_string(), batch, addresses.iter().copied().collect());
         let batch = store.unfinished.get(&addresses[0]).unwrap();

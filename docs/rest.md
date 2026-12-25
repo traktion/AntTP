@@ -75,7 +75,7 @@ Each write returns `command_ids`, the IDs of the commands queued to send it to t
 | `order` | `desc` (newest first, the default) or `asc` |
 | `state`, `stage`, `queue`, `name` | Only matching commands (see below for the values; `queue` is its `type`). Repeat the parameter for several values, e.g. `?state=FAILED&state=ABORTED` |
 | `address` | Commands that write to an address, in hex. Uploads are found by the address of the data, not of each chunk |
-| `batch_id` | Commands with chunks paid for in a batch |
+| `batch_id` | Commands with writes paid for in this payment |
 | `from`, `to` | Commands queued between two times (inclusive), in milliseconds since the Unix epoch |
 | `updated_since` | Commands changed at or after a time, the one that changed longest ago first |
 
@@ -121,7 +121,7 @@ Each command shows:
 | `restored` | Whether it was resumed from disk after a restart |
 | `payload` | `address`, `target`, `size` (bytes to store) and `chunks`, where they apply |
 | `progress` | `stored` chunks out of `total` |
-| `batch_ids` | The payment batches its chunks were paid in, oldest first, so chunks paid for together can be grouped. A large upload is spread over many batches (up to 64 chunks each). A batch is listed once its payment is confirmed, so chunks that were already on the network add none |
+| `batch_ids` | The payments that its chunks or pointer were part of, oldest first, so writes paid for together can be grouped. Each is one transaction, which can pay for chunks and pointers of several commands. A large upload is spread over many payments. A payment is listed once it is confirmed, so chunks that were already on the network add none |
 | `waiting_at`, `running_at`, `terminated_at`, `updated_at` | When it was accepted, started, finished and last changed, in milliseconds since the Unix epoch |
 
 | `state` | `stage` | Meaning |
@@ -130,9 +130,9 @@ Each command shows:
 | `WAITING` | `QUEUED` | Waiting for its turn in its queue |
 | `WAITING` | `BLOCKED` | At the front of its queue, waiting for the commands in `blocked_by` |
 | `RUNNING` | `EXECUTING` | Running, with no more detail (e.g. a pointer lookup) |
-| `RUNNING` | `BATCHING` | Chunks are waiting to join a payment batch |
+| `RUNNING` | `BATCHING` | Chunks are waiting to join a batch |
 | `RUNNING` | `QUOTING` | Getting prices |
-| `RUNNING` | `PAYING` | Waiting for the wallet, or for the payment to confirm |
+| `RUNNING` | `PAYING` | Waiting for other writes to share the payment, for the wallet, or for the payment to confirm |
 | `RUNNING` | `CHECKING_PAYMENT` | Following up a payment with an unclear outcome |
 | `RUNNING` | `STORING` | Paid for and being sent to the network |
 | `RUNNING` | `RETRYING` | Waiting until `next_attempt_at` to try again after a recoverable error |
@@ -143,6 +143,8 @@ Each command shows:
 An upload has chunks in several batches at once, so some can be storing while others are paying. It shows the stage of the chunks that are furthest along.
 
 The command list keeps unfinished commands until they finish. Once it holds more than 128 times `--command-buffer-size` commands, those that finished longest ago are dropped.
+
+Writes that are ready to be paid for at about the same time share one transaction, whether they are chunks or pointers. A payment is made once no other write has joined it for 2 seconds, or 5 seconds after the first one did, or as soon as it has 64 records.
 
 Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk, to be tried again at the next start.
 

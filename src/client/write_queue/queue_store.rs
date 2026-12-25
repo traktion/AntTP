@@ -13,13 +13,15 @@ use evmlib::wallet::journal::SignedPayment;
 use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use crate::client::write_queue::chunk_upload::signed_transaction;
 use crate::client::command::error::CommandError;
+use crate::client::write_queue::payment_batcher::{Gathering, SharedPayment};
 use crate::client::write_queue::unfinished_batches::UnfinishedBatches;
 
 const CHUNKS: &str = "chunks";
 const COMMANDS: &str = "commands";
 const BATCHES: &str = "batches";
+const PAYMENTS: &str = "payments";
+const KINDS: [&str; 4] = [CHUNKS, COMMANDS, BATCHES, PAYMENTS];
 const LOCK_FILE: &str = "queue.lock";
 const TEMPORARY_PREFIX: &str = ".writing-";
 
@@ -59,30 +61,47 @@ pub struct SavedPointer {
     pub payment: Option<PointerPayment>,
 }
 
+/// Unknown fields are refused, as older versions kept a signed transaction here, which would
+/// otherwise be forgotten, and paid again.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PointerPayment {
     pub plan: ChunkPaymentPlan,
-    /// Saved before it is first broadcast. Once set, the record may have been paid for.
-    pub transaction: Option<SignedPayment>,
     /// Set once the payment is confirmed.
     pub proof: Option<Vec<u8>>,
 }
 
-/// Chunks paid for together, and how far paying for them has got.
+/// A signed transaction, saved before it is first broadcast, and everything it pays for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedPayment {
+    pub writes: Vec<PaidWrite>,
+    pub transaction: SignedPayment,
+}
+
+/// A write that shares a payment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaidWrite {
+    /// The ID of the pointer command or chunk batch.
+    pub owner: String,
+    pub plans: Vec<ChunkPaymentPlan>,
+}
+
+/// Chunks quoted and stored together, and how far paying for them has got.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedBatch {
     pub addresses: Vec<XorName>,
-    /// Chunks whose payment was confirmed: these must never be paid for again.
-    pub paid: HashSet<XorName>,
-    /// Quotes, the signed transaction and proofs.
+    /// Chunks whose payment was confirmed, and the ID of the payment: these must never be paid for again.
+    pub paid: HashMap<XorName, String>,
+    /// Quotes and proofs.
     pub state: UploadState,
 }
 
 impl SavedBatch {
     /// Whether the chunk was paid for, or may have been: if so, it must not be sent in another batch.
-    pub fn may_be_paid(&self, address: &XorName) -> bool {
-        self.paid.contains(address)
-            || (signed_transaction(&self.state).is_some()
+    /// `has_payment` is whether a payment was signed for the batch (see [`QueueStore::payment`]).
+    pub fn may_be_paid(&self, address: &XorName, has_payment: bool) -> bool {
+        self.paid.contains_key(address)
+            || (has_payment
                 && self.state.pending_payment.as_ref().is_some_and(|payment| payment.addresses.contains(address)))
     }
 }
@@ -149,6 +168,11 @@ pub struct QueueStore {
     chunks: Mutex<HeldChunks>,
     /// The order and record of each queued pointer write, by command id.
     pointers: Mutex<HashMap<String, (u64, Pointer)>>,
+    /// Payments that writes have yet to save their proof of, with the IDs of those writes.
+    payments: Mutex<Vec<(Arc<SharedPayment>, HashSet<String>)>>,
+    pub gathering: Gathering,
+    /// Whether there are payments that cannot be read, so any unfinished write may be paid for.
+    payments_unreadable: bool,
     /// Chunk batches that may have paid for chunks that are not stored yet.
     pub unfinished: UnfinishedBatches,
     /// Whether there are batches that cannot be read, and so chunks that may be paid for unknown to us.
@@ -186,6 +210,9 @@ impl QueueStore {
             max_size: 0,
             chunks: Default::default(),
             pointers: Default::default(),
+            payments: Default::default(),
+            gathering: Default::default(),
+            payments_unreadable: false,
             unfinished: Default::default(),
             batches_unreadable: false,
             given_up: Default::default(),
@@ -201,7 +228,7 @@ impl QueueStore {
     /// Checks that writes can be saved. If not, they are refused until they can, e.g. once there is
     /// space on the disk again.
     pub fn check_writable(&self) -> io::Result<()> {
-        for kind in [CHUNKS, COMMANDS, BATCHES] {
+        for kind in KINDS {
             temporary_file(&self.create_directory(kind)?)?.write_all(b"check")?;
         }
         Ok(())
@@ -209,7 +236,7 @@ impl QueueStore {
 
     /// Takes the lock on the directory.
     fn claim(&self) -> io::Result<File> {
-        for kind in [CHUNKS, COMMANDS, BATCHES] {
+        for kind in KINDS {
             self.create_directory(kind)?;
         }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.directory.join(LOCK_FILE))?;
@@ -226,7 +253,7 @@ impl QueueStore {
     /// Reads what an earlier run left, and deletes what nothing needs any more.
     fn load(&mut self) -> io::Result<()> {
         let saved_chunks = self.saved_chunks()?;
-        for kind in [CHUNKS, COMMANDS, BATCHES] {
+        for kind in KINDS {
             self.remove_temporary_files(kind);
         }
         let (commands, commands_unreadable) = self.records::<SavedCommand>(COMMANDS);
@@ -256,13 +283,15 @@ impl QueueStore {
         }
 
         let (batches, batches_unreadable) = self.records::<SavedBatch>(BATCHES);
+        self.load_payments(&commands, &batches, commands_unreadable || batches_unreadable);
         for (id, batch) in batches {
+            let has_payment = self.payment(&id).is_some();
             let is_needed = |address: &XorName| commands_unreadable || held.by_address.contains_key(address);
             let unresolved: HashSet<XorName> = batch.addresses.iter()
-                .filter(|address| batch.may_be_paid(address) && is_needed(address)).copied().collect();
+                .filter(|address| batch.may_be_paid(address, has_payment) && is_needed(address)).copied().collect();
             if unresolved.is_empty() {
                 // nothing was paid for, or the commands that needed it have finished
-                self.remove_batch(&id);
+                remove_file(&self.record_path(BATCHES, &id));
             } else {
                 self.unfinished.add(id, batch, unresolved);
             }
@@ -274,10 +303,66 @@ impl QueueStore {
         Ok(())
     }
 
+    /// Reads the payments that writes have yet to save their proof of, and deletes the others. All
+    /// are kept if `keep_all` is set, as the writes they are for may not be known.
+    fn load_payments(&mut self, commands: &[SavedCommand], batches: &[(String, SavedBatch)], keep_all: bool) {
+        let mut unproven: HashSet<&str> = batches.iter()
+            .filter(|(_, batch)| batch.state.pending_payment.is_some()).map(|(id, _)| id.as_str()).collect();
+        unproven.extend(commands.iter()
+            .filter(|command| matches!(&command.write, SavedWrite::Pointer(SavedPointer { payment: Some(payment), .. }) if payment.proof.is_none()))
+            .map(|command| command.id.as_str()));
+        let (payments, unreadable) = self.records::<SavedPayment>(PAYMENTS);
+        self.payments_unreadable = unreadable;
+        for (id, SavedPayment { writes, transaction }) in payments {
+            let owners: HashSet<String> = writes.iter().map(|write| write.owner.clone())
+                .filter(|owner| keep_all || unproven.contains(owner.as_str())).collect();
+            if owners.is_empty() {
+                // not `remove_record`, which does nothing until the store is open
+                remove_file(&self.record_path(PAYMENTS, &id));
+            } else {
+                self.payments.get_mut().unwrap().push((Arc::new(SharedPayment::new(id, writes, Some(transaction))), owners));
+            }
+        }
+    }
+
+    /// The payment that was signed for the write `owner`, until it is released. Does not block.
+    pub fn payment(&self, owner: &str) -> Option<Arc<SharedPayment>> {
+        self.payments.lock().unwrap().iter().find(|(_, owners)| owners.contains(owner)).map(|(payment, _)| payment.clone())
+    }
+
+    /// Saves a payment that was signed, but not sent yet.
+    pub fn add_payment(&self, payment: &Arc<SharedPayment>, saved: &SavedPayment) -> io::Result<()> {
+        self.save_record(PAYMENTS, &payment.id, saved)?;
+        let owners = payment.writes.iter().map(|write| write.owner.clone()).collect();
+        self.payments.lock().unwrap().push((payment.clone(), owners));
+        Ok(())
+    }
+
+    /// Forgets a payment that can never be made.
+    pub fn remove_payment(&self, id: &str) {
+        self.remove_record(PAYMENTS, id);
+        self.payments.lock().unwrap().retain(|(payment, _)| payment.id != id);
+    }
+
+    /// Tells that the write `owner` has saved its proof of payment, or has no more use for one. The
+    /// payment is deleted once no write needs it.
+    pub fn release_payment(&self, owner: &str) {
+        let finished: Vec<_> = self.payments.lock().unwrap()
+            .extract_if(.., |(_, owners)| owners.remove(owner) && owners.is_empty()).collect();
+        for (payment, _) in finished {
+            self.remove_record(PAYMENTS, &payment.id);
+        }
+    }
+
     /// The writes an earlier run left to finish, oldest first. Those that cannot be resumed safely
     /// are left on disk.
     pub fn resumable(&self) -> Vec<SavedCommand> {
         let mut commands = self.commands();
+        if self.payments_unreadable && !commands.is_empty() {
+            error!("Cannot read what some queued writes have paid for, so [{}] writes are not resumed, as that could pay twice. They are kept in [{}]",
+                commands.len(), self.directory.display());
+            return vec![];
+        }
         if self.batches_unreadable {
             let before = commands.len();
             commands.retain(|command| matches!(command.write, SavedWrite::Pointer(_)));
@@ -388,6 +473,7 @@ impl QueueStore {
     /// Deletes a finished command, and its chunks unless other commands still need them.
     pub fn remove_command(&self, command: &SavedCommand) {
         self.remove_record(COMMANDS, &command.id);
+        self.release_payment(&command.id);
         self.pointers.lock().unwrap().remove(&command.id);
         self.release_chunks(&command.chunks());
     }
@@ -413,6 +499,7 @@ impl QueueStore {
         };
         for id in superseded {
             self.remove_record(COMMANDS, &id);
+            self.release_payment(&id);
             self.pointers.lock().unwrap().remove(&id);
         }
         self.remove_command(command);
@@ -429,6 +516,7 @@ impl QueueStore {
 
     pub fn remove_batch(&self, id: &str) {
         self.remove_record(BATCHES, id);
+        self.release_payment(id);
     }
 
     /// Runs `action` on the blocking pool.
@@ -755,7 +843,7 @@ mod tests {
         store.add_command(&upload(1, &[chunk(1)]), &[chunk(1)]).unwrap();
         // stopped after saving a chunk but not its command, and half way through writing files
         fs::write(store.chunk_path(&chunk(2).address), chunk(2).content).unwrap();
-        for kind in [CHUNKS, COMMANDS, BATCHES] {
+        for kind in KINDS {
             fs::write(directory.path().join(kind).join(format!("{}abc", TEMPORARY_PREFIX)), b"half").unwrap();
         }
         let unrelated = directory.path().join(CHUNKS).join("notes.txt");
@@ -848,7 +936,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = open(&directory);
         store.add_command(&upload(1, &[chunk(1)]), &[chunk(1)]).unwrap();
-        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashSet::from([chunk(1).address]), state: UploadState::default() };
+        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashMap::from([(chunk(1).address, "payment".to_string())]), state: UploadState::default() };
         store.save_batch("paid", &batch).unwrap();
         drop(store);
         let chunks = directory.path().join(CHUNKS);
@@ -863,11 +951,21 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_that_no_command_needs_is_deleted_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashMap::from([(chunk(1).address, "payment".to_string())]), state: UploadState::default() };
+        store.save_batch("finished", &batch).unwrap();
+        drop(store);
+        assert_eq!(files(&open(&directory), BATCHES), 0);
+    }
+
+    #[test]
     fn test_payment_is_kept_for_a_chunk_that_is_missing() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(&directory);
         store.add_command(&upload(1, &[chunk(1)]), &[chunk(1)]).unwrap();
-        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashSet::from([chunk(1).address]), state: UploadState::default() };
+        let batch = SavedBatch { addresses: vec![chunk(1).address], paid: HashMap::from([(chunk(1).address, "payment".to_string())]), state: UploadState::default() };
         store.save_batch("paid", &batch).unwrap();
         fs::remove_file(store.chunk_path(&chunk(1).address)).unwrap();
         drop(store);

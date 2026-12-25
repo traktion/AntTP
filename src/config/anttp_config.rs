@@ -114,9 +114,9 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 4)]
     pub command_threads: usize,
 
-    /// Most chunk writes gathered into one batch, paid for in one transaction (at most 64).
+    /// Most chunk writes gathered into one batch, quoted and stored together (at most 64).
     /// Includes the chunks of public data and archive uploads. Separate chunk writes are only
-    /// gathered with more than one command thread; 1 pays for each chunk on its own.
+    /// gathered with more than one command thread.
     #[arg(long, default_value_t = 64)]
     pub chunk_batch_size: usize,
 

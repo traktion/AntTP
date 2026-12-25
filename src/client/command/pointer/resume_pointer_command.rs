@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, FINAL_COUNTER};
     use clap::Parser;
-    use crate::client::write_queue::payment_journal::tests::{plan, transaction};
+    use crate::client::write_queue::payment_journal::tests::plan;
     use crate::client::write_queue::queue_store::{PointerPayment, SavedWrite};
     use crate::config::anttp_config::AntTpConfig;
 
@@ -243,7 +243,7 @@ mod tests {
         let harness = Data::new(Mutex::new(ClientHarness::new(evmlib::Network::ArbitrumOne, config, store.clone())));
         let [first, _, _] = states();
         let plan = plan(first.state_id(), std::time::SystemTime::now());
-        let payment = Some(PointerPayment { plan, transaction: Some(transaction(1)), proof: Some(vec![1]) });
+        let payment = Some(PointerPayment { plan, proof: Some(vec![1]) });
         let pointer = SavedPointer { action: PointerAction::Update, record: first.to_bytes(), payment };
         let saved = SavedCommand::new(1, SavedWrite::Pointer(pointer.clone()));
         let command = ResumePointerCommand::new(1, harness, saved, pointer, store.clone()).unwrap();

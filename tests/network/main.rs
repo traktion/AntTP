@@ -16,12 +16,14 @@
 mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use ant_core::data::{Client, ClientConfig};
+use ant_core::data::{ml_dsa_65, pointer_address, Client, ClientConfig, Pointer, PointerTarget, PointerTargetKind, FINAL_COUNTER};
 use anttp::config::anttp_config::AntTpConfig;
 use anttp::config::target_network::TargetNetwork;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use clap::Parser;
+use evmlib::wallet::journal::{PaymentRequest, PaymentStatus};
+use evmlib::wallet::Wallet;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use common::{call_tool, mcp_client, send, send_json, str_field, unique_name, Api, ServerOptions, TestServer};
@@ -334,8 +336,17 @@ async fn publish_personal_pnr_then_make_it_public() {
 /// Downloads public data with a client of its own, bypassing the server and its cache. Finds the
 /// data from its address alone, so the root data map must be on the network too.
 async fn download_from_network(address: &str) -> Vec<u8> {
+    let (client, _) = network_client().await;
+    let address: [u8; 32] = hex::decode(address).unwrap().try_into().unwrap();
+    let data_map = client.data_map_fetch(&address).await.expect("root data map is not on the network");
+    client.data_download(&data_map).await.unwrap().to_vec()
+}
+
+/// A client of its own, with nothing cached, and the wallet that pays on its network.
+async fn network_client() -> (Client, Wallet) {
     let mut config = AntTpConfig::try_parse_from([vec!["anttp".to_string()], network_args()].concat()).unwrap();
-    let client = match TargetNetwork::select(&mut config).unwrap().devnet {
+    let network = TargetNetwork::select(&mut config).unwrap();
+    let client = match network.devnet {
         Some(devnet) => Client::connect_multiaddrs(&devnet.bootstrap_peers,
             ClientConfig { allow_loopback: devnet.allow_loopback, ..ClientConfig::default() }).await.unwrap(),
         None => {
@@ -343,9 +354,92 @@ async fn download_from_network(address: &str) -> Vec<u8> {
             Client::connect(&peers, ClientConfig::default()).await.unwrap()
         }
     };
-    let address: [u8; 32] = hex::decode(address).unwrap().try_into().unwrap();
-    let data_map = client.data_map_fetch(&address).await.expect("root data map is not on the network");
-    client.data_download(&data_map).await.unwrap().to_vec()
+    let wallet = Wallet::new_from_private_key(network.evm_network.clone(), &config.wallet_private_key).unwrap();
+    (client.with_evm_network(network.evm_network), wallet)
+}
+
+/// Nodes accept a chunk, a pointer and a final pointer that were all paid for in one transaction,
+/// before any of them was stored. This is how the three records of a mutable PNR name are laid out.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn pay_for_chunk_and_pointers_in_one_transaction() {
+    let (client, wallet) = network_client().await;
+    while !client.network().health().await.write_ready {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    let content = bytes::Bytes::from(random_bytes(1024));
+    let chunk = client.prepare_chunk_payment(content.clone()).await.unwrap().expect("chunk is already stored");
+    let new_key = || ml_dsa_65().generate_keypair_from_seed(&rand::random::<[u8; 32]>());
+    let (owner, secret_key) = new_key();
+    let personal = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Chunk, chunk.address)).unwrap();
+    let (owner, secret_key) = new_key();
+    let target = PointerTarget::new(PointerTargetKind::Pointer, personal.address());
+    let public = Pointer::sign(&secret_key, &owner, FINAL_COUNTER, target).unwrap();
+    assert_eq!(public.address(), pointer_address(&owner));
+
+    let personal_plan = client.prepare_pointer_payment(&personal).await.unwrap();
+    let public_plan = client.prepare_pointer_payment(&public).await.unwrap();
+    let quotes: Vec<_> = [&chunk.payment, &personal_plan.payment, &public_plan.payment].into_iter()
+        .flat_map(|payment| payment.quotes.iter())
+        .filter(|quote| !quote.amount.is_zero())
+        .map(|quote| (quote.quote_hash, quote.rewards_address, quote.amount)).collect();
+    println!("paying [{}] quotes for 3 records", quotes.len());
+    let request = PaymentRequest::Quotes(quotes.clone());
+    let payment = wallet.prepare_payment(&request).await.unwrap();
+    wallet.broadcast_payment(&payment, &request).await.unwrap();
+    let receipt = loop {
+        match wallet.observe_payment(&payment, &request).await.unwrap() {
+            PaymentStatus::Confirmed(receipt) => break receipt,
+            PaymentStatus::Pending => tokio::time::sleep(POLL_INTERVAL).await,
+            status => panic!("not paid: {:?}", status),
+        }
+    };
+    println!("paid in transaction [{}] for [{}] wei of gas", receipt.transaction_hash, receipt.gas_cost_wei);
+    let transactions = quotes.iter().map(|quote| (quote.0, receipt.transaction_hash)).collect();
+
+    let chunk_address = client.finalize_chunk(chunk, &transactions).await.unwrap();
+    client.pointer_put_paid(&personal, personal_plan.proof(&transactions).unwrap()).await.unwrap();
+    client.pointer_put_paid(&public, public_plan.proof(&transactions).unwrap()).await.unwrap();
+
+    // read back by a client that wrote none of it
+    let (reader, _) = network_client().await;
+    assert_eq!(reader.pointer_get(&public.address()).await.unwrap().unwrap().to_bytes(), public.to_bytes());
+    assert_eq!(reader.pointer_get(&personal.address()).await.unwrap().unwrap().to_bytes(), personal.to_bytes());
+    assert_eq!(reader.pointer_resolve(&public.address()).await.unwrap().address, chunk_address);
+    assert_eq!(reader.chunk_get(&chunk_address).await.unwrap().unwrap().content, content);
+}
+
+/// The payments that the commands of `response` were part of, one list per command.
+async fn payments_of(api: &Api, response: &Value) -> Vec<Vec<String>> {
+    let mut payments = Vec::new();
+    for id in response["command_ids"].as_array().expect("no command IDs") {
+        let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id.as_str().unwrap())), 200).await;
+        payments.push(command["batch_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_string()).collect());
+    }
+    payments
+}
+
+/// The chunk and pointer of a PNR zone are paid for together.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn update_pnr_with_one_payment() {
+    let api = api();
+    let name = unique_name("one-payment");
+    let zone = |address: &str| json!({ "name": name, "records": { "": { "address": address, "record_type": "A", "ttl": 60 } } });
+    let created = send_json(api.post("http://v1.rest.api/pnr/mutable").json(&zone(TARGET_A)), 201).await;
+    wait_for_commands(&api).await;
+    let payments = payments_of(&api, &created).await;
+    assert_eq!(payments.len(), 3, "expected a chunk and 2 pointers: {:?}", payments);
+    assert_eq!(payments[0], payments[1], "the chunk and personal pointer must share a payment");
+
+    let updated = send_json(api.put(&format!("http://v1.rest.api/pnr/{}", name)).json(&zone(TARGET_B)), 200).await;
+    wait_for_commands(&api).await;
+    let payments = payments_of(&api, &updated).await;
+    assert_eq!(payments.len(), 2, "expected a chunk and a pointer: {:?}", payments);
+    assert_eq!(payments[0].len(), 1, "{:?}", payments);
+    assert_eq!(payments[0], payments[1], "must take one transaction");
+    let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
+    assert_eq!(str_field(&resolved, "content"), TARGET_B);
 }
 
 fn now_millis() -> u64 {
@@ -477,8 +571,8 @@ async fn publish_types_on_their_own_lanes() {
 
 /// Creates several pointers at once on separate lanes, then updates one, finalizes another and
 /// registers a mutable PNR name (a personal pointer, plus the resolver pointer transferred to
-/// it). Each pointer write holds the wallet lock only while paying, so the lanes quote and store
-/// in parallel and only their payments take turns.
+/// it). The lanes quote and store in parallel, and share payments when their quotes are ready at
+/// about the same time.
 ///
 /// Spends 10 pointer writes and 1 chunk. Nothing is stored at the pointers' targets.
 #[tokio::test]

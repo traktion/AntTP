@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use ant_core::data::XorName;
 use crate::client::command::ChunkTracker;
@@ -21,13 +21,14 @@ impl BatchStages {
         self.chunks.lock().unwrap().values_mut().flatten().for_each(|tracker| tracker.set(stage));
     }
 
-    /// Records that the chunks at `addresses` were paid for in the batch `batch_id`, for those still
-    /// waiting for their outcome.
-    pub fn paid(&self, batch_id: &str, addresses: &HashSet<XorName>) {
-        self.chunks.lock().unwrap().iter()
-            .filter(|(address, _)| addresses.contains(*address))
-            .flat_map(|(_, trackers)| trackers)
-            .for_each(|tracker| tracker.ctx().batch(batch_id));
+    /// Records the payment that each chunk in `paid` was paid for in, for those still waiting for
+    /// their outcome.
+    pub fn paid(&self, paid: &HashMap<XorName, String>) {
+        for (address, trackers) in self.chunks.lock().unwrap().iter() {
+            if let Some(payment_id) = paid.get(address) {
+                trackers.iter().for_each(|tracker| tracker.ctx().batch(payment_id));
+            }
+        }
     }
 
     /// Takes chunks out of the batch, once their outcome is known.
@@ -80,10 +81,10 @@ mod tests {
         }
 
         // only the first command has a chunk that was paid for, until chunk A is too
-        stages.paid("batch", &HashSet::from([[2; 32]]));
+        stages.paid(&HashMap::from([([2; 32], "batch".to_string())]));
         assert_eq!(registry.get(1).unwrap().batch_ids(), ["batch"]);
         assert!(registry.get(2).unwrap().batch_ids().is_empty());
-        stages.paid("batch", &HashSet::from([[1; 32], [2; 32]]));
+        stages.paid(&HashMap::from([1, 2].map(|byte| ([byte; 32], "batch".to_string()))));
         for id in [1, 2] {
             assert_eq!(registry.get(id).unwrap().batch_ids(), ["batch"]);
         }

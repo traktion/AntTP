@@ -75,7 +75,7 @@ impl ResumePointerCommand {
 ///
 /// `must_check_all` is for transfers, which cannot be taken back: every peer has to answer, as a
 /// silent one may hold another final state.
-fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer>, finality: &PointerFinality, must_check_all: bool) -> Result<bool, CommandError> {
+pub(super) fn check_state(action: PointerAction, record: &Pointer, current: Option<&Pointer>, finality: &PointerFinality, must_check_all: bool) -> Result<bool, CommandError> {
     let moved = |reason: &str| Err(CommandError::Unrecoverable(format!("the pointer {} since this write was queued: send it again if it is still wanted", reason)));
     match &finality.status {
         FinalityStatus::Open { .. } => {}

@@ -13,12 +13,15 @@ use crate::client::command::error::CommandError;
 use crate::client::command::queue::CommandQueue;
 use crate::client::command::registry::CommandRegistry;
 
-/// Runs commands on a number of lanes. Each lane runs its commands one at a time, in the
-/// order they were sent; commands with the same key always share a lane, so their order is
-/// kept. With more than one lane, lane 0 is kept for bulk commands (e.g. whole uploads), so
-/// they do not hold up smaller writes, and unordered commands (e.g. chunks) run concurrently
-/// on a lane of their own, up to the buffer size at once. With one lane, every command runs
-/// on it, one at a time.
+/// The most commands with different keys that a lane runs at once.
+const KEYED_CONCURRENCY: usize = 16;
+
+/// Runs commands on a number of lanes. With more than one lane, lane 0 is kept for bulk
+/// commands (e.g. whole uploads), which run one at a time, so they do not hold up smaller writes.
+/// The other lanes run commands with a key: those with the same key one at a time, in the order
+/// they were sent, and those with different keys concurrently, so they can share a payment.
+/// Unordered commands (e.g. chunks) run concurrently on a lane of their own, up to the buffer
+/// size at once. With one lane, every command runs on it, one at a time.
 pub struct Executor {}
 
 /// One of the queues the executor runs.
@@ -131,6 +134,10 @@ impl PendingKeys {
         Some(PendingKey { keys: self.clone(), key: key.clone(), sequence })
     }
 
+    fn is_pending(&self, key: &[u8]) -> bool {
+        self.pending.lock().unwrap().contains_key(key)
+    }
+
     /// The IDs of the commands with one of `keys` that were sent before `sequence` and are pending.
     fn earlier(&self, keys: &[Vec<u8>], sequence: u64) -> Vec<u128> {
         let pending = self.pending.lock().unwrap();
@@ -179,10 +186,14 @@ impl Executor {
         let pending_keys = Arc::new(PendingKeys::default());
 
         let mut lane_senders = Vec::with_capacity(lane_count);
-        for _ in 0..lane_count {
+        for lane_index in 0..lane_count {
             let (lane_sender, lane_receiver) = channel::<QueuedCommand>(buffer_size);
             lane_senders.push(lane_sender);
-            tokio::spawn(Self::run_lane(lane_receiver, registry.clone(), pending_keys.clone()));
+            if lane_index == 0 {
+                tokio::spawn(Self::run_lane(lane_receiver, registry.clone(), pending_keys.clone()));
+            } else {
+                tokio::spawn(Self::run_keyed(lane_receiver, registry.clone(), pending_keys.clone()));
+            }
         }
 
         let unordered_sender = if lane_count > 1 {
@@ -312,6 +323,50 @@ impl Executor {
                     }
                 }
             }
+        }
+    }
+
+    /// Runs commands with different keys concurrently, and those with the same key in order.
+    async fn run_keyed(receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, pending_keys: Arc<PendingKeys>) {
+        const LANE_NAME: &str = "keyed command lane";
+        let mut receiver = LaneReceiver { receiver, registry: registry.clone(), lane_name: LANE_NAME };
+        // commands are given permits in the order they were sent, and only wait for earlier ones, so
+        // those that hold a permit while they wait cannot deadlock
+        let permits = Arc::new(Semaphore::new(KEYED_CONCURRENCY));
+        // the action of the last command to succeed, for the last key to finish and any still pending
+        let last_hashes: Arc<std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>> = Default::default();
+        while let Some(QueuedCommand { sequence, command, pending }) = receiver.recv().await {
+            let unfinished = Unfinished::new(&registry, command.id(), LANE_NAME);
+            let permit = permits.clone().acquire_owned().await.expect("keyed lane permits closed");
+            let (registry, pending_keys, last_hashes) = (registry.clone(), pending_keys.clone(), last_hashes.clone());
+            tokio::spawn(async move {
+                let (_permit, pending) = (permit, pending);
+                let command_id = command.id();
+                let key = pending.as_ref().map(|pending| pending.key.clone()).unwrap_or_default();
+                pending_keys.wait_for_earlier(std::slice::from_ref(&key), sequence, &registry, command_id).await;
+                let action_hash = command.action_hash();
+                if last_hashes.lock().unwrap().get(&key) == Some(&action_hash) {
+                    Self::finish(command, Ok(())).await.ok();
+                    unfinished.finish(ABORTED, None);
+                    return;
+                }
+                pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
+
+                registry.set_state(command_id, RUNNING);
+                let ctx = CommandContext::new(registry.clone(), command_id);
+                match Self::execute_with_retries(command, &ctx).await {
+                    Ok(()) => {
+                        unfinished.finish(COMPLETED, None);
+                        let mut last_hashes = last_hashes.lock().unwrap();
+                        last_hashes.retain(|key, _| pending_keys.is_pending(key));
+                        last_hashes.insert(key, action_hash);
+                    }
+                    Err(error) => {
+                        unfinished.finish(CommandState::FAILED, Some(error));
+                        last_hashes.lock().unwrap().remove(&key);
+                    }
+                }
+            });
         }
     }
 
@@ -753,6 +808,46 @@ mod tests {
         gate.add_permits(1);
         wait_for_state(&registry, 11, COMPLETED).await;
         assert_eq!(*started.lock().unwrap(), vec![10, 11]);
+    }
+
+    #[tokio::test]
+    async fn test_different_keys_on_the_same_lane_run_concurrently() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        // only one lane takes commands with a key
+        let sender = Executor::start(10, 2, registry.clone());
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let gate = Arc::new(Semaphore::new(0));
+
+        sender.send(Box::new(MockCommand::keyed(22, 1, &started).gated(&gate))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(23, 1, &started))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(24, 2, &started))).await.unwrap();
+        wait_for_state(&registry, 24, COMPLETED).await;
+        // the one with the same key still waits
+        assert_stays_waiting(&registry, 23).await;
+        assert_eq!(registry.get(23).unwrap().blocked_by(), [22]);
+        gate.add_permits(1);
+        wait_for_state(&registry, 23, COMPLETED).await;
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_is_skipped_although_another_key_finished_in_between() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let sender = Executor::start(10, 2, registry.clone());
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let (first_gate, other_gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let duplicate = |id| {
+            let mut command = MockCommand::keyed(id, 1, &started);
+            command.action_hash = vec![9];
+            command
+        };
+        sender.send(Box::new(duplicate(25).gated(&first_gate))).await.unwrap();
+        sender.send(Box::new(duplicate(26))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(27, 2, &started).gated(&other_gate))).await.unwrap();
+        other_gate.add_permits(1);
+        wait_for_state(&registry, 27, COMPLETED).await;
+        first_gate.add_permits(1);
+        wait_for_state(&registry, 26, ABORTED).await;
+        assert_eq!(*started.lock().unwrap().iter().filter(|id| **id == 26).collect::<Vec<_>>(), Vec::<&u128>::new());
     }
 
     #[tokio::test]

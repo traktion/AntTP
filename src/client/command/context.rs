@@ -1,6 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::sleep;
 use crate::client::command::command_details::Stage;
+use crate::client::command::executor::PendingKeys;
 use crate::client::command::registry::CommandRegistry;
+
+/// How often to check whether an earlier command is paying. This must be well within the time that a
+/// payment waits for others to join.
+const PAYING_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What a running command reports to the registry, so clients can see what it is doing.
 ///
@@ -10,11 +17,43 @@ use crate::client::command::registry::CommandRegistry;
 pub struct CommandContext {
     registry: Arc<CommandRegistry>,
     id: u128,
+    /// The commands sent before this one, if it was run by the executor.
+    earlier: Option<(Arc<PendingKeys>, u64)>,
 }
 
 impl CommandContext {
     pub fn new(registry: Arc<CommandRegistry>, id: u128) -> Self {
-        Self { registry, id }
+        Self { registry, id, earlier: None }
+    }
+
+    /// `sequence` is the command's place in the order that commands were sent.
+    pub(crate) fn with_earlier(self, pending_keys: Arc<PendingKeys>, sequence: u64) -> Self {
+        Self { earlier: Some((pending_keys, sequence)), ..self }
+    }
+
+    /// Waits until a command with `key` that was sent before this one is paying for its write, or has
+    /// paid. Returns whether one is: if not, none is left.
+    pub async fn wait_until_paying(&self, key: &[u8]) -> bool {
+        let Some((pending_keys, sequence)) = &self.earlier else { return false };
+        loop {
+            let earlier = pending_keys.earlier(key, *sequence);
+            if earlier.is_empty() {
+                return false;
+            }
+            let is_paying = |id: &u128| self.registry.get(*id).is_some_and(|details| matches!(details.stage(), Some(Stage::Paying | Stage::Storing)));
+            if earlier.iter().any(is_paying) {
+                return true;
+            }
+            sleep(PAYING_INTERVAL).await;
+        }
+    }
+
+    /// Waits until every command with `key` that was sent before this one has finished, showing this
+    /// one as blocked by them meanwhile.
+    pub async fn wait_for_earlier(&self, key: &[u8]) {
+        if let Some((pending_keys, sequence)) = &self.earlier {
+            pending_keys.wait_for_earlier(key, *sequence, &self.registry, self.id).await;
+        }
     }
 
     /// A context whose reports go nowhere, for running a command outside the executor.

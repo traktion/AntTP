@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 use actix_web::web::Data;
-use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerFinality, PointerTargetKind};
+use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerController, PointerFinality, XorName};
 use async_trait::async_trait;
 use log::info;
 use tokio::sync::Mutex;
@@ -31,30 +31,7 @@ impl ResumePointerCommand {
         Ok(Self { id, client_harness, action, record, write: PaidPointerWrite::resume(saved, pointer, queue_store) })
     }
 
-    /// Checks that the network would still take the record, as signing it would have. Returns whether
-    /// it is there already.
-    async fn is_stored(&self, client: &Client) -> Result<bool, CommandError> {
-        let address = self.record.address();
-        let finality = client.pointer_finality(&address).await.map_err(CommandError::before_payment)?;
-        let current = client.pointer_get(&address).await.map_err(CommandError::before_payment)?;
-        // a payment may already have been made, so only give it up if the pointer has moved on
-        let must_check_all = self.is_transfer() && !self.write.may_be_paid();
-        let is_stored = check_state(self.action, &self.record, current.as_ref(), &finality, must_check_all)?;
-        if !is_stored && must_check_all {
-            let recipient = self.record.target().address;
-            match client.pointer_controller(&recipient).await {
-                Ok(controller) if recipient == address || controller.transfers.contains(&address) =>
-                    return Err(CommandError::Unrecoverable("the pointer would be handed over to itself".to_string())),
-                Ok(_) => {}
-                // the recipient may still be replicating
-                Err(Error::NotFound(reason)) => return Err(CommandError::Recoverable(reason)),
-                Err(e) => return Err(CommandError::before_payment(e)),
-            }
-        }
-        Ok(is_stored)
-    }
-
-    /// Whether nothing is left to do, given the outcome of [`Self::is_stored`]. A write that the pointer
+    /// Whether nothing is left to do, given the outcome of [`is_stored`]. A write that the pointer
     /// has moved past is given up, even if it is paid for, as it could undo a newer one.
     fn is_done(&self, is_stored: Result<bool, CommandError>) -> Result<bool, CommandError> {
         if matches!(is_stored, Err(CommandError::Unrecoverable(_))) {
@@ -63,10 +40,39 @@ impl ResumePointerCommand {
         // a paid record is stored again, which costs nothing, as too few peers may hold it
         Ok(is_stored? && !self.write.is_paid())
     }
+}
 
-    fn is_transfer(&self) -> bool {
-        self.action == PointerAction::Finalize && self.record.target().kind() == Some(PointerTargetKind::Pointer)
+/// Checks that the network would still take the record of a pointer write. Returns whether it is there
+/// already. See [`check_state`] for `must_check_all`.
+pub(super) async fn is_stored(client: &Client, action: PointerAction, record: &Pointer, must_check_all: bool) -> Result<bool, CommandError> {
+    let address = record.address();
+    let finality = client.pointer_finality(&address).await.map_err(lookup_error)?;
+    let current = client.pointer_get(&address).await.map_err(lookup_error)?;
+    check_state(action, record, current.as_ref(), &finality, must_check_all)
+}
+
+/// Classifies an error from looking up a pointer that is to be written. The write may be paid for, so
+/// it is only given up if the pointer can never take it.
+fn lookup_error(error: Error) -> CommandError {
+    match error {
+        Error::PointerFinal(_) | Error::PointerForked(_) => CommandError::Unrecoverable(error.to_string()),
+        _ => CommandError::Recoverable(error.to_string()),
     }
+}
+
+/// Checks that the pointer at `address` can be handed over to the one at `recipient`: it must be on
+/// the network, and must not lead back.
+pub(super) async fn check_recipient(client: &Client, address: &XorName, recipient: &XorName) -> Result<(), CommandError> {
+    recipient_outcome(address, recipient, client.pointer_controller(recipient).await)
+}
+
+fn recipient_outcome(address: &XorName, recipient: &XorName, controller: Result<PointerController, Error>) -> Result<(), CommandError> {
+    let leads_back = recipient == address || controller.as_ref().is_ok_and(|controller| controller.transfers.contains(address));
+    if leads_back {
+        return Err(CommandError::Unrecoverable("the pointer would be handed over to itself".to_string()));
+    }
+    // the recipient may still be replicating, and the transfer may be paid for, so don't give it up
+    controller.map(|_| ()).map_err(|e| CommandError::Recoverable(e.to_string()))
 }
 
 /// Whether the network already holds `record`, or an error if it would not take it, or if it would
@@ -101,7 +107,9 @@ impl Command for ResumePointerCommand {
         let client = self.client_harness.get_ref().lock().await.get_client().await
             .map_err(CommandError::before_payment)?;
         let address_hex = hex::encode(self.record.address());
-        if self.is_done(self.is_stored(&client).await)? {
+        // a payment may already have been made, so only give it up if the pointer has moved on
+        let must_check_all = self.record.transferred_to().is_some() && !self.write.may_be_paid();
+        if self.is_done(is_stored(&client, self.action, &self.record, must_check_all).await)? {
             info!("pointer at address [{}] was stored before", address_hex);
             return Ok(());
         }
@@ -120,11 +128,6 @@ impl Command for ResumePointerCommand {
 
     fn lane(&self) -> CommandLane {
         CommandLane::Keyed(self.record.address().to_vec())
-    }
-
-    /// See `FinalizePointerCommand::depends_on`.
-    fn depends_on(&self) -> Vec<Vec<u8>> {
-        if self.is_transfer() { vec![self.record.target().address.to_vec()] } else { vec![] }
     }
 
     fn save(&self) -> io::Result<()> {
@@ -160,7 +163,7 @@ impl Command for ResumePointerCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, FINAL_COUNTER};
+    use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, PointerTargetKind, FINAL_COUNTER};
     use clap::Parser;
     use crate::client::write_queue::payment_journal::tests::plan;
     use crate::client::write_queue::queue_store::{PointerPayment, SavedWrite};
@@ -225,6 +228,29 @@ mod tests {
         let older = first.update(&secret_key, PointerTarget::new(PointerTargetKind::Chunk, [0; 32])).unwrap();
         assert!(older.replaces(&stored));
         assert!(matches!(check_state(PointerAction::Update, &older, Some(&stored), &open(), false), Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[test]
+    fn test_recipient_must_exist_and_not_lead_back() {
+        let (address, recipient) = ([1; 32], [2; 32]);
+        let controller = |transfers| Ok(PointerController { pointer: [3; 32], transfers, frozen: false });
+        assert!(recipient_outcome(&address, &recipient, controller(vec![])).is_ok());
+        assert!(recipient_outcome(&address, &recipient, controller(vec![[3; 32]])).is_ok());
+        for (recipient, transfers) in [(recipient, vec![[3; 32], address]), (address, vec![])] {
+            assert!(matches!(recipient_outcome(&address, &recipient, controller(transfers)), Err(CommandError::Unrecoverable(_))));
+        }
+        assert!(matches!(recipient_outcome(&address, &address, Err(Error::NotFound(String::new()))), Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[test]
+    fn test_failed_lookup_does_not_give_up_a_payment() {
+        for error in [Error::NotFound, Error::Protocol, Error::PointerForked, Error::Network] {
+            let outcome = recipient_outcome(&[1; 32], &[2; 32], Err(error("no peer answered".to_string())));
+            assert!(matches!(outcome, Err(CommandError::Recoverable(_))));
+        }
+        assert!(matches!(lookup_error(Error::Protocol("no peer answered".to_string())), CommandError::Recoverable(_)));
+        // the pointer to be written can't take the record any more
+        assert!(matches!(lookup_error(Error::PointerForked(String::new())), CommandError::Unrecoverable(_)));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 use actix_web::web::Data;
-use ant_core::data::{pointer_address, Error, MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, PointerTargetKind, FINAL_COUNTER};
+use ant_core::data::{pointer_address, MlDsaPublicKey, MlDsaSecretKey, Pointer, PointerTarget, FINAL_COUNTER};
 use async_trait::async_trait;
 use log::{debug, info};
 use sha2::Digest;
@@ -11,17 +11,22 @@ use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandContext, CommandLane};
 use crate::client::command::command_details::CommandPayload;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
+use crate::client::command::pointer::resume_pointer_command::is_stored;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
 /// Publishes the final state of a pointer, after which it can never change.
 ///
-/// A pointer target hands the address over to that pointer for good (`pointer_sign_transfer`,
-/// which requires the recipient to exist and the whole close group to answer). Any other
-/// target freezes the pointer at that target.
+/// A pointer target hands the address over to that pointer for good. Any other target freezes the
+/// pointer at that target.
 ///
-/// Signing happens before payment, so failures while signing are retried (e.g. while the
-/// recipient pointer is still replicating). A failed payment is not retried, so a write is
-/// never paid for twice; a store that falls short after paying is retried with the same proof.
+/// A transfer can be paid for along with the write that creates its recipient, but is only stored
+/// once the recipient is on the network (see [`PaidPointerWrite::put`]). As it can't be taken back,
+/// the close group is asked whether the pointer is final both before paying, when every peer has to
+/// answer, and before storing. If someone else made it final in between, the payment is lost.
+///
+/// Signing happens before payment, so failures while signing are retried. A failed payment is not
+/// retried, so a write is never paid for twice; a store that falls short after paying is retried
+/// with the same proof.
 pub struct FinalizePointerCommand {
     id: u128,
     client_harness: Data<Mutex<ClientHarness>>,
@@ -45,14 +50,6 @@ impl FinalizePointerCommand {
     }
 }
 
-/// Errors raised before payment: retry unless the pointer can never take this state.
-fn pre_payment_error(error: Error) -> CommandError {
-    match error {
-        Error::PointerFinal(_) | Error::PointerForked(_) => CommandError::Unrecoverable(error.to_string()),
-        _ => CommandError::Recoverable(error.to_string()),
-    }
-}
-
 const STRUCT_NAME: &'static str = "FinalizePointerCommand";
 
 #[async_trait]
@@ -65,19 +62,12 @@ impl Command for FinalizePointerCommand {
 
         // A retry after a paid store fell short reuses the paid record instead of signing again.
         self.write.put(ctx, &client, || async {
-            if self.target.kind() == Some(PointerTargetKind::Pointer) {
-                client.pointer_sign_transfer(&self.secret_key, &self.owner, self.target.address).await
-                    .map_err(pre_payment_error)
-            } else {
-                let address = pointer_address(&self.owner);
-                match client.pointer_get(&address).await.map_err(pre_payment_error)? {
-                    Some(current) if current.is_terminal() => {
-                        return Err(CommandError::Unrecoverable(format!("pointer [{}] is already final", pointer_address_hex)));
-                    }
-                    Some(current) => current.finalize(&self.secret_key, self.target),
-                    None => Pointer::sign(&self.secret_key, &self.owner, FINAL_COUNTER, self.target),
-                }.map_err(|e| CommandError::Unrecoverable(format!("cannot sign final pointer: {}", e)))
+            let record = Pointer::sign(&self.secret_key, &self.owner, FINAL_COUNTER, self.target)
+                .map_err(|e| CommandError::Unrecoverable(format!("cannot sign final pointer: {}", e)))?;
+            if is_stored(&client, PointerAction::Finalize, &record, record.transferred_to().is_some()).await? {
+                return Err(CommandError::Unrecoverable(format!("pointer [{}] is already final", pointer_address_hex)));
             }
+            Ok(record)
         }).await?;
         info!("pointer at address [{}] finalized successfully to target [{}]", pointer_address_hex, hex::encode(self.target.address));
         Ok(())
@@ -97,16 +87,6 @@ impl Command for FinalizePointerCommand {
 
     fn lane(&self) -> CommandLane {
         CommandLane::Keyed(pointer_address(&self.owner).to_vec())
-    }
-
-    /// A transfer needs the recipient pointer on the network, so it waits for any write to
-    /// the recipient sent before it (e.g. a PNR personal pointer created with its resolver).
-    fn depends_on(&self) -> Vec<Vec<u8>> {
-        if self.target.kind() == Some(PointerTargetKind::Pointer) {
-            vec![self.target.address.to_vec()]
-        } else {
-            vec![]
-        }
     }
 
     fn save(&self) -> io::Result<()> {

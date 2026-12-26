@@ -1,0 +1,38 @@
+Depends on #375, which pays for chunks and pointers together.
+
+Creating a mutable PNR zone writes a chunk, a personal pointer to it, and a final public pointer to the personal pointer. The public pointer can't share the payment of the other two yet:
+
+- its command waits for the personal pointer's command to finish before it starts
+- ant-core only signs a transfer once the pointer it leads to exists
+- pointer writes share a few lanes, each running one command at a time, so two pointers on the same lane are never paid for together
+
+A devnet accepts a final pointer that was signed and paid for before the pointer it leads to was stored, so all three can share one transaction.
+
+## Acceptance criteria
+
+- Given writes to different pointers, when they are queued, then they run at the same time. Writes to the same pointer keep their order
+- Given a mutable PNR zone is created, when its quotes arrive in time, then the chunk and both pointers are paid for in one transaction
+- Given the public pointer is about to be paid for, then the whole close group is asked first, and it is refused if the name is already final or if a peer does not answer
+- Given the public pointer is paid for, when the personal pointer is not on the network yet, then storing the public pointer is retried with the same proof of payment
+- Given the public pointer is paid for, when someone else has made the name final meanwhile, then the public pointer is not stored and the command fails
+
+## Notes
+
+- In the last case, the payment for the public pointer is lost. This is accepted, as it is rare and small, and it saves a transaction every other time.
+- The second check narrows the time in which a name can be claimed twice, but can't close it completely.
+
+
+## Amendments
+
+- Given a transfer to a pointer that no earlier command of this AntTP is writing, then it is only paid for if the recipient exists
+- Given a transfer to a pointer that an earlier command is writing, when the transfer is quoted, then it is only paid for once that command is paying too. If that command fails first, then the transfer isn't paid for
+- Given a transfer that was queued before a restart, when it is resumed, then the same applies
+- Given a transfer that is paid for, when a lookup fails or its recipient isn't found, then the payment is kept. It is only given up if the pointer was made final, if the recipient leads back to it, or once the proof of payment has expired
+- Given writes to different pointers on the same lane, then up to 16 of them run at the same time
+- Given `--command-threads 1`, then every command still runs one at a time, so a zone takes three transactions
+- Given a write is repeated while the first is queued, then it is still skipped, even if writes to other pointers finish in between
+- Given the public pointer is paid for, when it is about to be stored, then a peer that doesn't answer no longer stops it, as every peer answered before it was paid for. It is still refused if any peer holds another final state
+- Given the public pointer is paid for, when the write to its recipient is still being paid for or stored, then it waits for as long as that takes
+- Given a transfer that is about to be stored, when its recipient leads back to it, then it is refused, and the payment is lost
+- Given a write to the recipient failed earlier and is only kept to be tried at the next start, then a transfer to it is not paid for early
+- Given the wallet can pay for the transfer but not for its recipient, then the transfer may be paid for alone. This is accepted, as both cost about the same

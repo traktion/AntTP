@@ -40,8 +40,8 @@ struct QueuedCommand {
 
 /// Tracks the commands sent but not yet finished for each key, by sequence number, so a command
 /// can wait for those it depends on.
-#[derive(Default)]
-struct PendingKeys {
+#[derive(Debug, Default)]
+pub(crate) struct PendingKeys {
     pending: std::sync::Mutex<HashMap<Vec<u8>, BTreeMap<u64, u128>>>,
     finished: Notify,
 }
@@ -139,7 +139,7 @@ impl PendingKeys {
     }
 
     /// The IDs of the commands with one of `keys` that were sent before `sequence` and are pending.
-    fn earlier(&self, keys: &[Vec<u8>], sequence: u64) -> Vec<u128> {
+    pub(crate) fn earlier(&self, keys: &[Vec<u8>], sequence: u64) -> Vec<u128> {
         let pending = self.pending.lock().unwrap();
         keys.iter()
             .filter_map(|key| pending.get(key))
@@ -151,7 +151,7 @@ impl PendingKeys {
     /// showing the command as blocked by them meanwhile. Only earlier commands are waited for, and
     /// every command finishes in the end (following up an unclear payment has its own time limit),
     /// so this cannot deadlock.
-    async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64, registry: &CommandRegistry, command_id: u128) {
+    pub(crate) async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64, registry: &CommandRegistry, command_id: u128) {
         let mut shown = vec![];
         loop {
             let finished = self.finished.notified();
@@ -309,7 +309,7 @@ impl Executor {
                 pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
 
                 registry.set_state(command_id, RUNNING);
-                let ctx = CommandContext::new(registry.clone(), command_id);
+                let ctx = CommandContext::new(registry.clone(), command_id).with_earlier(pending_keys.clone(), sequence);
                 match Self::execute_with_retries(command, &ctx).await {
                     Ok(()) => {
                         unfinished.finish(COMPLETED, None);
@@ -353,7 +353,7 @@ impl Executor {
                 pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
 
                 registry.set_state(command_id, RUNNING);
-                let ctx = CommandContext::new(registry.clone(), command_id);
+                let ctx = CommandContext::new(registry.clone(), command_id).with_earlier(pending_keys.clone(), sequence);
                 match Self::execute_with_retries(command, &ctx).await {
                     Ok(()) => {
                         unfinished.finish(COMPLETED, None);
@@ -827,6 +827,24 @@ mod tests {
         assert_eq!(registry.get(23).unwrap().blocked_by(), [22]);
         gate.add_permits(1);
         wait_for_state(&registry, 23, COMPLETED).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_running_command_can_wait_for_earlier_ones() {
+        let registry = Arc::new(CommandRegistry::new(1000));
+        let keys = Arc::new(PendingKeys::default());
+        let key = |byte| CommandLane::Keyed(vec![byte]);
+        let ctx = CommandContext::new(registry.clone(), 2).with_earlier(keys.clone(), 2);
+        let earlier = keys.add(&key(1), 1, 1);
+        let _later = keys.add(&key(3), 3, 3);
+        assert!(ctx.is_earlier_pending(&[1]) && !ctx.is_earlier_pending(&[3]));
+        tokio::join!(ctx.wait_for_earlier(&[1]), async {
+            // longer than any retry
+            sleep(Duration::from_secs(60 * 60)).await;
+            drop(earlier);
+        });
+        assert!(!ctx.is_earlier_pending(&[1]));
+        ctx.wait_for_earlier(&[3]).await;
     }
 
     #[tokio::test]

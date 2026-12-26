@@ -29,3 +29,7 @@ A devnet accepts a final pointer that was signed and paid for before the pointer
 - Given writes to different pointers on the same lane, then up to 16 of them run at the same time
 - Given `--command-threads 1`, then every command still runs one at a time, so a zone takes three transactions
 - Given a write is repeated while the first is queued, then it is still skipped, even if writes to other pointers finish in between
+- Given the public pointer is paid for, when it is about to be stored, then a peer that doesn't answer no longer stops it, as every peer answered before it was paid for. It is still refused if any peer holds another final state
+- Given the public pointer is paid for, when the write to its recipient is still being paid for or stored, then it waits for as long as that takes
+- Given a transfer that is about to be stored, when its recipient leads back to it, then it is refused, and the payment is lost
+- Given a write to the recipient failed earlier and is only kept to be tried at the next start, then a transfer to it is not paid for early

@@ -11,9 +11,9 @@ use tokio::time::sleep;
 use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandContext, CommandLane};
-use crate::client::command::command_details::CommandPayload;
+use crate::client::command::command_details::{CommandPayload, Stage};
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
-use crate::client::command::pointer::resume_pointer_command::check_state;
+use crate::client::command::pointer::resume_pointer_command::{check_recipient, check_state};
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 
 /// Publishes the final state of a pointer, after which it can never change.
@@ -24,8 +24,8 @@ use crate::client::write_queue::queue_store::{PointerAction, QueueStore};
 ///
 /// If the write that creates the recipient is in the queue of this AntTP, the transfer is signed and
 /// paid for along with it, but only stored once the recipient is on the network. A transfer can't be
-/// taken back, so the close group is asked whether the pointer is final both before paying and
-/// before storing. If someone else made it final in between, the payment is lost.
+/// taken back, so the close group is asked whether the pointer is final both before paying,
+/// when every peer has to answer, and before storing. If someone else made it final in between, the payment is lost.
 ///
 /// Signing happens before payment, so failures while signing are retried (e.g. while the
 /// recipient pointer is still replicating). A failed payment is not retried, so a write is
@@ -52,6 +52,7 @@ impl FinalizePointerCommand {
         self.target.kind() == Some(PointerTargetKind::Pointer)
     }
 
+    /// Whether the recipient is written by a command in the queue, or one that failed and is kept.
     fn recipient_is_queued(&self) -> bool {
         self.is_transfer() && self.write.is_content_pointer_queued(&self.target.address)
     }
@@ -64,26 +65,31 @@ impl FinalizePointerCommand {
         }
         let record = Pointer::sign(&self.secret_key, &self.owner, FINAL_COUNTER, self.target)
             .map_err(|e| CommandError::Unrecoverable(format!("cannot sign final pointer: {}", e)))?;
-        if check_not_final(client, &record).await? {
+        if check_not_final(client, &record, true).await? {
             return Err(CommandError::Unrecoverable(format!("pointer [{}] is already final", self.address_hex())));
         }
         Ok(record)
     }
 
-    /// Checks that a transfer can still be made, and that its recipient is on the network.
-    async fn check_before_storing(&self, client: &Client, record: Pointer) -> Result<(), CommandError> {
+    /// Checks that a transfer that is paid for can still be made, and that its recipient is on the
+    /// network. The write that creates the recipient is waited for, for as long as it takes.
+    async fn check_before_storing(&self, ctx: &CommandContext, client: &Client, record: Pointer) -> Result<(), CommandError> {
         if !self.is_transfer() {
             return Ok(());
         }
+        ctx.wait_for_earlier(&self.target.address).await;
+        ctx.stage(Stage::Storing);
         let started = Instant::now();
-        while client.pointer_get(&self.target.address).await.map_err(pre_payment_error)?.is_none() {
-            if started.elapsed() >= RECIPIENT_TIMEOUT {
-                return Err(CommandError::Recoverable(format!("recipient pointer [{}] is not on the network yet", hex::encode(self.target.address))));
+        loop {
+            match check_recipient(client, &record.address(), &self.target.address).await {
+                // it may still be replicating
+                Err(CommandError::Recoverable(_)) if started.elapsed() < RECIPIENT_TIMEOUT => sleep(RECIPIENT_INTERVAL).await,
+                outcome => break outcome?,
             }
-            sleep(RECIPIENT_INTERVAL).await;
         }
-        // an earlier attempt may have stored it on some peers, in which case it is stored again
-        check_not_final(client, &record).await.map(|_| ())
+        // An earlier attempt may have stored it on some peers, in which case it is stored again. Not
+        // every peer has to answer, as they all did before it was paid for.
+        check_not_final(client, &record, false).await.map(|_| ())
     }
 
     fn address_hex(&self) -> String {
@@ -92,12 +98,13 @@ impl FinalizePointerCommand {
 }
 
 /// Asks the whole close group whether the pointer of the final `record` can still take it, and returns
-/// whether it already has. Fails if the pointer is final with another target, or a peer did not answer.
-async fn check_not_final(client: &Client, record: &Pointer) -> Result<bool, CommandError> {
+/// whether it already has. Fails if the pointer is final with another target or, if `must_check_all`
+/// is set, if a peer did not answer.
+async fn check_not_final(client: &Client, record: &Pointer, must_check_all: bool) -> Result<bool, CommandError> {
     let address = record.address();
     let finality = client.pointer_finality(&address).await.map_err(pre_payment_error)?;
     let current = client.pointer_get(&address).await.map_err(pre_payment_error)?;
-    check_state(PointerAction::Finalize, record, current.as_ref(), &finality, true)
+    check_state(PointerAction::Finalize, record, current.as_ref(), &finality, must_check_all)
 }
 
 /// Errors raised before payment: retry unless the pointer can never take this state.
@@ -108,7 +115,7 @@ fn pre_payment_error(error: Error) -> CommandError {
     }
 }
 
-/// How long to wait for the recipient of a transfer to be on the network, on each attempt.
+/// How long to wait for the recipient of a transfer to replicate, on each attempt.
 const RECIPIENT_TIMEOUT: Duration = Duration::from_secs(30);
 const RECIPIENT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -124,7 +131,7 @@ impl Command for FinalizePointerCommand {
 
         // A retry after a paid store fell short reuses the paid record instead of signing again.
         self.write.put_checked(ctx, &client, || async {
-            if self.recipient_is_queued() {
+            if self.recipient_is_queued() && ctx.is_earlier_pending(&self.target.address) {
                 self.sign_early(&client).await
             } else if self.is_transfer() {
                 client.pointer_sign_transfer(&self.secret_key, &self.owner, self.target.address).await
@@ -139,7 +146,7 @@ impl Command for FinalizePointerCommand {
                     None => Pointer::sign(&self.secret_key, &self.owner, FINAL_COUNTER, self.target),
                 }.map_err(|e| CommandError::Unrecoverable(format!("cannot sign final pointer: {}", e)))
             }
-        }, |record| self.check_before_storing(&client, record)).await?;
+        }, |record| self.check_before_storing(ctx, &client, record)).await?;
         info!("pointer at address [{}] finalized successfully to target [{}]", pointer_address_hex, hex::encode(self.target.address));
         Ok(())
     }

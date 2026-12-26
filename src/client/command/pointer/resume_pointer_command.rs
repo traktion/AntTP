@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 use actix_web::web::Data;
-use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerFinality, PointerTargetKind};
+use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerController, PointerFinality, PointerTargetKind, XorName};
 use async_trait::async_trait;
 use log::info;
 use tokio::sync::Mutex;
@@ -40,16 +40,9 @@ impl ResumePointerCommand {
         // a payment may already have been made, so only give it up if the pointer has moved on
         let must_check_all = self.is_transfer() && !self.write.may_be_paid();
         let is_stored = check_state(self.action, &self.record, current.as_ref(), &finality, must_check_all)?;
-        if !is_stored && must_check_all {
-            let recipient = self.record.target().address;
-            match client.pointer_controller(&recipient).await {
-                Ok(controller) if recipient == address || controller.transfers.contains(&address) =>
-                    return Err(CommandError::Unrecoverable("the pointer would be handed over to itself".to_string())),
-                Ok(_) => {}
-                // the recipient may still be replicating
-                Err(Error::NotFound(reason)) => return Err(CommandError::Recoverable(reason)),
-                Err(e) => return Err(CommandError::before_payment(e)),
-            }
+        if !is_stored && self.is_transfer() {
+            // even if it is paid for, as that can be before the recipient is stored
+            check_recipient(client, &address, &self.record.target().address).await?;
         }
         Ok(is_stored)
     }
@@ -66,6 +59,23 @@ impl ResumePointerCommand {
 
     fn is_transfer(&self) -> bool {
         self.action == PointerAction::Finalize && self.record.target().kind() == Some(PointerTargetKind::Pointer)
+    }
+}
+
+/// Checks that the pointer at `address` can be handed over to the one at `recipient`: it must be on
+/// the network, and must not lead back.
+pub(super) async fn check_recipient(client: &Client, address: &XorName, recipient: &XorName) -> Result<(), CommandError> {
+    recipient_outcome(address, recipient, client.pointer_controller(recipient).await)
+}
+
+fn recipient_outcome(address: &XorName, recipient: &XorName, controller: Result<PointerController, Error>) -> Result<(), CommandError> {
+    match controller {
+        Ok(controller) if recipient == address || controller.transfers.contains(address) =>
+            Err(CommandError::Unrecoverable("the pointer would be handed over to itself".to_string())),
+        Ok(_) => Ok(()),
+        // the recipient may still be replicating
+        Err(Error::NotFound(reason)) => Err(CommandError::Recoverable(reason)),
+        Err(e) => Err(CommandError::before_payment(e)),
     }
 }
 
@@ -225,6 +235,19 @@ mod tests {
         let older = first.update(&secret_key, PointerTarget::new(PointerTargetKind::Chunk, [0; 32])).unwrap();
         assert!(older.replaces(&stored));
         assert!(matches!(check_state(PointerAction::Update, &older, Some(&stored), &open(), false), Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[test]
+    fn test_recipient_must_exist_and_not_lead_back() {
+        let (address, recipient) = ([1; 32], [2; 32]);
+        let controller = |transfers| Ok(PointerController { pointer: [3; 32], transfers, frozen: false });
+        assert!(recipient_outcome(&address, &recipient, controller(vec![])).is_ok());
+        assert!(recipient_outcome(&address, &recipient, controller(vec![[3; 32]])).is_ok());
+        for (recipient, transfers) in [(recipient, vec![[3; 32], address]), (address, vec![])] {
+            assert!(matches!(recipient_outcome(&address, &recipient, controller(transfers)), Err(CommandError::Unrecoverable(_))));
+        }
+        let missing = Err(Error::NotFound("no pointer".to_string()));
+        assert!(matches!(recipient_outcome(&address, &recipient, missing), Err(CommandError::Recoverable(_))));
     }
 
     #[test]

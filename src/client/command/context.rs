@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use crate::client::command::command_details::Stage;
+use crate::client::command::executor::PendingKeys;
 use crate::client::command::registry::CommandRegistry;
 
 /// What a running command reports to the registry, so clients can see what it is doing.
@@ -10,11 +11,31 @@ use crate::client::command::registry::CommandRegistry;
 pub struct CommandContext {
     registry: Arc<CommandRegistry>,
     id: u128,
+    /// The commands sent before this one, if it was run by the executor.
+    earlier: Option<(Arc<PendingKeys>, u64)>,
 }
 
 impl CommandContext {
     pub fn new(registry: Arc<CommandRegistry>, id: u128) -> Self {
-        Self { registry, id }
+        Self { registry, id, earlier: None }
+    }
+
+    /// `sequence` is the command's place in the order that commands were sent.
+    pub(crate) fn with_earlier(self, pending_keys: Arc<PendingKeys>, sequence: u64) -> Self {
+        Self { earlier: Some((pending_keys, sequence)), ..self }
+    }
+
+    /// Whether a command with `key` that was sent before this one has yet to finish.
+    pub fn is_earlier_pending(&self, key: &[u8]) -> bool {
+        self.earlier.as_ref().is_some_and(|(pending_keys, sequence)| !pending_keys.earlier(&[key.to_vec()], *sequence).is_empty())
+    }
+
+    /// Waits until every command with `key` that was sent before this one has finished, showing this
+    /// one as blocked by them meanwhile.
+    pub async fn wait_for_earlier(&self, key: &[u8]) {
+        if let Some((pending_keys, sequence)) = &self.earlier {
+            pending_keys.wait_for_earlier(&[key.to_vec()], *sequence, &self.registry, self.id).await;
+        }
     }
 
     /// A context whose reports go nowhere, for running a command outside the executor.

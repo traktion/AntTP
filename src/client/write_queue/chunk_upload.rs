@@ -251,6 +251,7 @@ impl UploadAdapter for JournaledAdapter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::write_queue::queue_store::tests::open_when_released;
     use std::time::{Duration, SystemTime};
     use ant_core::data::client::upload_state::PaymentAttempt;
     use evmlib::wallet::journal::PaymentStatus;
@@ -275,7 +276,7 @@ mod tests {
     }
 
     fn journal(directory: &tempfile::TempDir) -> BatchJournal {
-        BatchJournal::new(Arc::new(QueueStore::open(directory.path(), 1024)), vec![A, B])
+        BatchJournal::new(Arc::new(open_when_released(directory.path(), 1024)), vec![A, B])
     }
 
     #[tokio::test(start_paused = true)]
@@ -303,7 +304,7 @@ mod tests {
 
     /// Pays for a batch of two queued chunks, as a fresh upload does.
     async fn pay_for_queued_chunks(directory: &std::path::Path, chain: &Arc<CrashingChain>) {
-        let store = Arc::new(QueueStore::open(directory, 1024));
+        let store = Arc::new(open_when_released(directory, 1024));
         let chunks = [1, 2].map(|byte| DataChunk::from_content(Bytes::from(vec![byte; 8])));
         let addresses = chunks.iter().map(|chunk| chunk.address).collect::<Vec<_>>();
         if store.commands().is_empty() {
@@ -328,7 +329,7 @@ mod tests {
     #[test]
     fn test_batch_is_paid_for_once_if_killed_at_any_step() {
         kill_at_each_step("client::write_queue::chunk_upload::tests::test_batch_is_paid_for_once_if_killed_at_any_step", pay_for_queued_chunks, async |directory, chain, step| {
-            let store = Arc::new(QueueStore::open(directory, 1024));
+            let store = Arc::new(open_when_released(directory, 1024));
             let command = store.resumable().pop().unwrap();
             let SavedWrite::PublicData { chunks: addresses, .. } = command.write else { panic!("wrong write") };
             let Some(batch) = store.unfinished.get(&addresses[0]) else {

@@ -221,6 +221,12 @@ impl QueueStore {
         }
     }
 
+    /// Sets how many records a payment is made for without waiting for more (see [`Gathering`]).
+    pub fn with_full_payment(mut self, full_payment: usize) -> Self {
+        self.gathering = Gathering::new(full_payment);
+        self
+    }
+
     /// Why the store refuses writes, if it does.
     pub fn closed_reason(&self) -> Option<&str> {
         self.closed.as_deref()
@@ -288,7 +294,12 @@ impl QueueStore {
             }
         }
 
-        let (batches, batches_unreadable) = self.records::<SavedBatch>(BATCHES);
+        let (batches, mut batches_unreadable) = self.records::<SavedBatch>(BATCHES);
+        if batches_unreadable && !commands_unreadable && held.by_address.is_empty() {
+            // e.g. left by an older version. No command needs a chunk, so they are of no use, and
+            // would stop chunk writes from being resumed at every later start
+            batches_unreadable = !self.remove_other_records(BATCHES, &batches);
+        }
         self.load_payments(payments, &commands, &batches, commands_unreadable || batches_unreadable);
         for (id, batch) in batches {
             let has_payment = self.payment(&id).is_some();
@@ -307,6 +318,21 @@ impl QueueStore {
         self.chunks = Mutex::new(held);
         commands.iter().for_each(|command| self.track_pointer(command));
         Ok(())
+    }
+
+    /// Deletes the records of `kind` that are not in `known`. Returns whether they could be.
+    fn remove_other_records<T>(&self, kind: &str, known: &[(String, T)]) -> bool {
+        let Ok(entries) = fs::read_dir(self.directory.join(kind)) else { return false };
+        entries.fold(true, |removed, entry| {
+            let Ok(path) = entry.map(|entry| entry.path()) else { return false };
+            let is_other = path.extension().is_some_and(|extension| extension == "record")
+                && !known.iter().any(|(id, _)| path == self.record_path(kind, id));
+            if is_other {
+                info!("deleting [{}], as it cannot be read and no queued write needs it", path.display());
+                remove_file(&path);
+            }
+            removed && !(is_other && path.exists())
+        })
     }
 
     /// Keeps the payments that writes have yet to save their proof of, and deletes the others. All
@@ -711,16 +737,34 @@ fn remove_file(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
 
     const ROOM: u64 = 1024;
 
     fn open(directory: &tempfile::TempDir) -> QueueStore {
-        let store = QueueStore::open(directory.path(), ROOM);
+        open_when_released(directory.path(), ROOM)
+    }
+
+    /// Opens a store that may have only just been closed. A process that another test is starting can
+    /// hold its lock for a moment after that.
+    pub fn open_when_released(directory: &Path, max_size: u64) -> QueueStore {
+        let store = try_open_when_released(directory, max_size);
         assert_eq!(store.closed_reason(), None);
         store
+    }
+
+    /// As [`open_when_released`], but the store may be closed for another reason.
+    pub fn try_open_when_released(directory: &Path, max_size: u64) -> QueueStore {
+        for _ in 0..50 {
+            let store = QueueStore::open(directory, max_size);
+            if !store.closed_reason().is_some_and(|reason| reason.contains("in use")) {
+                return store;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the queue was not released");
     }
 
     fn chunk(byte: u8) -> DataChunk {
@@ -939,6 +983,26 @@ mod tests {
         let store = open(&directory);
         assert!(store.resumable().is_empty(), "its chunks may be paid for");
         assert_eq!((files(&store, CHUNKS), files(&store, COMMANDS), files(&store, BATCHES)), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_unreadable_batch_is_deleted_if_no_command_needs_a_chunk() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        // as saved by older versions, where `paid` was a set
+        #[derive(Serialize)]
+        struct OldBatch { addresses: Vec<XorName>, paid: HashSet<XorName>, state: UploadState }
+        let old = OldBatch { addresses: vec![chunk(1).address], paid: HashSet::new(), state: UploadState::default() };
+        store.save_record(BATCHES, "old", &old).unwrap();
+        assert!(store.records::<SavedBatch>(BATCHES).1, "must not be readable");
+        drop(store);
+
+        let store = open(&directory);
+        assert_eq!(files(&store, BATCHES), 0);
+        store.add_command(&upload(1, &[chunk(2)]), &[chunk(2)]).unwrap();
+        assert_eq!(store.resumable().len(), 1);
+        drop(store);
+        assert_eq!(open(&directory).resumable().len(), 1);
     }
 
     #[test]

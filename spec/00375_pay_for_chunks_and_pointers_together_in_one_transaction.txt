@@ -45,3 +45,6 @@ The same for every write:
 - Given a payment for several writes can't be made, e.g. because the wallet can't cover all of them, when nothing was sent, then each is paid for on its own, so only those that can't be paid for fail
 - Given batches or payments that no write needs any more, when AntTP starts, then they are deleted. Batches were meant to be before, but were not
 - `--chunk-batch-size` no longer limits how much is paid for in a transaction, only how many chunks are quoted and stored together
+- Given `--command-threads 1`, when a write is ready to be paid for, then it is paid for at once, as nothing could join it
+- Given twice `--chunk-batch-size` is less than 64, when that many records are ready to be paid for, then the payment is made at once
+- Given chunk batches that can't be read, e.g. left by an older version, when AntTP starts and no queued write needs any chunks, then they are deleted, so that they don't stop later writes from being resumed

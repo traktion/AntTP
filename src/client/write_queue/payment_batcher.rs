@@ -7,6 +7,7 @@ use evmlib::wallet::journal::{PaymentReceipt, SignedPayment};
 use log::info;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout_at, Instant};
+use crate::client::write_queue::chunk_batcher::MAX_BATCHES_IN_FLIGHT;
 use crate::client::write_queue::payment_journal::{quote_payment, quotes_are_fresh, settle, PaymentChain, PaymentError, PaymentJournal};
 use crate::client::write_queue::queue_store::{PaidWrite, QueueStore, SavedPayment};
 
@@ -17,6 +18,7 @@ const PAYMENT_LINGER: Duration = Duration::from_secs(2);
 const MAX_PAYMENT_WAIT: Duration = Duration::from_secs(5);
 
 /// A payment for this many records is made without waiting for more, as little gas is left to save.
+/// It can be made for fewer (see [`full_payment`]).
 const FULL_PAYMENT: usize = 64;
 
 /// The most transfers the payment contract takes in one transaction.
@@ -51,9 +53,36 @@ struct Request {
     reply: oneshot::Sender<Result<Paid, PaymentError>>,
 }
 
+/// How many records a payment is made for without waiting for more, given the options. This is
+/// lower if no more could arrive, as waiting would then only slow writes down.
+pub fn full_payment(command_threads: usize, chunk_batch_size: usize) -> usize {
+    if command_threads <= 1 {
+        // the next command only runs once this one has finished
+        1
+    } else {
+        // no other chunks can join until one of the batches in flight is stored
+        chunk_batch_size.max(1).saturating_mul(MAX_BATCHES_IN_FLIGHT).min(FULL_PAYMENT)
+    }
+}
+
 /// The payment that writes can join, if one is being gathered.
-#[derive(Default)]
-pub struct Gathering(Mutex<Option<mpsc::UnboundedSender<Request>>>);
+pub struct Gathering {
+    sender: Mutex<Option<mpsc::UnboundedSender<Request>>>,
+    /// A payment for this many records is made without waiting for more.
+    full_payment: usize,
+}
+
+impl Gathering {
+    pub fn new(full_payment: usize) -> Self {
+        Self { sender: Default::default(), full_payment }
+    }
+}
+
+impl Default for Gathering {
+    fn default() -> Self {
+        Self::new(FULL_PAYMENT)
+    }
+}
 
 /// Pays for `plans` of the write `owner`, in one transaction with other writes that ask at about
 /// the same time. If a payment for them was signed earlier, it is followed up instead, so it is
@@ -83,7 +112,7 @@ pub async fn pay(store: &Arc<QueueStore>, chain: &Arc<impl PaymentChain + 'stati
 
 /// Adds a write to the payment being gathered, or starts gathering another.
 fn join(store: &Arc<QueueStore>, request: Request) {
-    let mut gathering = store.gathering.0.lock().unwrap();
+    let mut gathering = store.gathering.sender.lock().unwrap();
     let request = match gathering.as_ref() {
         Some(sender) => match sender.send(request) {
             Ok(()) => return,
@@ -104,7 +133,7 @@ async fn gather(store: Arc<QueueStore>, mut receiver: mpsc::UnboundedReceiver<Re
     let chain = first.chain.clone();
     let mut requests = vec![first];
     let latest = Instant::now() + MAX_PAYMENT_WAIT;
-    while requests.iter().map(|request| request.write.plans.len()).sum::<usize>() < FULL_PAYMENT {
+    while requests.iter().map(|request| request.write.plans.len()).sum::<usize>() < store.gathering.full_payment {
         match timeout_at(latest.min(Instant::now() + PAYMENT_LINGER), receiver.recv()).await {
             Ok(Some(request)) => requests.push(request),
             Ok(None) | Err(_) => break,
@@ -240,18 +269,11 @@ mod tests {
     use evmlib::wallet::journal::PaymentStatus;
     use tokio::time::sleep;
     use crate::client::write_queue::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
+    use crate::client::write_queue::queue_store::tests::{open_when_released, try_open_when_released};
     use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, SavedBatch, SavedCommand, SavedPointer, SavedWrite};
 
     fn open(directory: &std::path::Path) -> Arc<QueueStore> {
-        for _ in 0..50 {
-            let store = QueueStore::open(directory, 1024);
-            if store.closed_reason().is_none() {
-                return Arc::new(store);
-            }
-            // a process that another test is starting can hold the lock for a moment after it is released
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("cannot open the queue: {:?}", QueueStore::open(directory, 1024).closed_reason());
+        Arc::new(open_when_released(directory, 1024))
     }
 
     fn plans(byte: u8) -> Vec<ChunkPaymentPlan> {
@@ -311,6 +333,24 @@ mod tests {
         let started = Instant::now();
         pay(&store, &chain, "full", &plans).await.unwrap();
         assert!(started.elapsed() < PAYMENT_LINGER, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_payment_does_not_wait_if_nothing_can_join() {
+        for (threads, batch_size, records) in [(1, 64, 1), (4, 8, 16)] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = QueueStore::open(directory.path(), 1024).with_full_payment(full_payment(threads, batch_size));
+            assert_eq!(store.closed_reason(), None);
+            let store = Arc::new(store);
+            let chain = Arc::new(FakeChain::new(vec![], vec![confirmed(30)]));
+            let plans: Vec<_> = (0..records).flat_map(plans).collect();
+            let started = Instant::now();
+            pay(&store, &chain, "write", &plans).await.unwrap();
+            assert!(started.elapsed() < PAYMENT_LINGER, "{} threads: {:?}", threads, started.elapsed());
+        }
+        // the defaults are not affected
+        assert_eq!(full_payment(4, 64), FULL_PAYMENT);
+        assert_eq!(full_payment(4, usize::MAX), FULL_PAYMENT);
     }
 
     #[tokio::test(start_paused = true)]
@@ -468,7 +508,7 @@ mod tests {
         drop(store);
 
         // any write may be paid for, so none are resumed or accepted, and the batch is kept
-        let store = QueueStore::open(directory.path(), 1024);
+        let store = try_open_when_released(directory.path(), 1024);
         assert!(store.closed_reason().unwrap().contains("paid for"), "{:?}", store.closed_reason());
         assert!(store.resumable().is_empty() && store.save_command(&pointer_write(2, None)).is_err());
         assert!(directory.path().join("batches").join("batch.record").exists());

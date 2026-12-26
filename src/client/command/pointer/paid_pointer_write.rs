@@ -209,6 +209,7 @@ impl PaidPointerWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::write_queue::queue_store::tests::open_when_released;
     use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
     use evmlib::wallet::journal::PaymentStatus;
     use crate::client::write_queue::payment_batcher::SharedPayment;
@@ -239,12 +240,12 @@ mod tests {
     #[test]
     fn test_pointer_is_paid_for_once_if_killed_at_any_step() {
         let pay = async |directory: &std::path::Path, chain: &Arc<CrashingChain>| {
-            let write = quoted_write(&Arc::new(QueueStore::open(directory, 1024)));
+            let write = quoted_write(&Arc::new(open_when_released(directory, 1024)));
             write.pay(&CommandContext::detached(), chain).await.unwrap();
             chain.reached("paid");
         };
         kill_at_each_step("client::command::pointer::paid_pointer_write::tests::test_pointer_is_paid_for_once_if_killed_at_any_step", pay, async |directory, chain, step| {
-            let store = Arc::new(QueueStore::open(directory, 1024));
+            let store = Arc::new(open_when_released(directory, 1024));
             let command = store.resumable().pop().unwrap();
             let saved = saved_pointer(&store);
             let write = PaidPointerWrite::resume(command, saved, store.clone());
@@ -265,7 +266,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_saved_write_holds_the_signed_record_but_not_the_key() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&CommandContext::detached(), &Arc::new(FakeChain::new(vec![], vec![confirmed(30)]))).await.unwrap();
 
@@ -289,7 +290,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_unclear_payment_is_saved_and_followed_up() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         let chain = Arc::new(FakeChain::new(vec![Err("connection reset")], vec![confirmed(30)]));
 
@@ -331,7 +332,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_used_nonce_is_followed_up_until_the_outcome_is_final() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         // the payment took a nonce that was already used: not known to be unpaid until that is final
         let chain = Arc::new(FakeChain::new(
@@ -349,7 +350,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_payment_that_another_write_found_reverted_is_not_repeated() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         let chain = Arc::new(FakeChain::new(vec![Err("connection reset")], vec![]));
         let ctx = CommandContext::detached();
@@ -370,7 +371,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_payment_too_old_to_send_is_not_waited_for() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         let plan = plan(pointer().state_id(), SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60));
         // signed by an earlier run, which stopped before sending it
@@ -388,7 +389,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_pointer_that_can_never_be_stored_is_not_kept() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         write.pay(&CommandContext::detached(), &Arc::new(FakeChain::new(vec![], vec![confirmed(30)]))).await.unwrap();
         assert!(write.may_be_paid());
@@ -401,7 +402,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_refused_payment_starts_over_and_is_not_kept() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(QueueStore::open(directory.path(), 1024));
+        let store = Arc::new(open_when_released(directory.path(), 1024));
         let write = quoted_write(&store);
         let chain = Arc::new(FakeChain { prepare_error: Some("no funds".to_string()), ..Default::default() });
 

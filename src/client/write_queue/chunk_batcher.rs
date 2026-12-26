@@ -25,7 +25,7 @@ const BATCH_LINGER: Duration = Duration::from_millis(250);
 
 /// How many batches upload at once. Payments still take turns on the wallet, but one batch
 /// can pay while another stores, and chunks keep gathering for the next batch meanwhile.
-const MAX_BATCHES_IN_FLIGHT: usize = 2;
+pub const MAX_BATCHES_IN_FLIGHT: usize = 2;
 
 /// How many more times a batch is tried when it has paid for chunks that are not stored yet. If it
 /// is not known whether the payment was made, [`FollowUps`] applies instead.

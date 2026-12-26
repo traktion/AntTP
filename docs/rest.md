@@ -144,7 +144,7 @@ An upload has chunks in several batches at once, so some can be storing while ot
 
 The command list keeps unfinished commands until they finish. Once it holds more than 128 times `--command-buffer-size` commands, those that finished longest ago are dropped.
 
-Writes that are ready to be paid for at about the same time share one transaction, whether they are chunks or pointers. A payment is made once no other write has joined it for 2 seconds, or 5 seconds after the first one did, or as soon as it has 64 records.
+Writes that are ready to be paid for at about the same time share one transaction, whether they are chunks or pointers. A payment is made once no other write has joined it for 2 seconds, or 5 seconds after the first one did, or as soon as it has 64 records (or twice `--chunk-batch-size`, if that is less). With `--command-threads 1` it is made at once, as no other write could join it.
 
 Network writes are saved to disk (`--queue-directory`) before they are accepted, and deleted once they finish. Payments are saved before they are sent, so a retry follows up the same payment rather than paying again. A write that was paid for, or may have been, but could not be stored is listed as `FAILED` and kept on disk, to be tried again at the next start.
 

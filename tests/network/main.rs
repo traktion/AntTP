@@ -419,10 +419,10 @@ async fn payments_of(api: &Api, response: &Value) -> Vec<Vec<String>> {
     payments
 }
 
-/// The chunk and pointer of a PNR zone are paid for together.
+/// The chunk and pointers of a PNR zone are paid for together.
 #[tokio::test]
 #[ignore = "needs a devnet: run devnet/test.sh"]
-async fn update_pnr_with_one_payment() {
+async fn create_and_update_pnr_with_one_payment_each() {
     let api = api();
     let name = unique_name("one-payment");
     let zone = |address: &str| json!({ "name": name, "records": { "": { "address": address, "record_type": "A", "ttl": 60 } } });
@@ -430,7 +430,8 @@ async fn update_pnr_with_one_payment() {
     wait_for_commands(&api).await;
     let payments = payments_of(&api, &created).await;
     assert_eq!(payments.len(), 3, "expected a chunk and 2 pointers: {:?}", payments);
-    assert_eq!(payments[0], payments[1], "the chunk and personal pointer must share a payment");
+    assert_eq!(payments[0].len(), 1, "{:?}", payments);
+    assert!(payments.iter().all(|payment| *payment == payments[0]), "must take one transaction: {:?}", payments);
 
     let updated = send_json(api.put(&format!("http://v1.rest.api/pnr/{}", name)).json(&zone(TARGET_B)), 200).await;
     wait_for_commands(&api).await;

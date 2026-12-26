@@ -33,7 +33,7 @@ pub enum Stage {
     Offline,
     /// Waiting for its turn in its queue.
     Queued,
-    /// Waiting at the front of its queue for the commands in `blocked_by`.
+    /// Waiting for the commands in `blocked_by`. A running command can be blocked too.
     Blocked,
     /// Running, with no more detail.
     Executing,
@@ -214,6 +214,7 @@ impl CommandDetails {
     }
 
     pub fn set_stage(&mut self, stage: Stage) {
+        self.blocked_by.clear();
         self.stage = Some(stage);
     }
 

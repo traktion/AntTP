@@ -108,9 +108,9 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 128)]
     pub command_buffer_size: usize,
 
-    /// Number of lanes running network write commands. Writes to the same pointer or chunk
-    /// always share a lane and keep their order; with more than one lane, one is kept for
-    /// whole uploads. 1 runs every command one at a time.
+    /// Number of lanes running network write commands. Writes to the same pointer keep
+    /// their order, and up to 16 writes to different pointers run at once on each lane; with more
+    /// than one lane, one is kept for whole uploads. 1 runs every command one at a time.
     #[arg(long, default_value_t = 4)]
     pub command_threads: usize,
 

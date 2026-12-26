@@ -9,6 +9,7 @@ use log::{debug, info, warn};
 use crate::client::command::CommandContext;
 use crate::client::command::command_details::Stage;
 use crate::client::command::error::CommandError;
+use crate::client::command::pointer::resume_pointer_command::{check_recipient, is_stored};
 use crate::client::write_queue::payment_batcher;
 use crate::client::write_queue::payment_journal::{FollowUps, quotes_are_fresh, PaymentChain, PaymentError};
 use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
@@ -22,6 +23,9 @@ use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, Que
 ///
 /// A retry carries on from the step that failed: once a payment is signed, the same record is
 /// stored with that payment, without signing or paying again.
+///
+/// A transfer to another pointer waits for that recipient twice: it is paid for once the recipient is
+/// being paid for, so they can share a payment, and stored once the recipient is on the network.
 pub struct PaidPointerWrite {
     queue_store: Arc<QueueStore>,
     /// Identifies the command on disk. Its write is replaced by `pointer` when saved.
@@ -83,6 +87,10 @@ impl PaidPointerWrite {
             ctx.stage(Stage::Quoting);
             let record = sign().await?;
             let plan = client.prepare_pointer_payment(&record).await.map_err(CommandError::before_payment)?;
+            if let Some(recipient) = record.transferred_to() && !ctx.wait_until_paying(&recipient).await {
+                // no write is creating the recipient, so it must exist
+                check_recipient(client, &record.address(), &recipient).await?;
+            }
             let mut pointer = self.pointer.lock().unwrap();
             pointer.record = record.to_bytes();
             pointer.payment = Some(PointerPayment { plan, proof: None });
@@ -104,16 +112,29 @@ impl PaidPointerWrite {
         let record = self.pointer.lock().unwrap().record.clone();
         let record = Pointer::from_bytes(&record)
             .map_err(|e| CommandError::Unrecoverable(format!("cannot read signed pointer: {}", e)))?;
+        if let Some(recipient) = record.transferred_to() {
+            ctx.wait_for_earlier(&recipient).await;
+        }
         ctx.stage(Stage::Storing);
-        client.pointer_put_paid(&record, proof).await.map_err(|error| {
-            let error = Self::store_error(error);
-            if matches!(error, CommandError::Unrecoverable(_)) {
-                self.abandon();
-            }
-            error
-        })?;
+        let stored = match Self::check_transfer(client, &record).await {
+            Ok(()) => client.pointer_put_paid(&record, proof).await.map(|_| ()).map_err(Self::store_error),
+            Err(error) => Err(error),
+        };
+        if matches!(stored, Err(CommandError::Unrecoverable(_))) {
+            self.abandon();
+        }
+        stored?;
         debug!("pointer [{}] stored", hex::encode(record.address()));
         Ok(())
+    }
+
+    /// Checks that a transfer that is paid for can still be made, as it can't be taken back.
+    async fn check_transfer(client: &Client, record: &Pointer) -> Result<(), CommandError> {
+        let Some(recipient) = record.transferred_to() else { return Ok(()) };
+        check_recipient(client, &record.address(), &recipient).await?;
+        // If an earlier attempt stored it on some peers, it is stored again. Not every peer has to
+        // answer, as they all did before it was paid for.
+        is_stored(client, PointerAction::Finalize, record, false).await.map(|_| ())
     }
 
     /// Pays for the quoted record, and keeps following the payment up until its outcome is known.

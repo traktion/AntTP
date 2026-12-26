@@ -42,12 +42,6 @@ pub trait Command: Send {
         CommandLane::Keyed(self.action_hash())
     }
 
-    /// Keys of other lanes this command depends on: it waits until every command sent
-    /// before it with one of these keys has finished.
-    fn depends_on(&self) -> Vec<Vec<u8>> {
-        vec![]
-    }
-
     /// Saves the command to disk before it is queued, so it is not lost if AntTP stops. Called on
     /// the blocking pool; by default, nothing is saved.
     fn save(&self) -> io::Result<()> {

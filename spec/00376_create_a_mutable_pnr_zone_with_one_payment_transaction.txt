@@ -24,8 +24,10 @@ A devnet accepts a final pointer that was signed and paid for before the pointer
 
 ## Amendments
 
-- Given a transfer to a pointer whose write is not in this AntTP's own queue, or which points to another pointer, then it is signed and paid for as before, once the recipient exists
-- Given a transfer that was paid for or queued before a restart, when it is resumed, then it waits for the writes to its recipient to finish first, as before
+- Given a transfer to a pointer that no earlier command of this AntTP is writing, then it is only paid for if the recipient exists
+- Given a transfer to a pointer that an earlier command is writing, when the transfer is quoted, then it is only paid for once that command is paying too. If that command fails first, then the transfer isn't paid for
+- Given a transfer that was queued before a restart, when it is resumed, then the same applies
+- Given a transfer that is paid for, when a lookup fails or its recipient isn't found, then the payment is kept. It is only given up if the pointer was made final, if the recipient leads back to it, or once the proof of payment has expired
 - Given writes to different pointers on the same lane, then up to 16 of them run at the same time
 - Given `--command-threads 1`, then every command still runs one at a time, so a zone takes three transactions
 - Given a write is repeated while the first is queued, then it is still skipped, even if writes to other pointers finish in between
@@ -33,3 +35,4 @@ A devnet accepts a final pointer that was signed and paid for before the pointer
 - Given the public pointer is paid for, when the write to its recipient is still being paid for or stored, then it waits for as long as that takes
 - Given a transfer that is about to be stored, when its recipient leads back to it, then it is refused, and the payment is lost
 - Given a write to the recipient failed earlier and is only kept to be tried at the next start, then a transfer to it is not paid for early
+- Given the wallet can pay for the transfer but not for its recipient, then the transfer may be paid for alone. This is accepted, as both cost about the same

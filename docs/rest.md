@@ -128,7 +128,7 @@ Each command shows:
 |---|---|---|
 | `WAITING` | `OFFLINE` | Restored from disk and waiting for a network connection |
 | `WAITING` | `QUEUED` | Waiting for its turn in its queue |
-| `WAITING` | `BLOCKED` | Waiting for the commands in `blocked_by`, e.g. earlier writes to the same pointer |
+| `WAITING` | `BLOCKED` | Waiting for the commands in `blocked_by`, e.g. earlier writes to the same pointer. A `RUNNING` command shows this too, if it is paid for and waits for the pointer it leads to |
 | `RUNNING` | `EXECUTING` | Running, with no more detail (e.g. a pointer lookup) |
 | `RUNNING` | `BATCHING` | Chunks are waiting to join a batch |
 | `RUNNING` | `QUOTING` | Getting prices |

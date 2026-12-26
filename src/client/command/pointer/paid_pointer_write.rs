@@ -4,11 +4,12 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use ant_core::data::client::batch::paid_proof_has_expired;
-use ant_core::data::{Client, Error, Pointer, PointerTargetKind, XorName};
+use ant_core::data::{Client, Error, Pointer};
 use log::{debug, info, warn};
 use crate::client::command::CommandContext;
 use crate::client::command::command_details::Stage;
 use crate::client::command::error::CommandError;
+use crate::client::command::pointer::resume_pointer_command::{check_recipient, is_stored};
 use crate::client::write_queue::payment_batcher;
 use crate::client::write_queue::payment_journal::{FollowUps, quotes_are_fresh, PaymentChain, PaymentError};
 use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, QueueStore, SavedCommand, SavedPointer, SavedWrite};
@@ -22,6 +23,9 @@ use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, Que
 ///
 /// A retry carries on from the step that failed: once a payment is signed, the same record is
 /// stored with that payment, without signing or paying again.
+///
+/// A transfer to another pointer waits for that recipient twice: it is paid for once the recipient is
+/// being paid for, so they can share a payment, and stored once the recipient is on the network.
 pub struct PaidPointerWrite {
     queue_store: Arc<QueueStore>,
     /// Identifies the command on disk. Its write is replaced by `pointer` when saved.
@@ -78,23 +82,15 @@ impl PaidPointerWrite {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Pointer, CommandError>>,
     {
-        self.put_checked(ctx, client, sign, |_| async { Ok(()) }).await
-    }
-
-    /// As [`Self::put`], but calls `check` with the record once it is paid for, just before it is
-    /// stored. If the check fails with an unrecoverable error, the payment is given up.
-    pub async fn put_checked<F, Fut, C, CheckFut>(&self, ctx: &CommandContext, client: &Client, sign: F, check: C) -> Result<(), CommandError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Pointer, CommandError>>,
-        C: FnOnce(Pointer) -> CheckFut,
-        CheckFut: Future<Output = Result<(), CommandError>>,
-    {
         if self.payment().is_none() {
             // nothing is paid yet, so transient failures are retried
             ctx.stage(Stage::Quoting);
             let record = sign().await?;
             let plan = client.prepare_pointer_payment(&record).await.map_err(CommandError::before_payment)?;
+            if let Some(recipient) = record.transferred_to() && !ctx.wait_until_paying(&recipient).await {
+                // no write is creating the recipient, so it must exist
+                check_recipient(client, &record.address(), &recipient).await?;
+            }
             let mut pointer = self.pointer.lock().unwrap();
             pointer.record = record.to_bytes();
             pointer.payment = Some(PointerPayment { plan, proof: None });
@@ -116,8 +112,11 @@ impl PaidPointerWrite {
         let record = self.pointer.lock().unwrap().record.clone();
         let record = Pointer::from_bytes(&record)
             .map_err(|e| CommandError::Unrecoverable(format!("cannot read signed pointer: {}", e)))?;
+        if let Some(recipient) = record.transferred_to() {
+            ctx.wait_for_earlier(&recipient).await;
+        }
         ctx.stage(Stage::Storing);
-        let stored = match check(record.clone()).await {
+        let stored = match Self::check_transfer(client, &record).await {
             Ok(()) => client.pointer_put_paid(&record, proof).await.map(|_| ()).map_err(Self::store_error),
             Err(error) => Err(error),
         };
@@ -127,6 +126,15 @@ impl PaidPointerWrite {
         stored?;
         debug!("pointer [{}] stored", hex::encode(record.address()));
         Ok(())
+    }
+
+    /// Checks that a transfer that is paid for can still be made, as it can't be taken back.
+    async fn check_transfer(client: &Client, record: &Pointer) -> Result<(), CommandError> {
+        let Some(recipient) = record.transferred_to() else { return Ok(()) };
+        check_recipient(client, &record.address(), &recipient).await?;
+        // If an earlier attempt stored it on some peers, it is stored again. Not every peer has to
+        // answer, as they all did before it was paid for.
+        is_stored(client, PointerAction::Finalize, record, false).await.map(|_| ())
     }
 
     /// Pays for the quoted record, and keeps following the payment up until its outcome is known.
@@ -190,12 +198,6 @@ impl PaidPointerWrite {
         Ok(proof)
     }
 
-    /// Whether this AntTP has a write queued that points the pointer at `address` to content, rather
-    /// than to another pointer.
-    pub fn is_content_pointer_queued(&self, address: &XorName) -> bool {
-        self.queue_store.pointer(address).is_some_and(|pointer| pointer.target().kind() != Some(PointerTargetKind::Pointer))
-    }
-
     fn payment(&self) -> Option<PointerPayment> {
         self.pointer.lock().unwrap().payment.clone()
     }
@@ -229,7 +231,7 @@ impl PaidPointerWrite {
 mod tests {
     use super::*;
     use crate::client::write_queue::queue_store::tests::open_when_released;
-    use ant_core::data::{ml_dsa_65, PointerTarget};
+    use ant_core::data::{ml_dsa_65, PointerTarget, PointerTargetKind};
     use evmlib::wallet::journal::PaymentStatus;
     use crate::client::write_queue::payment_batcher::SharedPayment;
     use crate::client::write_queue::queue_store::{PaidWrite, SavedPayment};
@@ -430,22 +432,6 @@ mod tests {
         assert!(write.payment().is_none());
         write.finished(Some(&error));
         assert!(store.commands().is_empty());
-    }
-
-    #[test]
-    fn test_only_queued_pointers_to_content_count_as_recipients() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(open_when_released(directory.path(), 1024));
-        let write = PaidPointerWrite::new(1, PointerAction::Create, &pointer(), store.clone());
-        assert!(!write.is_content_pointer_queued(&pointer().address()));
-        write.save().unwrap();
-        assert!(write.is_content_pointer_queued(&pointer().address()));
-
-        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[2; 32]);
-        let to_pointer = Pointer::create(&secret_key, &owner, PointerTarget::new(PointerTargetKind::Pointer, [3; 32])).unwrap();
-        let write = PaidPointerWrite::new(2, PointerAction::Create, &to_pointer, store);
-        write.save().unwrap();
-        assert!(!write.is_content_pointer_queued(&to_pointer.address()), "could lead back to the pointer handed over");
     }
 
     #[test]

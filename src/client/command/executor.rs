@@ -39,7 +39,7 @@ struct QueuedCommand {
 }
 
 /// Tracks the commands sent but not yet finished for each key, by sequence number, so a command
-/// can wait for those it depends on.
+/// can wait for earlier ones.
 #[derive(Debug, Default)]
 pub(crate) struct PendingKeys {
     pending: std::sync::Mutex<HashMap<Vec<u8>, BTreeMap<u64, u128>>>,
@@ -138,26 +138,25 @@ impl PendingKeys {
         self.pending.lock().unwrap().contains_key(key)
     }
 
-    /// The IDs of the commands with one of `keys` that were sent before `sequence` and are pending.
-    pub(crate) fn earlier(&self, keys: &[Vec<u8>], sequence: u64) -> Vec<u128> {
+    /// The IDs of the commands with `key` that were sent before `sequence` and are pending.
+    pub(crate) fn earlier(&self, key: &[u8], sequence: u64) -> Vec<u128> {
         let pending = self.pending.lock().unwrap();
-        keys.iter()
-            .filter_map(|key| pending.get(key))
+        pending.get(key).into_iter()
             .flat_map(|commands| commands.range(..sequence).map(|(_, command_id)| *command_id))
             .collect()
     }
 
-    /// Waits until no command with one of `keys` that was sent before `sequence` is pending,
+    /// Waits until no command with `key` that was sent before `sequence` is pending,
     /// showing the command as blocked by them meanwhile. Only earlier commands are waited for, and
     /// every command finishes in the end (following up an unclear payment has its own time limit),
     /// so this cannot deadlock.
-    pub(crate) async fn wait_for_earlier(&self, keys: &[Vec<u8>], sequence: u64, registry: &CommandRegistry, command_id: u128) {
+    pub(crate) async fn wait_for_earlier(&self, key: &[u8], sequence: u64, registry: &CommandRegistry, command_id: u128) {
         let mut shown = vec![];
         loop {
             let finished = self.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            let earlier = self.earlier(keys, sequence);
+            let earlier = self.earlier(key, sequence);
             if earlier.is_empty() {
                 return;
             }
@@ -306,7 +305,6 @@ impl Executor {
                 Self::finish(command, Ok(())).await.ok();
                 unfinished.finish(ABORTED, None);
             } else {
-                pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
 
                 registry.set_state(command_id, RUNNING);
                 let ctx = CommandContext::new(registry.clone(), command_id).with_earlier(pending_keys.clone(), sequence);
@@ -343,14 +341,13 @@ impl Executor {
                 let (_permit, pending) = (permit, pending);
                 let command_id = command.id();
                 let key = pending.as_ref().map(|pending| pending.key.clone()).unwrap_or_default();
-                pending_keys.wait_for_earlier(std::slice::from_ref(&key), sequence, &registry, command_id).await;
+                pending_keys.wait_for_earlier(&key, sequence, &registry, command_id).await;
                 let action_hash = command.action_hash();
                 if last_hashes.lock().unwrap().get(&key) == Some(&action_hash) {
                     Self::finish(command, Ok(())).await.ok();
                     unfinished.finish(ABORTED, None);
                     return;
                 }
-                pending_keys.wait_for_earlier(&command.depends_on(), sequence, &registry, command_id).await;
 
                 registry.set_state(command_id, RUNNING);
                 let ctx = CommandContext::new(registry.clone(), command_id).with_earlier(pending_keys.clone(), sequence);
@@ -458,7 +455,8 @@ mod tests {
         action_hash: Vec<u8>,
         results: Arc<Mutex<Vec<Result<(), CommandError>>>>,
         lane: Option<CommandLane>,
-        depends_on: Vec<Vec<u8>>,
+        // when set, execute first waits for the earlier commands with this key
+        waits_for: Option<u8>,
         // when set, execute waits for a permit, so a test can hold the command running
         gate: Option<Arc<Semaphore>>,
         // ids of executed commands, in the order they started
@@ -477,7 +475,7 @@ mod tests {
                 action_hash,
                 results: Arc::new(Mutex::new(results)),
                 lane: None,
-                depends_on: vec![],
+                waits_for: None,
                 gate: None,
                 started: Arc::new(std::sync::Mutex::new(vec![])),
                 finished: Arc::new(std::sync::Mutex::new(vec![])),
@@ -517,15 +515,19 @@ mod tests {
             self
         }
 
-        fn depending_on(mut self, key: u8) -> Self {
-            self.depends_on = vec![vec![key]];
+        fn waiting_for(mut self, key: u8) -> Self {
+            self.waits_for = Some(key);
             self
         }
     }
 
     #[async_trait]
     impl Command for MockCommand {
-        async fn execute(&self, _: &CommandContext) -> Result<(), CommandError> {
+        async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
+            if let Some(key) = self.waits_for {
+                ctx.wait_for_earlier(&[key]).await;
+                ctx.stage(Stage::Executing);
+            }
             self.started.lock().unwrap().push(self.id);
             if let Some(gate) = &self.gate {
                 gate.acquire().await.unwrap().forget();
@@ -551,10 +553,6 @@ mod tests {
 
         fn lane(&self) -> CommandLane {
             self.lane.clone().unwrap_or(CommandLane::Keyed(self.action_hash.clone()))
-        }
-
-        fn depends_on(&self) -> Vec<Vec<u8>> {
-            self.depends_on.clone()
         }
 
         fn may_be_paid(&self) -> bool {
@@ -594,6 +592,11 @@ mod tests {
     async fn assert_stays_waiting(registry: &CommandRegistry, command_id: u128) {
         sleep(Duration::from_millis(300)).await;
         assert_eq!(registry.get(command_id).unwrap().state(), &CommandState::WAITING);
+    }
+
+    async fn assert_stays_blocked(registry: &CommandRegistry, command_id: u128) {
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(registry.get(command_id).unwrap().stage(), Some(Stage::Blocked));
     }
 
     /// Finds two keys that hash to different keyed lanes.
@@ -830,21 +833,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_running_command_can_wait_for_earlier_ones() {
+    async fn test_command_can_wait_until_an_earlier_one_is_paying() {
         let registry = Arc::new(CommandRegistry::new(1000));
         let keys = Arc::new(PendingKeys::default());
-        let key = |byte| CommandLane::Keyed(vec![byte]);
+        let started = Arc::new(std::sync::Mutex::new(vec![]));
+        let position = CommandQueuePosition { queue_type: QueueType::Keyed, lane: 1 };
+        registry.register(&MockCommand::keyed(1, 1, &started), position, false);
+        registry.set_state(1, RUNNING);
+        let earlier_ctx = CommandContext::new(registry.clone(), 1);
+        let earlier = keys.add(&CommandLane::Keyed(vec![1]), 1, 1);
         let ctx = CommandContext::new(registry.clone(), 2).with_earlier(keys.clone(), 2);
-        let earlier = keys.add(&key(1), 1, 1);
-        let _later = keys.add(&key(3), 3, 3);
-        assert!(ctx.is_earlier_pending(&[1]) && !ctx.is_earlier_pending(&[3]));
-        tokio::join!(ctx.wait_for_earlier(&[1]), async {
-            // longer than any retry
-            sleep(Duration::from_secs(60 * 60)).await;
+
+        // an unclear payment may turn out not to have been made
+        for stage in [Stage::Quoting, Stage::Retrying, Stage::CheckingPayment] {
+            earlier_ctx.stage(stage);
+            assert!(tokio::time::timeout(Duration::from_secs(60 * 60), ctx.wait_until_paying(&[1])).await.is_err(), "{:?}", stage);
+        }
+        for stage in [Stage::Paying, Stage::Storing] {
+            earlier_ctx.stage(stage);
+            assert!(ctx.wait_until_paying(&[1]).await);
+        }
+        // it fails before it pays
+        earlier_ctx.stage(Stage::Quoting);
+        let (is_paying, _) = tokio::join!(ctx.wait_until_paying(&[1]), async {
+            sleep(Duration::from_secs(60)).await;
             drop(earlier);
         });
-        assert!(!ctx.is_earlier_pending(&[1]));
-        ctx.wait_for_earlier(&[3]).await;
+        assert!(!is_paying);
+        // later ones don't count
+        let _later = keys.add(&CommandLane::Keyed(vec![3]), 3, 3);
+        assert!(!ctx.wait_until_paying(&[3]).await);
     }
 
     #[tokio::test]
@@ -927,9 +945,9 @@ mod tests {
 
         // e.g. the recipient pointer is created, then the owner pointer is transferred to it
         sender.send(Box::new(MockCommand::keyed(50, recipient, &started).gated(&gate))).await.unwrap();
-        sender.send(Box::new(MockCommand::keyed(51, owner, &started).depending_on(recipient))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(51, owner, &started).waiting_for(recipient))).await.unwrap();
         wait_for_state(&registry, 50, RUNNING).await;
-        assert_stays_waiting(&registry, 51).await;
+        assert_stays_blocked(&registry, 51).await;
         let blocked = registry.get(51).unwrap();
         assert_eq!((blocked.stage(), blocked.blocked_by()), (Some(Stage::Blocked), &[50][..]));
 
@@ -948,12 +966,12 @@ mod tests {
         let (recipient, owner) = keys_on_different_lanes(4);
 
         sender.send(Box::new(MockCommand::keyed(52, recipient, &started).gated(&gate))).await.unwrap();
-        sender.send(Box::new(MockCommand::keyed(53, owner, &started).depending_on(recipient))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(53, owner, &started).waiting_for(recipient))).await.unwrap();
         wait_for_state(&registry, 52, RUNNING).await;
 
         // e.g. the recipient's payment is followed up for over an hour
         sleep(Duration::from_secs(2 * 60 * 60)).await;
-        assert_stays_waiting(&registry, 53).await;
+        assert_stays_blocked(&registry, 53).await;
 
         gate.add_permits(1);
         wait_for_state(&registry, 53, COMPLETED).await;
@@ -969,8 +987,8 @@ mod tests {
         let (recipient, owner) = keys_on_different_lanes(4);
 
         sender.send(Box::new(MockCommand::keyed(54, recipient, &started).gated(&gate))).await.unwrap();
-        sender.send(Box::new(MockCommand::keyed(55, owner, &started).depending_on(recipient))).await.unwrap();
-        assert_stays_waiting(&registry, 55).await;
+        sender.send(Box::new(MockCommand::keyed(55, owner, &started).waiting_for(recipient))).await.unwrap();
+        assert_stays_blocked(&registry, 55).await;
 
         gate.close(); // the running command panics
         wait_for_state(&registry, 55, COMPLETED).await;
@@ -984,7 +1002,7 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let (recipient, owner) = keys_on_different_lanes(4);
 
-        sender.send(Box::new(MockCommand::keyed(60, owner, &started).depending_on(recipient))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(60, owner, &started).waiting_for(recipient))).await.unwrap();
         // sent after the dependent command, so not waited for
         sender.send(Box::new(MockCommand::keyed(61, recipient, &started).gated(&gate))).await.unwrap();
 
@@ -1173,7 +1191,7 @@ mod tests {
 
         sender.send(Box::new(MockCommand::keyed(1, recipient, &started).gated(&first_gate))).await.unwrap();
         sender.send(Box::new(MockCommand::keyed(2, recipient, &started).gated(&second_gate))).await.unwrap();
-        sender.send(Box::new(MockCommand::keyed(3, owner, &started).depending_on(recipient))).await.unwrap();
+        sender.send(Box::new(MockCommand::keyed(3, owner, &started).waiting_for(recipient))).await.unwrap();
         wait_for_stage(&registry, 3, Stage::Blocked).await;
         assert_eq!(registry.get(3).unwrap().blocked_by(), [1, 2]);
 

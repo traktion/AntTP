@@ -36,3 +36,5 @@ A devnet accepts a final pointer that was signed and paid for before the pointer
 - Given a transfer that is about to be stored, when its recipient leads back to it, then it is refused, and the payment is lost
 - Given a write to the recipient failed earlier and is only kept to be tried at the next start, then a transfer to it is not paid for early
 - Given the wallet can pay for the transfer but not for its recipient, then the transfer may be paid for alone. This is accepted, as both cost about the same
+- Given a transfer whose recipient leads back to it, even through pointers that can still change, or through too many pointers to resolve, then it is refused
+- Given the write to the recipient takes long to be paid for, then the check that the pointer isn't final is not repeated before the transfer is paid for, only before it is stored. This is accepted: AntTP is mainly a personal proxy, so a rival claim in that time is very unlikely

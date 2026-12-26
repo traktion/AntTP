@@ -1,7 +1,8 @@
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use actix_web::web::Data;
-use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerController, PointerFinality, XorName};
+use ant_core::data::{Client, Error, FinalityStatus, Pointer, PointerFinality, PointerTargetKind, XorName};
 use async_trait::async_trait;
 use log::info;
 use tokio::sync::Mutex;
@@ -11,6 +12,9 @@ use crate::client::command::{Command, CommandContext, CommandLane};
 use crate::client::command::command_details::CommandPayload;
 use crate::client::command::pointer::paid_pointer_write::PaidPointerWrite;
 use crate::client::write_queue::queue_store::{PointerAction, QueueStore, SavedCommand, SavedPointer};
+
+/// The most pointers that ant-core follows to resolve one, which it does not export.
+const MAX_POINTER_RESOLVE_DEPTH: usize = 16;
 
 /// Finishes a pointer write saved by an earlier run.
 ///
@@ -63,16 +67,30 @@ fn lookup_error(error: Error) -> CommandError {
 /// Checks that the pointer at `address` can be handed over to the one at `recipient`: it must be on
 /// the network, and must not lead back.
 pub(super) async fn check_recipient(client: &Client, address: &XorName, recipient: &XorName) -> Result<(), CommandError> {
-    recipient_outcome(address, recipient, client.pointer_controller(recipient).await)
+    check_chain(address, recipient, |at| async move { client.pointer_get(&at).await }).await
 }
 
-fn recipient_outcome(address: &XorName, recipient: &XorName, controller: Result<PointerController, Error>) -> Result<(), CommandError> {
-    let leads_back = recipient == address || controller.as_ref().is_ok_and(|controller| controller.transfers.contains(address));
-    if leads_back {
-        return Err(CommandError::Unrecoverable("the pointer would be handed over to itself".to_string()));
+/// Follows the pointers from `recipient` on, including those that can still change, as ant-core does
+/// when it signs a transfer. The transfer may be paid for, so a failed lookup doesn't give it up.
+async fn check_chain<F, Fut>(address: &XorName, recipient: &XorName, get: F) -> Result<(), CommandError>
+where
+    F: Fn(XorName) -> Fut,
+    Fut: Future<Output = Result<Option<Pointer>, Error>>,
+{
+    let mut at = *recipient;
+    // a reader starts at `address`, which takes up one hop
+    for _ in 1..MAX_POINTER_RESOLVE_DEPTH {
+        if at == *address {
+            return Err(CommandError::Unrecoverable("the pointer would lead back to itself".to_string()));
+        }
+        match get(at).await.map_err(|e| CommandError::Recoverable(e.to_string()))? {
+            Some(pointer) if pointer.target().kind() == Some(PointerTargetKind::Pointer) => at = pointer.target().address,
+            // it may still be replicating
+            None if at == *recipient => return Err(CommandError::Recoverable(format!("no pointer at [{}]", hex::encode(at)))),
+            _ => return Ok(()),
+        }
     }
-    // the recipient may still be replicating, and the transfer may be paid for, so don't give it up
-    controller.map(|_| ()).map_err(|e| CommandError::Recoverable(e.to_string()))
+    Err(CommandError::Unrecoverable("the pointer would lead through too many others to be resolved".to_string()))
 }
 
 /// Whether the network already holds `record`, or an error if it would not take it, or if it would
@@ -163,7 +181,7 @@ impl Command for ResumePointerCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, PointerTargetKind, FINAL_COUNTER};
+    use ant_core::data::{ml_dsa_65, FinalState, PointerTarget, FINAL_COUNTER};
     use clap::Parser;
     use crate::client::write_queue::payment_journal::tests::plan;
     use crate::client::write_queue::queue_store::{PointerPayment, SavedWrite};
@@ -230,22 +248,48 @@ mod tests {
         assert!(matches!(check_state(PointerAction::Update, &older, Some(&stored), &open(), false), Err(CommandError::Unrecoverable(_))));
     }
 
-    #[test]
-    fn test_recipient_must_exist_and_not_lead_back() {
-        let (address, recipient) = ([1; 32], [2; 32]);
-        let controller = |transfers| Ok(PointerController { pointer: [3; 32], transfers, frozen: false });
-        assert!(recipient_outcome(&address, &recipient, controller(vec![])).is_ok());
-        assert!(recipient_outcome(&address, &recipient, controller(vec![[3; 32]])).is_ok());
-        for (recipient, transfers) in [(recipient, vec![[3; 32], address]), (address, vec![])] {
-            assert!(matches!(recipient_outcome(&address, &recipient, controller(transfers)), Err(CommandError::Unrecoverable(_))));
-        }
-        assert!(matches!(recipient_outcome(&address, &address, Err(Error::NotFound(String::new()))), Err(CommandError::Unrecoverable(_))));
+    /// The outcome of handing pointer 1 over to pointer 2, where each of `links` is a pointer that
+    /// leads to another, or to a chunk if there is none. Only those in `finals` can't change any more.
+    async fn chain_outcome(links: &[(u8, Option<u8>)], finals: &[u8]) -> Result<(), CommandError> {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1; 32]);
+        check_chain(&[1; 32], &[2; 32], |at| {
+            let pointer = links.iter().find(|(from, _)| [*from; 32] == at).map(|(from, to)| {
+                let target = match to {
+                    Some(to) => PointerTarget::new(PointerTargetKind::Pointer, [*to; 32]),
+                    None => PointerTarget::new(PointerTargetKind::Chunk, [0; 32]),
+                };
+                Pointer::sign(&secret_key, &owner, if finals.contains(from) { FINAL_COUNTER } else { 0 }, target).unwrap()
+            });
+            async move { Ok(pointer) }
+        }).await
     }
 
-    #[test]
-    fn test_failed_lookup_does_not_give_up_a_payment() {
-        for error in [Error::NotFound, Error::Protocol, Error::PointerForked, Error::Network] {
-            let outcome = recipient_outcome(&[1; 32], &[2; 32], Err(error("no peer answered".to_string())));
+    #[tokio::test]
+    async fn test_recipient_must_exist_and_not_lead_back() {
+        assert!(chain_outcome(&[(2, None)], &[]).await.is_ok());
+        assert!(chain_outcome(&[(2, Some(3)), (3, None)], &[2]).await.is_ok());
+        // it may still be replicating
+        assert!(matches!(chain_outcome(&[], &[]).await, Err(CommandError::Recoverable(_))));
+        // whether or not the pointers on the way can still change
+        for finals in [&[][..], &[2], &[2, 3]] {
+            for links in [&[(2, Some(1))][..], &[(2, Some(3)), (3, Some(1))]] {
+                assert!(matches!(chain_outcome(links, finals).await, Err(CommandError::Unrecoverable(_))), "{:?} {:?}", links, finals);
+            }
+        }
+        assert!(matches!(check_chain(&[1; 32], &[1; 32], |_| async { Ok(None) }).await, Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[tokio::test]
+    async fn test_recipient_must_be_close_enough_to_resolve() {
+        let chain = |hops: usize| (0..hops as u8).map(|i| (i + 2, (i as usize + 1 < hops).then_some(i + 3))).collect::<Vec<_>>();
+        assert!(chain_outcome(&chain(MAX_POINTER_RESOLVE_DEPTH - 1), &[]).await.is_ok());
+        assert!(matches!(chain_outcome(&chain(MAX_POINTER_RESOLVE_DEPTH), &[]).await, Err(CommandError::Unrecoverable(_))));
+    }
+
+    #[tokio::test]
+    async fn test_failed_lookup_does_not_give_up_a_payment() {
+        for error in [Error::Protocol, Error::PointerForked, Error::Network] {
+            let outcome = check_chain(&[1; 32], &[2; 32], |_| async move { Err(error("no peer answered".to_string())) }).await;
             assert!(matches!(outcome, Err(CommandError::Recoverable(_))));
         }
         assert!(matches!(lookup_error(Error::Protocol("no peer answered".to_string())), CommandError::Recoverable(_)));

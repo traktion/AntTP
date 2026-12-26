@@ -1,0 +1,50 @@
+Chunk writes are gathered into batches which are paid for in one transaction, but every pointer write pays in a transaction of its own. Each transaction has a fixed gas cost and has to be confirmed, so writes that belong together, such as those of a PNR zone, cost more and take longer than they need to.
+
+The payment contract does not care what a payment is for, and ant-core quotes chunks and pointers with the same type of plan, so they can share a transaction. This was checked on a devnet, by paying for a chunk, a pointer and a final pointer at once, before any of them was stored. Gas used per transaction there:
+
+| Records | Gas used | If paid for separately |
+|---|---|---|
+| 1 | 74,773 | 74,773 |
+| 2 | 105,467 | 149,546 |
+| 3 | 136,161 | 224,319 |
+| 10 | 351,020 | 747,730 |
+
+The storage cost does not change.
+
+## Flow
+
+The same for every write:
+
+1. Sign the record, if it is a pointer, and get a quote.
+2. Hand the quote to the payment batcher.
+3. The batcher saves and sends one transaction for everything it has gathered.
+4. Each write builds its proof of payment and stores its record.
+
+## Acceptance criteria
+
+- Given a chunk write and a pointer write, when their quotes arrive close together, then both are paid for in one transaction
+- Given quotes are being gathered, when another arrives, then the wait restarts, at about 2 seconds
+- Given quotes keep arriving, when 5 seconds have passed since the first, then those gathered are paid for, and later ones join the next batch
+- Given a shared payment, when AntTP is killed at any step, then nothing is paid for twice after a restart. One saved record lists everything that a transaction pays for, and is saved before the transaction is sent
+- Given a shared payment reverts, then its writes fail as they do now, and can be sent again
+- Given a mutable PNR zone is updated, when its quotes arrive in time, then it takes one transaction instead of two
+- Given a mutable PNR zone is created, when its quotes arrive in time, then it takes two transactions instead of three
+
+## Notes
+
+- The format of the saved queue changes, so writes that are paid for but not stored should be left to finish before upgrading. This belongs in the release notes; there is no migration.
+- An unclear payment now affects every write that shares it, which makes #295 more important.
+
+
+## Amendments
+
+- Given 64 records or more are ready to be paid for, when the payment is gathered, then it is made at once, without waiting for more, so that large uploads are not slowed down
+- Given another payment is being made, when more writes are ready, then they can still join the next one until the wallet is free
+- Given a write is listed by the commands API, then its `batch_ids` are the payments it was part of. Pointers have them too, and writes that shared a transaction have the same one
+- Given a payment that can't be read at startup, then nothing is resumed or deleted, and network writes are refused, as any of them may be paid for
+- Given a payment for several writes can't be made, e.g. because the wallet can't cover all of them, when nothing was sent, then each is paid for on its own, so only those that can't be paid for fail
+- Given batches or payments that no write needs any more, when AntTP starts, then they are deleted. Batches were meant to be before, but were not
+- `--chunk-batch-size` no longer limits how much is paid for in a transaction, only how many chunks are quoted and stored together
+- Given `--command-threads 1`, when a write is ready to be paid for, then it is paid for at once, as nothing could join it
+- Given twice `--chunk-batch-size` is less than 64, when that many records are ready to be paid for, then the payment is made at once
+- Given chunk batches that can't be read, e.g. left by an older version, when AntTP starts and no queued write needs any chunks, then they are deleted, so that they don't stop later writes from being resumed

@@ -60,7 +60,7 @@ pub trait PaymentJournal: Send {
     fn quotes_are_fresh(&self) -> bool;
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PaymentError {
     /// Nothing was paid, and nothing will be: the journal holds no transaction.
     NotPaid { reason: String, retry: bool },
@@ -71,7 +71,9 @@ pub enum PaymentError {
 
 /// The parts of the wallet that a payment needs.
 #[async_trait]
-pub trait PaymentChain: Sync {
+pub trait PaymentChain: Send + Sync {
+    /// Held while a payment is made, as each transaction takes the wallet's next nonce.
+    async fn lock(&self) -> Box<dyn Send + '_>;
     async fn prepare(&self, request: &PaymentRequest) -> Result<SignedPayment, String>;
     async fn broadcast(&self, payment: &SignedPayment, request: &PaymentRequest) -> Result<(), String>;
     async fn observe(&self, payment: &SignedPayment, request: &PaymentRequest) -> Result<PaymentStatus, String>;
@@ -79,6 +81,10 @@ pub trait PaymentChain: Sync {
 
 #[async_trait]
 impl PaymentChain for Wallet {
+    async fn lock(&self) -> Box<dyn Send + '_> {
+        Box::new(Wallet::lock(self).await)
+    }
+
     async fn prepare(&self, request: &PaymentRequest) -> Result<SignedPayment, String> {
         self.prepare_payment(request).await
     }
@@ -99,7 +105,7 @@ impl PaymentChain for Wallet {
 /// only signed once the first is known to be impossible to mine.
 ///
 /// The caller must hold the wallet's lock, as the transaction takes the wallet's next nonce.
-pub async fn settle(chain: &impl PaymentChain, request: &PaymentRequest, journal: &mut impl PaymentJournal) -> Result<PaymentReceipt, PaymentError> {
+pub async fn settle(chain: &(impl PaymentChain + ?Sized), request: &PaymentRequest, journal: &mut impl PaymentJournal) -> Result<PaymentReceipt, PaymentError> {
     let (transaction, sent) = match journal.transaction() {
         Some(transaction) => {
             debug!("following up a payment signed earlier");
@@ -132,7 +138,7 @@ pub async fn settle(chain: &impl PaymentChain, request: &PaymentRequest, journal
     }
 }
 
-async fn sign(chain: &impl PaymentChain, request: &PaymentRequest, journal: &mut impl PaymentJournal) -> Result<SignedPayment, PaymentError> {
+async fn sign(chain: &(impl PaymentChain + ?Sized), request: &PaymentRequest, journal: &mut impl PaymentJournal) -> Result<SignedPayment, PaymentError> {
     let not_paid = |reason| PaymentError::NotPaid { reason, retry: false };
     if !journal.quotes_are_fresh() {
         return Err(PaymentError::NotPaid { reason: "quotes expired before paying".to_string(), retry: true });
@@ -148,7 +154,7 @@ async fn sign(chain: &impl PaymentChain, request: &PaymentRequest, journal: &mut
 
 /// Waits for the transaction to be settled one way or another, sending it again (the same
 /// transaction, so it cannot pay twice) if it is not known to have been sent.
-async fn follow_up(chain: &impl PaymentChain, request: &PaymentRequest, journal: &impl PaymentJournal,
+async fn follow_up(chain: &(impl PaymentChain + ?Sized), request: &PaymentRequest, journal: &impl PaymentJournal,
                    transaction: &SignedPayment, mut sent: bool) -> Result<PaymentStatus, String> {
     loop {
         match chain.observe(transaction, request).await? {
@@ -206,6 +212,8 @@ pub mod tests {
     pub struct FakeChain {
         pub prepared: Mutex<u8>,
         pub prepare_error: Option<String>,
+        /// The most quotes the wallet can pay for at once, if it is limited.
+        pub most_quotes: Option<usize>,
         pub broadcasts: Mutex<Vec<SignedPayment>>,
         pub broadcast_results: Mutex<VecDeque<Result<(), String>>>,
         pub statuses: Mutex<VecDeque<Result<PaymentStatus, String>>>,
@@ -263,7 +271,14 @@ pub mod tests {
 
     #[async_trait]
     impl PaymentChain for FakeChain {
-        async fn prepare(&self, _: &PaymentRequest) -> Result<SignedPayment, String> {
+        async fn lock(&self) -> Box<dyn Send + '_> {
+            Box::new(())
+        }
+
+        async fn prepare(&self, request: &PaymentRequest) -> Result<SignedPayment, String> {
+            if let (Some(most), PaymentRequest::Quotes(quotes)) = (self.most_quotes, request) && quotes.len() > most {
+                return Err("not enough tokens".to_string());
+            }
             if let Some(error) = &self.prepare_error {
                 return Err(error.clone());
             }
@@ -323,6 +338,10 @@ pub mod tests {
 
     #[async_trait]
     impl PaymentChain for CrashingChain {
+        async fn lock(&self) -> Box<dyn Send + '_> {
+            Box::new(())
+        }
+
         async fn prepare(&self, _: &PaymentRequest) -> Result<SignedPayment, String> {
             self.reached("signing");
             let mut signed = self.signed();
@@ -360,11 +379,11 @@ pub mod tests {
     ///
     /// `test` is the full name of the test calling this. It is run again in a process of its own for
     /// each step, where `pay` is called and killed. `resume` then has to finish the payment.
-    pub fn kill_at_each_step(test: &str, pay: impl AsyncFn(&std::path::Path, &CrashingChain), resume: impl AsyncFn(&std::path::Path, &CrashingChain, &str)) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    pub fn kill_at_each_step(test: &str, pay: impl AsyncFn(&std::path::Path, &std::sync::Arc<CrashingChain>), resume: impl AsyncFn(&std::path::Path, &std::sync::Arc<CrashingChain>, &str)) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         if let (Ok(step), Ok(directory)) = (std::env::var(CRASH_STEP), std::env::var(CRASH_DIRECTORY)) {
             let directory = std::path::PathBuf::from(directory);
-            runtime.block_on(pay(&directory, &CrashingChain::new(&directory, Some(step.clone()))));
+            runtime.block_on(pay(&directory, &std::sync::Arc::new(CrashingChain::new(&directory, Some(step.clone())))));
             panic!("did not crash at step [{}]", step);
         }
         for step in CRASH_STEPS {
@@ -377,7 +396,7 @@ pub mod tests {
             assert!(!output.status.success() && !text.contains("panicked"), "not killed at step [{}]: {}", step, text);
             assert_eq!(String::from_utf8_lossy(&output.stdout).matches("running 1 test").count(), 1, "wrong test name");
 
-            let chain = CrashingChain::new(directory.path(), None);
+            let chain = std::sync::Arc::new(CrashingChain::new(directory.path(), None));
             runtime.block_on(resume(directory.path(), &chain, step));
             assert_eq!(chain.sent().len(), 1, "must be paid exactly once after a crash at step [{}]", step);
             // a transaction that was signed but not saved is lost, which is safe as it was not sent

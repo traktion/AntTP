@@ -56,6 +56,7 @@ use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
 use crate::client::client_harness::{check_devnet, ClientHarness};
+use crate::client::write_queue::payment_batcher::full_payment;
 use crate::client::write_queue::queue_store::QueueStore;
 use client::command::executor::Executor;
 use client::command::resume::{saved_commands, wait_until_ready};
@@ -265,6 +266,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         QueueStore::closed("uploads are disabled")
     } else {
         QueueStore::open(&ant_tp_config.queue_directory, ant_tp_config.queue_size.saturating_mul(1024 * 1024))
+            .with_full_payment(full_payment(ant_tp_config.command_threads, ant_tp_config.chunk_batch_size))
     });
     if !ant_tp_config.uploads_disabled && let Some(reason) = queue_store.closed_reason() {
         log::error!("Cannot use the queue directory [{}], so network writes will be refused: {}. Set another one with --queue-directory",

@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use crate::client::command::error::CommandError;
 use crate::client::write_queue::payment_batcher::{Gathering, SharedPayment};
+use crate::client::write_queue::payment_journal::PaymentError;
 use crate::client::write_queue::unfinished_batches::UnfinishedBatches;
 
 const CHUNKS: &str = "chunks";
@@ -171,8 +172,8 @@ pub struct QueueStore {
     /// Payments that writes have yet to save their proof of, with the IDs of those writes.
     payments: Mutex<Vec<(Arc<SharedPayment>, HashSet<String>)>>,
     pub gathering: Gathering,
-    /// Whether there are payments that cannot be read, so any unfinished write may be paid for.
-    payments_unreadable: bool,
+    /// Why payments that were signed can never be made, for writes that have yet to be told.
+    failed_payments: Mutex<HashMap<String, PaymentError>>,
     /// Chunk batches that may have paid for chunks that are not stored yet.
     pub unfinished: UnfinishedBatches,
     /// Whether there are batches that cannot be read, and so chunks that may be paid for unknown to us.
@@ -212,7 +213,7 @@ impl QueueStore {
             pointers: Default::default(),
             payments: Default::default(),
             gathering: Default::default(),
-            payments_unreadable: false,
+            failed_payments: Default::default(),
             unfinished: Default::default(),
             batches_unreadable: false,
             given_up: Default::default(),
@@ -252,6 +253,11 @@ impl QueueStore {
 
     /// Reads what an earlier run left, and deletes what nothing needs any more.
     fn load(&mut self) -> io::Result<()> {
+        let (payments, payments_unreadable) = self.records::<SavedPayment>(PAYMENTS);
+        if payments_unreadable {
+            // any write may be paid for, so nothing may be deleted, resumed or paid for
+            return Err(io::Error::other(format!("cannot read what queued writes have paid for, in [{}]", self.directory.join(PAYMENTS).display())));
+        }
         let saved_chunks = self.saved_chunks()?;
         for kind in KINDS {
             self.remove_temporary_files(kind);
@@ -283,7 +289,7 @@ impl QueueStore {
         }
 
         let (batches, batches_unreadable) = self.records::<SavedBatch>(BATCHES);
-        self.load_payments(&commands, &batches, commands_unreadable || batches_unreadable);
+        self.load_payments(payments, &commands, &batches, commands_unreadable || batches_unreadable);
         for (id, batch) in batches {
             let has_payment = self.payment(&id).is_some();
             let is_needed = |address: &XorName| commands_unreadable || held.by_address.contains_key(address);
@@ -303,16 +309,14 @@ impl QueueStore {
         Ok(())
     }
 
-    /// Reads the payments that writes have yet to save their proof of, and deletes the others. All
+    /// Keeps the payments that writes have yet to save their proof of, and deletes the others. All
     /// are kept if `keep_all` is set, as the writes they are for may not be known.
-    fn load_payments(&mut self, commands: &[SavedCommand], batches: &[(String, SavedBatch)], keep_all: bool) {
+    fn load_payments(&mut self, payments: Vec<(String, SavedPayment)>, commands: &[SavedCommand], batches: &[(String, SavedBatch)], keep_all: bool) {
         let mut unproven: HashSet<&str> = batches.iter()
             .filter(|(_, batch)| batch.state.pending_payment.is_some()).map(|(id, _)| id.as_str()).collect();
         unproven.extend(commands.iter()
             .filter(|command| matches!(&command.write, SavedWrite::Pointer(SavedPointer { payment: Some(payment), .. }) if payment.proof.is_none()))
             .map(|command| command.id.as_str()));
-        let (payments, unreadable) = self.records::<SavedPayment>(PAYMENTS);
-        self.payments_unreadable = unreadable;
         for (id, SavedPayment { writes, transaction }) in payments {
             let owners: HashSet<String> = writes.iter().map(|write| write.owner.clone())
                 .filter(|owner| keep_all || unproven.contains(owner.as_str())).collect();
@@ -344,9 +348,20 @@ impl QueueStore {
         self.payments.lock().unwrap().retain(|(payment, _)| payment.id != id);
     }
 
+    /// Keeps why a payment failed for each of its writes, as only one of them follows it up.
+    pub fn fail_payment(&self, payment: &SharedPayment, error: &PaymentError) {
+        self.failed_payments.lock().unwrap().extend(payment.writes.iter().map(|write| (write.owner.clone(), error.clone())));
+    }
+
+    /// Why the payment of the write `owner` failed, if it has not been told yet.
+    pub fn take_failed_payment(&self, owner: &str) -> Option<PaymentError> {
+        self.failed_payments.lock().unwrap().remove(owner)
+    }
+
     /// Tells that the write `owner` has saved its proof of payment, or has no more use for one. The
     /// payment is deleted once no write needs it.
     pub fn release_payment(&self, owner: &str) {
+        self.failed_payments.lock().unwrap().remove(owner);
         let finished: Vec<_> = self.payments.lock().unwrap()
             .extract_if(.., |(_, owners)| owners.remove(owner) && owners.is_empty()).collect();
         for (payment, _) in finished {
@@ -358,11 +373,6 @@ impl QueueStore {
     /// are left on disk.
     pub fn resumable(&self) -> Vec<SavedCommand> {
         let mut commands = self.commands();
-        if self.payments_unreadable && !commands.is_empty() {
-            error!("Cannot read what some queued writes have paid for, so [{}] writes are not resumed, as that could pay twice. They are kept in [{}]",
-                commands.len(), self.directory.display());
-            return vec![];
-        }
         if self.batches_unreadable {
             let before = commands.len();
             commands.retain(|command| matches!(command.write, SavedWrite::Pointer(_)));

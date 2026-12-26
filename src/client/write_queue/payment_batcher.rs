@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ant_core::data::client::batch::ChunkPaymentPlan;
@@ -18,8 +19,8 @@ const MAX_PAYMENT_WAIT: Duration = Duration::from_secs(5);
 /// A payment for this many records is made without waiting for more, as little gas is left to save.
 const FULL_PAYMENT: usize = 64;
 
-/// The most quotes the payment contract takes in one transaction.
-const MAX_QUOTES: usize = 256;
+/// The most transfers the payment contract takes in one transaction.
+const MAX_TRANSFERS: usize = 256;
 
 /// A payment that was made for a write.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +63,16 @@ pub struct Gathering(Mutex<Option<mpsc::UnboundedSender<Request>>>);
 /// call [`QueueStore::release_payment`] once it has saved its proof of payment.
 pub async fn pay(store: &Arc<QueueStore>, chain: &Arc<impl PaymentChain + 'static>, owner: &str, plans: &[ChunkPaymentPlan]) -> Result<Paid, PaymentError> {
     if let Some(payment) = store.payment(owner) {
-        return payment.follow_up(store, chain.as_ref()).await;
+        let outcome = payment.follow_up(store, chain.as_ref()).await;
+        if matches!(outcome, Err(PaymentError::NotPaid { .. })) {
+            // this write has been told
+            store.take_failed_payment(owner);
+        }
+        return outcome;
+    }
+    if let Some(error) = store.take_failed_payment(owner) {
+        // another write that shared the payment followed it up
+        return Err(error);
     }
     let (reply, outcome) = oneshot::channel();
     let write = PaidWrite { owner: owner.to_string(), plans: plans.to_vec() };
@@ -108,19 +118,38 @@ async fn gather(store: Arc<QueueStore>, mut receiver: mpsc::UnboundedReceiver<Re
     }
 
     while !requests.is_empty() {
-        let mut quotes = 0;
+        let mut transfers = 0;
         let count = requests.iter().take_while(|request| {
-            quotes += request.write.plans.iter().map(|plan| plan.payment.quotes.len()).sum::<usize>();
-            quotes <= MAX_QUOTES
+            transfers += transfer_count(&request.write.plans);
+            transfers <= MAX_TRANSFERS
         }).count().max(1);
         let (writes, replies): (Vec<_>, Vec<_>) = requests.drain(..count).map(|request| (request.write, request.reply)).unzip();
-        info!("paying for [{}] records of [{}] writes in one transaction", writes.iter().map(|write| write.plans.len()).sum::<usize>(), writes.len());
-        let payment = Arc::new(SharedPayment::new(format!("{:032x}", rand::random::<u128>()), writes, None));
-        let outcome = payment.settle(&store, chain.as_ref()).await;
+        let (payment, outcome) = make_payment(&store, chain.as_ref(), writes).await;
+        if payment.writes.len() > 1 && !payment.was_signed.load(Ordering::Relaxed) && matches!(outcome, Err(PaymentError::NotPaid { retry: false, .. })) {
+            // e.g. the wallet can't cover all of them, which must not fail those that it can pay for
+            info!("cannot pay for [{}] writes together, so paying for each on its own", payment.writes.len());
+            for (write, reply) in payment.writes.iter().zip(replies) {
+                let _ = reply.send(make_payment(&store, chain.as_ref(), vec![write.clone()]).await.1);
+            }
+            continue;
+        }
         for reply in replies {
             let _ = reply.send(outcome.clone());
         }
     }
+}
+
+/// Pays for `writes` in one transaction. The caller must hold the wallet lock.
+async fn make_payment(store: &Arc<QueueStore>, chain: &(impl PaymentChain + ?Sized), writes: Vec<PaidWrite>) -> (Arc<SharedPayment>, Result<Paid, PaymentError>) {
+    info!("paying for [{}] records of [{}] writes in one transaction", writes.iter().map(|write| write.plans.len()).sum::<usize>(), writes.len());
+    let payment = Arc::new(SharedPayment::new(format!("{:032x}", rand::random::<u128>()), writes, None));
+    let outcome = payment.settle(store, chain).await;
+    (payment, outcome)
+}
+
+/// How many transfers pay for `plans`. Most quotes of a plan are only there as evidence, and are not paid.
+fn transfer_count(plans: &[ChunkPaymentPlan]) -> usize {
+    plans.iter().flat_map(|plan| &plan.payment.quotes).filter(|quote| !quote.amount.is_zero()).count()
 }
 
 /// One transaction, and the writes it pays for.
@@ -129,13 +158,15 @@ pub struct SharedPayment {
     pub writes: Vec<PaidWrite>,
     /// Once this is set, the writes may have been paid for.
     transaction: Mutex<Option<SignedPayment>>,
+    /// Whether a transaction was ever signed, even if it can never be made.
+    was_signed: AtomicBool,
     /// When it was last followed up, and the outcome. Locked while it is.
     followed_up: tokio::sync::Mutex<Option<(Instant, Result<Paid, PaymentError>)>>,
 }
 
 impl SharedPayment {
     pub fn new(id: String, writes: Vec<PaidWrite>, transaction: Option<SignedPayment>) -> Self {
-        Self { id, writes, transaction: Mutex::new(transaction), followed_up: Default::default() }
+        Self { id, writes, was_signed: AtomicBool::new(transaction.is_some()), transaction: Mutex::new(transaction), followed_up: Default::default() }
     }
 
     /// Follows up a payment that was signed earlier. Writes that ask while it is being followed up
@@ -148,6 +179,9 @@ impl SharedPayment {
         }
         let _wallet_lock = chain.lock().await;
         let outcome = self.settle(store, chain).await;
+        if let Err(error @ PaymentError::NotPaid { .. }) = &outcome {
+            store.fail_payment(self, error);
+        }
         *followed_up = Some((Instant::now(), outcome.clone()));
         outcome
     }
@@ -177,6 +211,9 @@ impl PaymentJournal for SharedJournal<'_> {
 
     async fn save(&mut self, transaction: Option<SignedPayment>) -> Result<(), String> {
         *self.payment.transaction.lock().unwrap() = transaction.clone();
+        if transaction.is_some() {
+            self.payment.was_signed.store(true, Ordering::Relaxed);
+        }
         let payment = self.payment.clone();
         self.store.run(move |store| match transaction {
             Some(transaction) => {
@@ -203,7 +240,7 @@ mod tests {
     use evmlib::wallet::journal::PaymentStatus;
     use tokio::time::sleep;
     use crate::client::write_queue::payment_journal::tests::{confirmed, kill_at_each_step, plan, CrashingChain, FakeChain};
-    use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, SavedCommand, SavedPointer, SavedWrite};
+    use crate::client::write_queue::queue_store::{PointerAction, PointerPayment, SavedBatch, SavedCommand, SavedPointer, SavedWrite};
 
     fn open(directory: &std::path::Path) -> Arc<QueueStore> {
         for _ in 0..50 {
@@ -310,6 +347,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_write_that_can_be_paid_for_is_not_failed_by_one_that_cannot() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(directory.path());
+        let chain = Arc::new(FakeChain { most_quotes: Some(3), ..FakeChain::new(vec![], vec![confirmed(30)]) });
+        let upload: Vec<_> = (0..10).flat_map(plans).collect();
+        let (upload, pointer) = tokio::join!(pay(&store, &chain, "upload", &upload), pay_after(&store, &chain, "pointer", 100));
+        assert!(matches!(upload, Err(PaymentError::NotPaid { retry: false, .. })));
+        assert!(pointer.0.is_ok(), "{:?}", pointer.0);
+        assert_eq!(chain.broadcast_numbers().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_every_write_is_told_why_a_payment_failed_whoever_followed_it_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(directory.path());
+        let chain = Arc::new(FakeChain::new(vec![Err("connection reset")], vec![Ok(PaymentStatus::Reverted)]));
+        let (a, b) = tokio::join!(pay_after(&store, &chain, "a", 0), pay_after(&store, &chain, "b", 100));
+        assert!(matches!((a.0, b.0), (Err(PaymentError::Unknown(_)), Err(PaymentError::Unknown(_)))));
+        for owner in ["a", "b"] {
+            let outcome = pay(&store, &chain, owner, &plans(1)).await;
+            assert!(matches!(outcome, Err(PaymentError::NotPaid { retry: false, .. })), "[{}]: {:?}", owner, outcome);
+        }
+        assert_eq!(*chain.prepared.lock().unwrap(), 1, "each reverted payment costs gas");
+        // each is only told once, so that it can be sent again
+        assert!(store.take_failed_payment("a").is_none() && store.take_failed_payment("b").is_none());
+    }
+
+    #[test]
+    fn test_only_quotes_that_are_paid_count_as_transfers() {
+        let mut plan = plan([1; 32], SystemTime::now());
+        let quotes = vec![plan.peer_quotes[0].1.clone(); 7];
+        plan.payment = ant_core::data::SingleNodeQuotePayment::from_quotes(quotes).unwrap();
+        assert_eq!(plan.payment.quotes.len(), 7);
+        assert_eq!(transfer_count(&[plan.clone(), plan]), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_unclear_payment_is_followed_up_once_for_every_write() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(directory.path());
@@ -383,15 +457,23 @@ mod tests {
     }
 
     #[test]
-    fn test_nothing_is_resumed_while_a_payment_cannot_be_read() {
+    fn test_nothing_is_changed_while_a_payment_cannot_be_read() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(directory.path());
         store.save_command(&pointer_write(1, None)).unwrap();
-        assert_eq!(store.resumable().len(), 1);
-        std::fs::write(directory.path().join("payments").join("broken.record"), b"from another version").unwrap();
+        let state = ant_core::data::client::upload_state::UploadState::default();
+        store.save_batch("batch", &SavedBatch { addresses: vec![[1; 32]], paid: Default::default(), state }).unwrap();
+        let broken = directory.path().join("payments").join("broken.record");
+        std::fs::write(&broken, b"damaged").unwrap();
         drop(store);
-        let store = open(directory.path());
-        assert!(store.resumable().is_empty(), "it may be paid for");
-        assert_eq!(store.commands().len(), 1);
+
+        // any write may be paid for, so none are resumed or accepted, and the batch is kept
+        let store = QueueStore::open(directory.path(), 1024);
+        assert!(store.closed_reason().unwrap().contains("paid for"), "{:?}", store.closed_reason());
+        assert!(store.resumable().is_empty() && store.save_command(&pointer_write(2, None)).is_err());
+        assert!(directory.path().join("batches").join("batch.record").exists());
+        drop(store);
+        std::fs::remove_file(broken).unwrap();
+        assert_eq!(open(directory.path()).resumable().len(), 1);
     }
 }

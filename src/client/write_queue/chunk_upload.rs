@@ -67,8 +67,6 @@ impl ChunkUpload {
             .map(|(index, chunk)| UploadRecord { address: chunk.address, size: chunk.content.len() as u64, index })
             .collect();
         *self.journal.refusal.lock().unwrap() = None;
-        // another write that shares the payment may have found that it was never made
-        self.forget_unsigned_payment();
         stages.set(Stage::Quoting);
         let adapter = JournaledAdapter { client, chunks: &self.chunks, journal: &self.journal, stages };
         let result = client.upload_records(records, &mut self.state, &adapter, PaymentMode::Single).await.map(|_| ());

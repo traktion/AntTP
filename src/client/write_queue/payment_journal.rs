@@ -212,6 +212,8 @@ pub mod tests {
     pub struct FakeChain {
         pub prepared: Mutex<u8>,
         pub prepare_error: Option<String>,
+        /// The most quotes the wallet can pay for at once, if it is limited.
+        pub most_quotes: Option<usize>,
         pub broadcasts: Mutex<Vec<SignedPayment>>,
         pub broadcast_results: Mutex<VecDeque<Result<(), String>>>,
         pub statuses: Mutex<VecDeque<Result<PaymentStatus, String>>>,
@@ -273,7 +275,10 @@ pub mod tests {
             Box::new(())
         }
 
-        async fn prepare(&self, _: &PaymentRequest) -> Result<SignedPayment, String> {
+        async fn prepare(&self, request: &PaymentRequest) -> Result<SignedPayment, String> {
+            if let (Some(most), PaymentRequest::Quotes(quotes)) = (self.most_quotes, request) && quotes.len() > most {
+                return Err("not enough tokens".to_string());
+            }
             if let Some(error) = &self.prepare_error {
                 return Err(error.clone());
             }

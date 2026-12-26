@@ -130,11 +130,6 @@ impl PaidPointerWrite {
                     if is_stale || !follow_ups.wait().await {
                         return Err(CommandError::Unresolved(reason));
                     }
-                    if !self.may_be_paid() {
-                        // another write that shares the payment found that it was never made
-                        self.abandon();
-                        return Err(CommandError::Recoverable("pointer not paid for: the payment was never made".to_string()));
-                    }
                 }
                 result => return result,
             }
@@ -352,7 +347,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_payment_that_another_write_found_was_never_made_is_not_repeated() {
+    async fn test_payment_that_another_write_found_reverted_is_not_repeated() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let write = quoted_write(&store);
@@ -363,10 +358,12 @@ mod tests {
             while store.payment(&write.command.id).is_none() || chain.broadcast_numbers().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            store.remove_payment(&store.payment(&write.command.id).unwrap().id);
+            let payment = store.payment(&write.command.id).unwrap();
+            store.remove_payment(&payment.id);
+            store.fail_payment(&payment, &PaymentError::NotPaid { reason: "payment reverted".to_string(), retry: false });
         });
-        assert!(matches!(outcome, Err(CommandError::Recoverable(_))), "{:?}", outcome);
-        assert_eq!(chain.broadcast_numbers(), vec![1], "must quote again before paying again");
+        assert!(matches!(outcome, Err(CommandError::Unrecoverable(_))), "{:?}", outcome);
+        assert_eq!(chain.broadcast_numbers(), vec![1], "each reverted payment costs gas");
         assert!(write.payment().is_none());
     }
 

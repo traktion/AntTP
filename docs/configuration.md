@@ -6,9 +6,9 @@ AntTP can be configured using command-line arguments.
 
 | Argument | Description | Default Value |
 |----------|-------------|---------------|
-| `-l, --listen-address` | HTTP listen address and port. | `0.0.0.0:18888` |
-| `--https-listen-address` | HTTPS listen address and port. | `0.0.0.0:18889` |
-| `--grpc-listen-address` | gRPC listen address and port. | `0.0.0.0:18887` |
+| `-l, --listen-address` | HTTP listen address and port. See [Access from Other Computers](#access-from-other-computers). | `127.0.0.1:18888` |
+| `--https-listen-address` | HTTPS listen address and port. | `127.0.0.1:18889` |
+| `--grpc-listen-address` | gRPC listen address and port. | `127.0.0.1:18887` |
 | `-s, --static-file-directory` | Local directory for hosting static files. | (empty) |
 | `-w, --wallet-private-key` | Hex-encoded secret key for network uploads. | (empty) |
 | `-d, --download-threads` | Parallel threads for chunk downloads. | `8` |
@@ -34,6 +34,33 @@ AntTP can be configured using command-line arguments.
 | `--chunk-batch-size` | Most chunk writes gathered into one batch, which is quoted and stored together (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. Batches and pointers that are ready at about the same time are paid for in one transaction, whatever this is set to. | `64` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
 | `--cors-allowed-origins` | Other origins whose pages may use the REST and MCP APIs from a browser, separated by commas (e.g. `http://localhost:4200`). Only list origins you trust, as they can spend from your wallet. See [Cross-Origin Requests](rest.md#cross-origin-requests-cors). | (empty) |
+
+---
+
+## Access from Other Computers
+
+By default, AntTP only accepts connections from the computer it runs on. To let others connect, e.g. for a
+shared or public proxy, or when AntTP runs in a container or virtual machine, set the address of each
+listener they need:
+
+```bash
+./anttp --listen-address 0.0.0.0:18888 --uploads-disabled
+```
+
+`0.0.0.0` listens on every network the computer is on. The listeners that you don't set stay on
+`127.0.0.1`. AntTP logs a warning at startup for each one that isn't on loopback.
+
+**Anyone who can reach AntTP can use its wallet and app key**: there is no login, and
+`--cors-allowed-origins` only limits browsers. They can upload data that you pay for, sign data as you,
+and change your pointers and names. So:
+
+- Set `--uploads-disabled`, and don't set `--wallet-private-key`.
+- Don't set `--app-private-seed`. `--uploads-disabled` doesn't stop others from signing data with your app
+  key (`POST /crypto/sign`).
+- Use a firewall to limit who can connect.
+
+In a container, listen on `0.0.0.0` inside it, and publish the port only to your own computer unless
+others need it, e.g. `docker run -p 127.0.0.1:18888:18888 ...`.
 
 ---
 

@@ -6,7 +6,7 @@ AntTP provides a high-performance gRPC interface for interacting with the Autono
 
 The gRPC API is defined using Protocol Buffers. You can find the `.proto` files in the `proto/` directory of the repository.
 
-By default, the gRPC server listens on `0.0.0.0:18887`. This can be configured using the `--grpc-listen-address` argument.
+By default, the gRPC server listens on `127.0.0.1:18887`, so only your own computer can connect. This can be configured using the `--grpc-listen-address` argument. See [Access from Other Computers](configuration.md#access-from-other-computers) before you change it.
 
 ## Supported Operations
 

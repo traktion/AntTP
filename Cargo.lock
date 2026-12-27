@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "anttp"
-version = "0.27.42"
+version = "0.27.43"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -1208,6 +1208,7 @@ dependencies = [
  "actix-multipart",
  "actix-web",
  "ant-core",
+ "anttp-permissions",
  "anyhow",
  "async-stream",
  "async-trait",
@@ -1260,6 +1261,17 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "xor_name",
+]
+
+[[package]]
+name = "anttp-permissions"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

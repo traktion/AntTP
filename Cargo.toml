@@ -1,6 +1,9 @@
+[workspace]
+members = ["crates/anttp-permissions"]
+
 [package]
 name = "anttp"
-version = "0.27.42"
+version = "0.27.43"
 edition = "2024"
 authors = ["Paul Green"]
 description = "AntTP is an HTTP server for the Autonomi Network"
@@ -14,6 +17,7 @@ exclude = [".github", ".gitignore", ".junie/", "cache/", "target/", "test/"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+anttp-permissions = { path = "crates/anttp-permissions", version = "0.1.0" }
 actix-cors = "0.7"
 actix-files = "0.7"
 actix-http = { version = "3.22", default-features = false, features = ["http2", "compress-gzip"] }

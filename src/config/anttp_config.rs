@@ -130,6 +130,15 @@ pub struct AntTpConfig {
     /// commas (e.g. http://localhost:4200). Content can be read from any origin
     #[arg(long, value_delimiter = ',', value_parser = parse_origin)]
     pub cors_allowed_origins: Vec<String>,
+
+    /// Only let apps that the user has allowed write through the REST API, use the app key, or list
+    /// the commands. Replaces --cors-allowed-origins for the REST API
+    #[arg(long, default_value_t = false)]
+    pub app_permissions: bool,
+
+    /// File that keeps which apps are allowed or blocked, for --app-permissions
+    #[arg(long, default_value_t = AntTpConfig::get_default_permissions_file())]
+    pub permissions_file: String,
 }
 
 impl AntTpConfig {
@@ -167,6 +176,8 @@ impl AntTpConfig {
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         info!("CORS allowed origins: {:?}", ant_tp_config.cors_allowed_origins);
+        info!("App permissions: [{}]", ant_tp_config.app_permissions);
+        info!("Permissions file: {:?}", ant_tp_config.permissions_file);
         ant_tp_config
     }
 
@@ -204,6 +215,15 @@ impl AntTpConfig {
     /// `anttp/queue` in the user's data directory (e.g. `~/.local/share`), or in the temporary
     /// directory if there is none.
     pub fn get_default_queue_directory() -> String {
+        Self::in_data_directory("queue")
+    }
+
+    /// As above, but `anttp/permissions.json`.
+    pub fn get_default_permissions_file() -> String {
+        Self::in_data_directory("permissions.json")
+    }
+
+    fn in_data_directory(name: &str) -> String {
         let from_home = |path: &str| env::home_dir().filter(|home| !home.as_os_str().is_empty()).map(|home| home.join(path));
         let from_env = |name: &str| env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
         let data_directory = if cfg!(target_os = "macos") {
@@ -213,7 +233,7 @@ impl AntTpConfig {
         } else {
             from_env("XDG_DATA_HOME").or_else(|| from_home(".local/share"))
         };
-        data_directory.unwrap_or_else(env::temp_dir).join("anttp").join("queue").to_string_lossy().into_owned()
+        data_directory.unwrap_or_else(env::temp_dir).join("anttp").join(name).to_string_lossy().into_owned()
     }
 
     /// Derives the personal (app) key from the private app seed passphrase.

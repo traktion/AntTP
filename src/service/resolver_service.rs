@@ -40,6 +40,8 @@ pub struct ResolvedAddress {
     pub identity: Option<String>,
 }
 
+/// Most names followed from a host to the address it leads to.
+const MAX_NAME_HOPS: usize = 10;
 /// BLAKE3 derive-key context for the ETag of a text. It differs from the address of a chunk with the same
 /// content, as that is served with another content type.
 const TEXT_ETAG_CONTEXT: &str = "anttp.pnr.text.etag.v1";
@@ -102,6 +104,7 @@ mock! {
         pub fn is_mutable_address(&self, hex_address: &String) -> bool;
         pub async fn resolve_bookmark(&self, name: &String) -> Option<String>;
         pub async fn resolve_name(&self, name: &String) -> Option<String>;
+        pub async fn resolve_site(&self, hostname: &str) -> Option<String>;
     }
     impl Clone for ResolverService {
         fn clone(&self) -> Self;
@@ -135,7 +138,7 @@ impl ResolverService {
         iteration: usize,
         ttl: u64,
     ) -> Result<Option<ResolvedAddress>, GetError> {
-        if iteration > 10 {
+        if iteration > MAX_NAME_HOPS {
             error!("cyclic reference loop - resolve aborting");
             Ok(None)
         } else if self.is_bookmark(archive_directory).await {
@@ -262,6 +265,19 @@ impl ResolverService {
         }
     }
 
+    /// The address of the site that a host is for, following names as [`Self::resolve`] does. There is
+    /// none for AntTP itself (an IP address or `localhost`), or for a name that leads to a text.
+    pub async fn resolve_site(&self, hostname: &str) -> Option<String> {
+        let mut site = site_name(hostname).to_string();
+        for _ in 0..=MAX_NAME_HOPS {
+            if self.is_immutable_address(&site) {
+                return Some(site.to_lowercase());
+            }
+            site = self.resolve_name(&site).await?;
+        }
+        None
+    }
+
     pub async fn resolve_name_item(&self, name: &String) -> Option<Resolve> {
         self.resolve_name(name).await.map(|resolved_address| Resolve {
             name: name.clone(),
@@ -342,6 +358,24 @@ mod tests {
         assert!(resolved.is_resolved_from_mutable);
         assert_eq!(resolved.ttl, 120);
         assert_eq!(hex::encode(resolved.xor_name), TARGET_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_site_is_the_address_of_the_host() {
+        let mut mock_pnr = MockPointerNameResolver::default();
+        mock_pnr.expect_resolve().returning(|name| match name.as_str() {
+            "site" => Some(ResolvedRecord::address(TARGET_ADDRESS.to_string(), 60)),
+            "note" => Some(ResolvedRecord::text("a text".to_string(), 60)),
+            "loop" => Some(ResolvedRecord::address("loop".to_string(), 60)),
+            _ => None,
+        });
+        let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
+        for host in ["site", "site:8080", "site.localhost:18888", TARGET_ADDRESS, &TARGET_ADDRESS.to_uppercase()] {
+            assert_eq!(service.resolve_site(host).await.as_deref(), Some(TARGET_ADDRESS), "{}", host);
+        }
+        for host in ["note", "loop", "other", "localhost:18888", "127.0.0.1", "[::1]:18888", ""] {
+            assert_eq!(service.resolve_site(host).await, None, "{}", host);
+        }
     }
 
     #[tokio::test]

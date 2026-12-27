@@ -6,7 +6,8 @@
 //! hosts (see [`crate::reserved_host`]), such as the Swagger UI.
 //!
 //! This only tells browsers what other origins may read or send. It does not stop same-origin
-//! apps, or requests that need no preflight, from calling the API.
+//! apps, or requests that need no preflight, from calling the API. With `--app-permissions`,
+//! [`crate::app_permission`] does, so any REST API request that gets this far may be answered.
 
 use actix_cors::Cors;
 use actix_web::dev::{RequestHead, Url};
@@ -29,9 +30,11 @@ const PREFLIGHT_MAX_AGE: usize = 3600;
 pub fn build_cors(ant_tp_config: &AntTpConfig) -> Cors {
     let allowed_origins = ant_tp_config.cors_allowed_origins.clone();
     let is_static_hosted = !ant_tp_config.static_file_directory.is_empty();
+    let has_app_permissions = ant_tp_config.app_permissions;
     Cors::default()
         .allowed_origin_fn(move |origin, request| {
             is_content(request, is_static_hosted)
+                || (has_app_permissions && reserved_host::of_request(request) == Some(ReservedHost::RestApi))
                 || allowed_origins.iter().any(|allowed| allowed.as_bytes() == origin.as_bytes())
         })
         .allow_any_method()

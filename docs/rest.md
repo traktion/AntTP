@@ -209,7 +209,60 @@ Apps are never on the same origin as the API, so browsers always apply CORS and 
 
 To use the API from another origin, such as a development server, list it with `--cors-allowed-origins http://localhost:4200`. Use the form shown by `window.location.origin`, with `http://` rather than `anttp://`.
 
-CORS does not fully protect your wallet from the apps you open: browsers send some uploads from other origins without asking first. Use `--uploads-disabled` if you don't need to upload.
+CORS does not fully protect your wallet from the apps you open: browsers send some uploads from other origins without asking first. Use [app permissions](#app-permissions) to refuse them, or `--uploads-disabled` if you don't need to upload.
+
+### App Permissions
+With `--app-permissions`, only apps that you have allowed can write through the REST API or use the app key. It is off by default, as there is no way to allow an app while AntTP is running yet.
+
+Every request that isn't a `GET` or `HEAD` needs permission, whatever its `x-store-type`, as do `GET /command` and `GET /queue`, which show what other apps wrote. Other `GET`s can be read from any origin. `--cors-allowed-origins` then has no effect on the REST API, only on MCP and `/static`.
+
+An app is known by its origin, and `http://<host>` and `anttp://<host>` are the same app. A request without permission gets a `403` before anything is signed, stored or paid for. It has no CORS headers, so `fetch` fails with a `TypeError`, as it does for a network error. To tell them apart, an app can ask for its own state, which is `allowed`, `undecided` or `blocked`:
+
+```
+GET http://v1.rest.api/permissions
+
+{ "origin": "anttp://my-app", "state": "undecided" }
+```
+
+Apps should keep what they were sending if a write fails, so that it can be sent again:
+
+```js
+try {
+  return await fetch("//v1.rest.api/pointer", { method: "POST", headers, body });
+} catch (error) {
+  const { state } = await (await fetch("//v1.rest.api/permissions")).json();
+  // undecided: ask the user to allow the app, then to try again
+  // blocked:   the user has refused, so don't ask again
+  // allowed:   it was a network error, so offer to try again
+}
+```
+
+Check the state before a large upload too, as browsers may send all of it before the app is told that it failed.
+
+*   **Names:** an app opened by its [PNR name](pnr.md) is allowed for the content that the name leads to at the time. Once the name leads elsewhere, the app is undecided again.
+*   **Paths:** apps opened by path (e.g. `http://localhost:18888/<address>/`), or by an IP address, share one origin, so they can't be allowed for good.
+*   **No origin:** clients that send no `Origin`, such as `curl`, share one entry, `none`.
+
+The decisions are kept in a file (see `--permissions-file`), which is read when AntTP starts. Until there is a better way to change them, edit it while AntTP is stopped:
+
+```json
+{
+  "version": 1,
+  "apps": {
+    "anttp://my-app": { "write": "allowed", "content": "<address that my-app leads to>" },
+    "anttp://other-app": { "write": "blocked" },
+    "none": { "write": "allowed" }
+  }
+}
+```
+
+`GET http://v1.rest.api/resolve/my-app` returns the address for `content`. Without it, the app stays allowed whatever its name leads to, so whoever can change the name can use your wallet.
+
+**What this doesn't protect against:**
+
+*   Programs on your computer, which can send any `Origin`.
+*   MCP and gRPC, which don't check permissions. Web pages can't use gRPC, and only those listed in `--cors-allowed-origins` can use MCP.
+*   An allowed app that misbehaves. You allow an app, not each write, so there is no limit on what it can spend.
 
 ## Uploading Data
 

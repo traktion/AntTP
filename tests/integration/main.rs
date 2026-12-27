@@ -12,6 +12,7 @@ mod file;
 mod grpc;
 mod identity;
 mod mcp;
+mod permissions;
 mod pnr;
 mod pointer;
 mod public_data;

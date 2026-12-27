@@ -34,6 +34,8 @@ AntTP can be configured using command-line arguments.
 | `--chunk-batch-size` | Most chunk writes gathered into one batch, which is quoted and stored together (at most 64). The chunks of public data and archive uploads are batched too. Separate chunk writes are only gathered with more than one command thread. Batches and pointers that are ready at about the same time are paid for in one transaction, whatever this is set to. | `64` |
 | `--access-list-address` | XOR address of the archive containing `access_list.json`. | (empty) |
 | `--cors-allowed-origins` | Other origins whose pages may use the REST and MCP APIs from a browser, separated by commas (e.g. `http://localhost:4200`). Only list origins you trust, as they can spend from your wallet. See [Cross-Origin Requests](rest.md#cross-origin-requests-cors). | (empty) |
+| `--app-permissions` | Only let apps that you have allowed write through the REST API, use the app key, or list the commands. Replaces `--cors-allowed-origins` for the REST API. See [App Permissions](rest.md#app-permissions). | `false` |
+| `--permissions-file` | File that keeps which apps are allowed or blocked, for `--app-permissions`. AntTP doesn't start if it can't be read. | `~/.local/share/anttp/permissions.json` (Linux), `~/Library/Application Support/anttp/permissions.json` (macOS), `%LOCALAPPDATA%\anttp\permissions.json` (Windows) |
 
 ---
 

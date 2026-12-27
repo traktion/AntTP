@@ -14,6 +14,7 @@ pub mod pnr_controller;
 pub mod resolver_controller;
 pub mod crypto_controller;
 pub mod identity_controller;
+pub mod permission_controller;
 
 #[derive(Clone,Debug)]
 pub enum StoreType {

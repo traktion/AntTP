@@ -28,7 +28,7 @@ jobs:
           - name: unit + integration
             id: unit-integration
             # network tests are only compiled here: they are ignored, as they need a devnet
-            args: --lib --bins --test integration --test network
+            args: --workspace --lib --bins --test integration --test network
           - name: no gRPC
             id: no-grpc
             # guards against tonic/prost usage leaking outside the grpc feature gate

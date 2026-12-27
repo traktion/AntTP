@@ -66,7 +66,7 @@ Run with default settings:
 ```
 
 ### Common Arguments
-- `-l, --listen-address`: IP and port to listen on (default: `0.0.0.0:18888`).
+- `-l, --listen-address`: IP and port to listen on (default: `127.0.0.1:18888`, so only your own computer can connect). See [Access from Other Computers](configuration.md#access-from-other-computers).
 - `-s, --static-file-directory`: Local directory for hosting static files.
 - `-w, --wallet-private-key`: Hex-encoded secret key for the wallet used for network uploads.
 - `-d, --download-threads`: Number of parallel threads for chunk downloads (default: 8).

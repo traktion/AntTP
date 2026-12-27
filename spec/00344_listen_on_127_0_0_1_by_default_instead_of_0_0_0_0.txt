@@ -1,0 +1,40 @@
+As an AntTP user
+I want AntTP to only accept connections from my own computer by default
+So that others on my network can't use my wallet or my app key
+
+## Background
+
+AntTP is mainly a personal proxy, but its HTTP, HTTPS and gRPC listeners all bind to `0.0.0.0` by default. Unless a firewall blocks it, anyone who can reach the computer can then:
+
+- upload data, paid for by the configured wallet
+- sign data with the app key, and update the owner's pointers and PNR names
+- list the commands, and use AntTP as their proxy
+
+CORS does not prevent this, as it only limits what browsers do.
+
+Running AntTP as a public or shared proxy is still supported, but it is a more expert setup, which should be chosen on purpose.
+
+Given AntTP is started without listen address options
+When it starts listening
+Then HTTP is on `127.0.0.1:18888`, HTTPS on `127.0.0.1:18889` and gRPC on `127.0.0.1:18887`
+And it can't be reached from other computers
+
+Given AntTP is started with `--listen-address 0.0.0.0:18888`
+When another computer connects to that port
+Then it is accepted, as now
+And the HTTPS and gRPC listeners stay on `127.0.0.1`, unless they are changed too
+
+Given any listener is bound to an address that is not loopback
+When AntTP starts
+Then it logs a warning that names the listener, and says that others may be able to use its wallet and app key
+
+## Notes
+
+- Change the defaults in `src/config/anttp_config.rs`, and add unit tests for them.
+- Update `docs/configuration.md`, `docs/build_run.md` and `docs/grpc.md`. Add how to run AntTP for other computers: the options needed, and the precautions to take (e.g. `--uploads-disabled`, no wallet key, a firewall).
+- `--uploads-disabled` does not disable `/crypto/sign`, so the docs should also advise not setting an app seed on a public proxy.
+- Breaking change: anyone who uses AntTP from another computer, a container or a virtual machine has to set the listen addresses. Say so in the PR.
+- `connect_controller` connects to the HTTPS listen address, so check that `CONNECT` still works with the new default and with `0.0.0.0`.
+- Related: #302 and #303, which limit what apps can write.
+- Include the spec file for this issue, and bump the patch version.
+

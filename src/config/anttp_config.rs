@@ -1,5 +1,5 @@
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use log::{info, warn};
 use clap::Parser;
@@ -21,13 +21,16 @@ const MIN_APP_SEED_LENGTH: usize = 16;
 #[derive(Clone, Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct AntTpConfig {
-    #[arg(short, long, default_value = "0.0.0.0:18888")]
+    /// HTTP listen address and port. Others can use your wallet and app key if it is not loopback.
+    #[arg(short, long, default_value = "127.0.0.1:18888")]
     pub listen_address: SocketAddr,
 
-    #[arg(long, default_value = "0.0.0.0:18889")]
+    /// HTTPS listen address and port. As above.
+    #[arg(long, default_value = "127.0.0.1:18889")]
     pub https_listen_address: SocketAddr,
 
-    #[arg(long, default_value = "0.0.0.0:18887")]
+    /// gRPC listen address and port. As above.
+    #[arg(long, default_value = "127.0.0.1:18887")]
     pub grpc_listen_address: SocketAddr,
 
     #[arg(short, long, default_value = "")]
@@ -167,6 +170,33 @@ impl AntTpConfig {
         ant_tp_config
     }
 
+    /// Whether the gRPC server is started. It is not without uploads, as most of its calls write.
+    pub fn is_grpc_enabled(&self) -> bool {
+        cfg!(not(grpc_disabled)) && !self.grpc_disabled && !self.uploads_disabled
+    }
+
+    /// The name and address of each listener that other computers may be able to reach.
+    pub fn exposed_listeners(&self) -> Vec<(&'static str, SocketAddr)> {
+        let mut listeners = vec![("HTTP", self.listen_address), ("HTTPS", self.https_listen_address)];
+        if self.is_grpc_enabled() {
+            listeners.push(("gRPC", self.grpc_listen_address));
+        }
+        // canonical, as an IPv4 address can be written as an IPv6 one, e.g. ::ffff:127.0.0.1
+        listeners.retain(|(_, address)| !address.ip().to_canonical().is_loopback());
+        listeners
+    }
+
+    /// Where AntTP can connect to its own HTTPS listener. An unspecified address (e.g. `0.0.0.0`)
+    /// listens on every address, including loopback, but not every system can connect to it.
+    pub fn https_connect_address(&self) -> SocketAddr {
+        let ip = match self.https_listen_address.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        SocketAddr::new(ip, self.https_listen_address.port())
+    }
+
     pub fn get_default_map_cache_directory() -> String {
         env::temp_dir().to_str().unwrap().to_owned() + "/anttp/cache/"
     }
@@ -282,6 +312,53 @@ mod tests {
         assert!(config.app_private_seed.is_empty());
         assert!(config.get_app_private_key().is_err());
         assert!(config.get_app_public_key().is_err());
+    }
+
+    fn exposed_listeners(args: &[&str]) -> Vec<(&'static str, String)> {
+        let config = AntTpConfig::try_parse_from([&["anttp"], args].concat()).unwrap();
+        config.exposed_listeners().into_iter().map(|(name, address)| (name, address.to_string())).collect()
+    }
+
+    #[test]
+    fn test_listeners_are_on_loopback_by_default() {
+        let config = AntTpConfig::try_parse_from(["anttp"]).unwrap();
+        assert_eq!(config.listen_address.to_string(), "127.0.0.1:18888");
+        assert_eq!(config.https_listen_address.to_string(), "127.0.0.1:18889");
+        assert_eq!(config.grpc_listen_address.to_string(), "127.0.0.1:18887");
+        assert!(config.exposed_listeners().is_empty());
+    }
+
+    #[test]
+    fn test_exposing_a_listener_leaves_the_others_on_loopback() {
+        assert_eq!(exposed_listeners(&["--listen-address", "0.0.0.0:18888"]), [("HTTP", "0.0.0.0:18888".to_string())]);
+        assert_eq!(exposed_listeners(&["--https-listen-address", "192.168.1.2:443"]), [("HTTPS", "192.168.1.2:443".to_string())]);
+        assert_eq!(exposed_listeners(&["--listen-address", "[::]:18888"]), [("HTTP", "[::]:18888".to_string())]);
+        for loopback in ["127.0.0.2:18888", "[::1]:18888", "[::ffff:127.0.0.1]:18888"] {
+            assert!(exposed_listeners(&["--listen-address", loopback]).is_empty(), "{}", loopback);
+        }
+    }
+
+    #[test]
+    #[cfg(not(grpc_disabled))]
+    fn test_grpc_is_only_exposed_if_it_is_started() {
+        let grpc = ["--grpc-listen-address", "0.0.0.0:18887"];
+        assert_eq!(exposed_listeners(&grpc), [("gRPC", "0.0.0.0:18887".to_string())]);
+        for disabled in ["--grpc-disabled", "--uploads-disabled"] {
+            assert!(exposed_listeners(&[&grpc[..], &[disabled]].concat()).is_empty(), "{}", disabled);
+        }
+    }
+
+    #[test]
+    fn test_https_connect_address() {
+        for (listen, connect) in [
+            ("127.0.0.1:18889", "127.0.0.1:18889"),
+            ("0.0.0.0:443", "127.0.0.1:443"),
+            ("[::]:443", "[::1]:443"),
+            ("192.168.1.2:443", "192.168.1.2:443"),
+        ] {
+            let config = AntTpConfig::try_parse_from(["anttp", "--https-listen-address", listen]).unwrap();
+            assert_eq!(config.https_connect_address().to_string(), connect);
+        }
     }
 
     #[test]

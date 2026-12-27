@@ -256,6 +256,10 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         info!("Connecting to the devnet in [{}], with its own queue directory [{}] and cache directory [{}]",
             ant_tp_config.devnet_manifest, ant_tp_config.queue_directory, ant_tp_config.map_cache_directory);
     }
+    for (name, address) in ant_tp_config.exposed_listeners() {
+        log::warn!("The {} listener is on [{}], so other computers may be able to use your wallet and app key. Listen on 127.0.0.1 unless that is what you want",
+            name, address);
+    }
     let listen_address = ant_tp_config.listen_address.clone();
     let https_listen_address = ant_tp_config.https_listen_address.clone();
     #[cfg(not(grpc_disabled))]
@@ -368,7 +372,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
 
     // GRPC
     #[cfg(not(grpc_disabled))]
-    if !ant_tp_config.grpc_disabled && !ant_tp_config.uploads_disabled {
+    if ant_tp_config.is_grpc_enabled() {
         let pointer_handler = PointerHandler::new(pointer_service_data.clone());
         let chunk_handler = ChunkHandler::new(chunk_service_data.clone());
         let command_handler = CommandHandler::new(command_service_data.clone());

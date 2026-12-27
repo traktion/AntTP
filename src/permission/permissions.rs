@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
-use crate::App;
+use crate::permission::App;
 
 const VERSION: u32 = 1;
 

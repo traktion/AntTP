@@ -111,3 +111,7 @@ After #344. It no longer depends on #288. Release it together with #303, as perm
 - With the option off, nothing changes.
 - The docs cover the permissions, how apps should retry, and what this doesn't protect against.
 - The spec file for this issue is included, and the patch version is bumped.
+
+## Amendments
+
+- The check is in its own module, `src/permission`, rather than in a separate `anttp-permissions` crate. The part that keeps the decisions still has no dependency on actix, tonic or the commands.

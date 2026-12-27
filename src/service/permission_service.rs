@@ -1,5 +1,5 @@
 use std::time::Duration;
-use anttp_permissions::{App, Origin, PermissionError as FileError, Permissions, State};
+use crate::permission::{App, Origin, PermissionError as FileError, Permissions, State};
 use mockall_double::double;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -46,7 +46,7 @@ pub enum PermissionError {
     File(#[from] FileError),
 }
 
-/// Which apps may write. See the `anttp-permissions` crate, which this gives the content behind names.
+/// Which apps may write. See [`crate::permission`], which this gives the content behind names.
 pub struct PermissionService {
     permissions: Permissions,
     resolver_service: ResolverService,

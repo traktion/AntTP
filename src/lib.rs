@@ -1,5 +1,4 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, dead_code))]
-pub mod app_permission;
 pub mod client;
 pub mod config;
 pub mod cors;
@@ -7,6 +6,7 @@ pub mod reserved_host;
 pub mod controller;
 pub mod service;
 pub mod model;
+pub mod permission;
 pub mod error;
 pub mod tool;
 pub mod grpc;
@@ -14,7 +14,6 @@ pub mod grpc;
 use crate::client::disk_cache_generation::{wipe_if_stale, CACHE_GENERATION};
 use crate::controller::*;
 use actix_files::Files;
-use anttp_permissions::Permissions;
 use actix_multipart::form::MultipartFormConfig;
 use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
@@ -84,6 +83,7 @@ use crate::service::content_hash_service::ContentHashService;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
+use crate::permission::Permissions;
 use crate::service::permission_service::{AppPermission, AppState, PermissionService};
 use crate::service::public_data_service::PublicDataService;
 #[double]
@@ -202,7 +202,7 @@ pub fn rest_api_scope(is_upload_enabled: bool, has_app_permissions: bool, openap
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
     if has_app_permissions {
-        scope = scope.route(app_permission::PERMISSIONS_PATH, web::get().to(permission_controller::get_permissions));
+        scope = scope.route(permission::middleware::PERMISSIONS_PATH, web::get().to(permission_controller::get_permissions));
     }
     if !is_upload_enabled {
         return scope;
@@ -440,7 +440,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let mut app = App::new()
             .wrap(middleware::Compress::default()) // enable compression
             .wrap(cors::build_cors(&actix_config))
-            .wrap(middleware::Condition::new(actix_config.app_permissions, middleware::from_fn(app_permission::check)))
+            .wrap(middleware::Condition::new(actix_config.app_permissions, middleware::from_fn(permission::middleware::check)))
             .wrap(middleware::from_fn(reserved_host::add_nosniff))
             .wrap(Logger::default())
             .route(

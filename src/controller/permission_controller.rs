@@ -1,8 +1,8 @@
 use actix_web::http::header;
 use actix_web::web::Data;
 use actix_web::{HttpRequest, HttpResponse};
-use anttp_permissions::State;
-use crate::app_permission::app_of;
+use crate::permission::State;
+use crate::permission::middleware::app_of;
 use crate::service::permission_service::{AppPermission, PermissionService};
 
 #[utoipa::path(

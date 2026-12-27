@@ -7,7 +7,7 @@
 //!
 //! This only tells browsers what other origins may read or send. It does not stop same-origin
 //! apps, or requests that need no preflight, from calling the API. With `--app-permissions`,
-//! [`crate::app_permission`] does, so any REST API request that gets this far may be answered.
+//! [`crate::permission::middleware`] does, so any REST API request that gets this far may be answered.
 
 use actix_cors::Cors;
 use actix_web::dev::{RequestHead, Url};

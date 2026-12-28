@@ -1,0 +1,121 @@
+As an AntTP user
+I want only the apps I have allowed to write to the network or use my app key
+So that a site or app I open can't spend from my wallet or change my data without my permission
+
+## Background
+
+AntTP serves its REST API on its own host, `//v1.rest.api` (#251), so every app's call to it is cross-origin and CORS (#266) applies. That isn't enough to protect the wallet:
+
+- Some writes need no preflight (e.g. multipart uploads), so AntTP runs them from any origin, even though the app can't read the response.
+- The allowed origins are fixed when AntTP starts (`--cors-allowed-origins`), so the user can't be asked.
+
+This replaces the earlier plan to hold writes in a queue until they are approved, which the comments below describe. A request is now either allowed or refused. If it is refused, the browser asks the user, and the app tries again.
+
+Given an app that is allowed
+When it sends a write
+Then it is run as it is now
+
+Given an app that is undecided or blocked
+When it sends a write, with or without a preflight
+Then it is refused before anything is signed, cached, queued or paid for
+
+Given an app that was refused
+When the user allows it and it sends the write again
+Then the write is run, without restarting AntTP
+
+Given any app
+When it calls `GET //v1.rest.api/permissions`
+Then it is told its own state, and nothing about other apps
+
+## Proposal
+
+### One check, in its own crate
+
+- **Crate:** `anttp-permissions`, a workspace member with no dependency on actix, tonic or the commands. It parses origins, saves the permissions, and answers one question: may this origin do this?
+- **HTTP:** one middleware, which runs before CORS and before the body is read. Controllers, services and commands don't change.
+- **MCP and gRPC:** not part of this issue, see #380. Web pages can't use them to get around this check.
+
+### What needs permission
+
+| Request | Needs permission |
+|---|---|
+| `GET /permissions` and the OpenAPI document | No |
+| Other REST `GET`s | No, except those below |
+| `GET /command` and `/queue`, as they show other apps' writes | Yes |
+| Every other REST method, whatever its `x-store-type` | Yes |
+
+`GET`s that use the app key stay open for now, see #379.
+
+Local (`memory` and `disk`) writes are included, as they can sign data with the app key, and can change what one of the user's own names leads to on this computer. A preflight also only has the names of headers, not their values, so they couldn't be told apart there.
+
+### How it is refused
+
+- Return `403` with no CORS headers, to the preflight or to the request itself. The app sees a `TypeError`, the same as for a network error.
+- Requests with no `Origin` get the `403` with a JSON error that says how to allow them.
+- `GET /permissions` is readable by any origin and never cached, e.g. `{"origin": "anttp://my-app", "state": "undecided"}`. The state is `allowed`, `undecided` or `blocked`.
+
+Apps should try the write, and keep its state if it fails so that it can be sent again:
+
+```
+try the write
+  - gets a response: carry on
+  - TypeError: GET /permissions
+      - undecided: "Allow this app, then retry"
+      - blocked:   "This app is blocked"
+      - allowed:   a network error, so offer to retry
+```
+
+They can also check when they load. They should check before a large multipart upload, which has no preflight to refuse it first.
+
+### Origins
+
+- **Same app:** treat `http://<host>` and `anttp://<host>` as one app, as chromium-anttp can send either. Refuse `null` and other schemes. Echo the exact `Origin` received in CORS headers.
+- **PNR names:** the content behind a name can change. Save the address it resolved to when it was allowed. If that changes, the app is undecided again.
+- **Path URLs** (`http://localhost:18888/<address>/`): all of these apps share one origin, so it can only be allowed for a limited time.
+- **No `Origin`** (e.g. curl): one shared entry, set through #303.
+
+### Permissions
+
+- Keep them in a file in AntTP's data directory, not in the cache. Each entry is an app with settings, so that more can be added later (e.g. #364).
+- An app is allowed, allowed for a limited time (e.g. 15 minutes), or blocked. Limited ones are kept in memory only, so a restart ends them.
+- They are only changed through the private admin API (#303), or an app could allow itself.
+
+### Options
+
+- Put the check behind a CLI option, off by default until chromium-anttp can ask the user (traktion/chromium-anttp#11).
+- While it is on, permissions replace `--cors-allowed-origins` for the REST API host. That option still applies to the MCP host and `/static`. While it is off, nothing changes.
+
+## Can the browser notice a refusal?
+
+Yes, from reading the chromium-anttp source (not tested yet). A refused preflight and a refused request both end in `AnttpURLLoader::OnComplete()`, in the browser process, with `cors_error_status` set. The origin was already checked by `AnttpURLLoaderFactory`. So it can look up the app through #303 and ask the user, with no hook outside `components/anttp/`. Refused preflights aren't cached, so a retry works straight away.
+
+Limits:
+
+- Calls to `http://v1.rest.api` from an `anttp://` page don't go through that loader, so there is no prompt. Apps should use `//v1.rest.api`.
+- If AntTP refuses a large upload while it is still being sent, the browser may see a dropped connection, not a CORS error. Test this, and read the rest of the body before answering if needed.
+- An app blocked after a successful preflight may skip the next one for up to an hour. AntTP still refuses the request itself.
+
+## What this doesn't protect against
+
+- Local programs, which can send any `Origin`. #344 stops other computers from connecting by default.
+- An allowed app that misbehaves. The user allows an app, not each write, so it can spend without a limit. A spending limit for each app could follow.
+
+## Order
+
+After #344. It no longer depends on #288. Release it together with #303, as permissions can't be set without it.
+
+## Done when
+
+- Nothing is signed, cached, queued or paid for through the REST API unless the app is allowed.
+- Tests cover writes with and without a preflight, both forms of an origin, `null`, no `Origin`, a name whose content changes, a permission that runs out, and blocking an app.
+- With the option off, nothing changes.
+- The docs cover the permissions, how apps should retry, and what this doesn't protect against.
+- The spec file for this issue is included, and the patch version is bumped.
+
+## Amendments
+
+- The check is in its own module, `src/permission`, rather than in a separate `anttp-permissions` crate.
+- Given an app that is allowed by name, when other content is served at that name, then it is undecided, and stays so if the name leads back to the allowed content, as pages of the other version may still be open
+- Given an app that is allowed by name, when the name changes but the new content hasn't been opened, then the app is still allowed. The resolver reports what it serves, so checking a request needs no lookup, and a network error can't change an app's state
+- The file has each app by its host, without a scheme, so that one app can't have two entries. Clients that send no `Origin` are `(none)` there, as an app could be named `none`
+- `CONNECT` needs no permission, as the requests inside the tunnel are checked

@@ -6,6 +6,7 @@ pub mod reserved_host;
 pub mod controller;
 pub mod service;
 pub mod model;
+pub mod permission;
 pub mod error;
 pub mod tool;
 pub mod grpc;
@@ -82,9 +83,12 @@ use crate::service::content_hash_service::ContentHashService;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
+use crate::controller::permission_controller::AppPermission;
+use crate::permission::{AppState, Permissions};
 use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
+use crate::service::resolver_service::ContentObserver;
 use crate::tool::McpTool;
 #[cfg(not(grpc_disabled))]
 use crate::grpc::archive_handler::{ArchiveHandler, ArchiveServiceServer};
@@ -158,12 +162,13 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         identity_controller::put_identity,
         identity_controller::get_identity,
         identity_controller::get_app_identity,
+        permission_controller::get_permissions,
         /*crypto_controller::post_encrypt,
         crypto_controller::post_decrypt*/
     ),
     components(
         schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, PnrSignature, PnrZoneRecord, Resolve, Crypto, CryptoContent, PublicKey, Verified,
-            Identity, IdentityRequest, KeyStatus,
+            Identity, IdentityRequest, KeyStatus, AppPermission, AppState,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
@@ -171,8 +176,8 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
 pub struct ApiDoc;
 
 /// Routes of the REST API. They are only served on the API's own host, with paths from its root.
-pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi) -> Scope {
-    let scope = web::scope("")
+pub fn rest_api_scope(is_upload_enabled: bool, has_app_permissions: bool, openapi: utoipa::openapi::OpenApi) -> Scope {
+    let mut scope = web::scope("")
         .guard(HostGuard(ReservedHost::RestApi))
         .route(reserved_host::OPENAPI_PATH, web::get().to(move || {
             let openapi = openapi.clone();
@@ -197,6 +202,9 @@ pub fn rest_api_scope(is_upload_enabled: bool, openapi: utoipa::openapi::OpenApi
         //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
+    if has_app_permissions {
+        scope = scope.route(permission::middleware::PERMISSIONS_PATH, web::get().to(permission_controller::get_permissions));
+    }
     if !is_upload_enabled {
         return scope;
     }
@@ -325,8 +333,20 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     let access_checker_data = hydrate_access_checker(
         &ant_tp_config, &command_executor, &caching_client, &streaming_client, &bookmark_resolver_data, &pointer_name_resolver_data).await;*/
 
+    // before listening, so that AntTP doesn't start if it can't be read
+    let permissions_data = if ant_tp_config.app_permissions {
+        Some(Data::new(Permissions::open(&ant_tp_config.permissions_file).map_err(|e| startup_error(e.to_string()))?))
+    } else {
+        None
+    };
+    // an app allowed by name has to be allowed again once the name leads elsewhere
+    let content_observer = permissions_data.clone().map(|permissions| -> ContentObserver {
+        Arc::new(move |host, address| permissions.content_served(host, address))
+    });
+
     let resolver_service_data = Data::new(
         ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
+            .with_content_observer(content_observer)
     );
 
     // schedule idle disconnects for client_harness
@@ -425,6 +445,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         let mut app = App::new()
             .wrap(middleware::Compress::default()) // enable compression
             .wrap(cors::build_cors(&actix_config))
+            .wrap(middleware::Condition::new(actix_config.app_permissions, middleware::from_fn(permission::middleware::check)))
             .wrap(middleware::from_fn(reserved_host::add_nosniff))
             .wrap(Logger::default())
             .route(
@@ -432,7 +453,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                 web::method(Method::CONNECT).to(connect_controller::forward)
             )
             // reserved hosts come before content, so that they are never resolved as names
-            .service(rest_api_scope(is_upload_enabled, openapi.clone()));
+            .service(rest_api_scope(is_upload_enabled, actix_config.app_permissions, openapi.clone()));
         if is_upload_enabled && !actix_config.mcp_tools_disabled {
             app = app.service(
                 web::scope("")
@@ -440,6 +461,9 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                     .service(mcp_tool_service.clone().scope_with_path("/"))
                     .default_service(web::to(reserved_host::not_found))
             );
+        }
+        if let Some(permissions_data) = &permissions_data {
+            app = app.app_data(permissions_data.clone());
         }
         let app = app
             .service(

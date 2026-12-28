@@ -4,6 +4,7 @@ use hex::{FromHex, ToHex};
 use log::{debug, error, info};
 use mockall::mock;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 #[double]
 use crate::client::ArchiveCachingClient;
 /*#[double]
@@ -62,6 +63,9 @@ impl ResolvedAddress {
     }
 }
 
+/// Told of each host that content is resolved for, and the address of that content, before it is served.
+pub type ContentObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ResolverService {
     archive_caching_client: ArchiveCachingClient,
@@ -70,6 +74,7 @@ pub struct ResolverService {
     bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
     pointer_name_resolver: Data<PointerNameResolver>,
     ttl_default: u64,
+    content_observer: Option<ContentObserver>,
 }
 
 impl ResolverService {
@@ -80,7 +85,12 @@ impl ResolverService {
                pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
     ) -> ResolverService {
-        ResolverService { archive_caching_client, /*pointer_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default }
+        ResolverService { archive_caching_client, /*pointer_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default, content_observer: None }
+    }
+
+    pub fn with_content_observer(mut self, content_observer: Option<ContentObserver>) -> Self {
+        self.content_observer = content_observer;
+        self
     }
 }
 
@@ -93,6 +103,7 @@ mock! {
                pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
         ) -> Self;
+        pub fn with_content_observer(self, content_observer: Option<ContentObserver>) -> Self;
         pub async fn resolve(&self,
                              hostname: &str,
                              path: &str,
@@ -121,8 +132,12 @@ impl ResolverService {
         let (source, file_path) = split_source(site_name(hostname), path);
         /*let is_allowed_default = self.access_checker.lock().await.is_allowed_default();*/
         let is_allowed_default = true;
-        self.resolve_archive_or_file(
-            &source, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await
+        let resolved = self.resolve_archive_or_file(
+            &source, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await?;
+        if let (Some(content_observer), Some(resolved)) = (&self.content_observer, &resolved) {
+            content_observer(hostname, &hex::encode(resolved.xor_name));
+        }
+        Ok(resolved)
     }
 
     async fn resolve_archive_or_file(
@@ -342,6 +357,25 @@ mod tests {
         assert!(resolved.is_resolved_from_mutable);
         assert_eq!(resolved.ttl, 120);
         assert_eq!(hex::encode(resolved.xor_name), TARGET_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn test_observer_is_told_what_each_host_leads_to() {
+        let mut mock_archive = MockArchiveCachingClient::default();
+        mock_archive.expect_archive_get().returning(|_| Err(ArchiveError::GetError(GetError::RecordNotFound("test".to_string()))));
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let observed = seen.clone();
+        let service = create_test_service(mock_archive, pnr_resolving("my-site", 60))
+            .with_content_observer(Some(Arc::new(move |host, address| observed.lock().unwrap().push((host.to_string(), address.to_string())))));
+
+        let mut not_modified = HeaderMap::new();
+        not_modified.insert(IF_NONE_MATCH, TARGET_ADDRESS.parse().unwrap());
+        service.resolve("my-site", "page", &HeaderMap::new()).await.unwrap().unwrap();
+        service.resolve("my-site:8080", "", &not_modified).await.unwrap().unwrap();
+        // nothing is served, e.g. as the name can't be looked up
+        assert!(service.resolve("unknown", "", &HeaderMap::new()).await.unwrap().is_none());
+        let expected = ["my-site", "my-site:8080"].map(|host| (host.to_string(), TARGET_ADDRESS.to_string()));
+        assert_eq!(*seen.lock().unwrap(), expected);
     }
 
     #[tokio::test]

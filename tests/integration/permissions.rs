@@ -131,7 +131,7 @@ async fn https_tunnel_to_the_api_can_be_opened_without_permission() {
     let (server, _) = server_with_permissions("permissions-tunnel", json!({ "(none)": { "write": "blocked" } }));
     let api = Api::new(&server, "memory");
     let body = send_json(api.post("http://v1.rest.api/binary/chunk").body("not stored"), 403).await;
-    assert!(str_field(&body, "error").starts_with("[none] is not allowed"), "{}", body);
+    assert!(str_field(&body, "error").contains("anttp apps allow none"), "{}", body);
 
     let mut connection = TcpStream::connect(server.base_url.strip_prefix("http://").unwrap()).await.unwrap();
     connection.write_all(b"CONNECT v1.rest.api:443 HTTP/1.1\r\nhost: v1.rest.api:443\r\n\r\n").await.unwrap();

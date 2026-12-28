@@ -101,7 +101,7 @@ impl PointerNameResolver {
                 resolved_record
             }
             Some(Err(e)) => {
-                warn!("Ignoring invalid record for [{}]: {}", name, e);
+                warn!("Not resolving [{}]: {}", name, e);
                 return None;
             }
             // no zone record: a bare name resolves to the pointer target itself
@@ -159,7 +159,8 @@ impl PointerNameResolver {
         None
     }
 
-    /// The record of the sub-name, or why it is invalid. `None` if there is no such record or zone.
+    /// The record of the sub-name, or why it can't be used. `None` if there is no such record or zone.
+    /// A chunk that can't be fetched may be a zone, so its address must not be taken for the content.
     async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<Result<ResolvedRecord, &'static str>> {
         match self.chunk_caching_client.chunk_get_internal(zone_address).await {
             // a signed zone is read the same way, without checking its signature
@@ -188,7 +189,7 @@ impl PointerNameResolver {
             },
             Err(e) => {
                 warn!("failed to get chunk content: {:?}", e);
-                None
+                Some(Err("its zone can't be fetched"))
             }
         }
     }
@@ -380,6 +381,19 @@ mod tests {
 
         assert_eq!(resolver.resolve(&"myzone".to_string()).await.unwrap().content, address(&hex::encode(chunk.address)));
         assert!(resolver.resolve(&"www.myzone".to_string()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_name_is_not_resolved_to_its_zone_if_that_cannot_be_fetched() {
+        let chunk = DataChunk::from_content(Bytes::from_static(b"a zone"));
+        for pointer_records in [mutable_zone("myzone", &chunk), immutable_zone("myzone", &chunk)] {
+            let mut chunk_client = MockChunkCachingClient::default();
+            chunk_client.expect_chunk_get_internal().returning(|_| Err(ChunkError::GetError(GetError::NetworkOffline("test".to_string()))));
+            let resolver = resolver(pointers(pointer_records), chunk_client);
+            for name in ["myzone", "www.myzone"] {
+                assert!(resolver.resolve(&name.to_string()).await.is_none(), "{}", name);
+            }
+        }
     }
 
     #[tokio::test]

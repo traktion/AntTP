@@ -68,12 +68,17 @@ pub async fn check<B: MessageBody>(
     if state == AppState::Allowed {
         return Ok(next.call(request).await?.map_into_left_body());
     }
-    let app = app.map_or_else(|e| e.to_string(), |app| format!("[{}]", app.origin()));
-    info!("refused {} {} from {}, which is {:?}", request.method(), request.path(), app, state);
+    let error = match &app {
+        Ok(app) => format!("[{0}] is not allowed to use this API. To allow it, run: anttp apps allow {0}{1}", app.origin(),
+            // it can only be allowed for a limited time
+            if app.is_shared() { " --expires-in 3600" } else { "" }),
+        Err(e) => format!("{}, so it can't be allowed to use this API", e),
+    };
+    info!("refused {} {}, as it is {:?}: {}", request.method(), request.path(), state, error);
     // only clients other than browsers can read this
     let response = HttpResponse::Forbidden()
         .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(json!({ "error": format!("{} is not allowed to use this API. The user has to allow it in AntTP's permissions", app) }));
+        .json(json!({ "error": error }));
     Ok(request.into_response(response).map_into_right_body())
 }
 

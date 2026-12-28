@@ -64,4 +64,4 @@ AntTP is actively developed, with many features planned to enhance its capabilit
 - [x] **Offline Mode:** Support for requests and uploads without an active network connection (with async sync).
 
 ---
-[<< Previous](mcp.md) | [Up](../README.md)
+[<< Previous](admin.md) | [Up](../README.md)

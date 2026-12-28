@@ -1,4 +1,6 @@
+use anttp::admin::client::{self, Command};
 use anttp::config::anttp_config::AntTpConfig;
+use clap::Parser;
 
 // musl's built-in allocator is slow under multi-threaded load and with large allocations,
 // so static musl builds use jemalloc: ~27% more throughput on fully cached reads (#285)
@@ -8,17 +10,38 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const DEFAULT_LOGGING: &'static str = "info,anttp=info,saorsa_transport=error,saorsa_core=error,chunk_streamer=info";
 
+/// The options of AntTP, which starts unless there is a command for one that is running.
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(flatten)]
+    config: AntTpConfig,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    let cli = Cli::parse();
+    if let Some(command) = &cli.command {
+        match client::run(&cli.config, command).await {
+            Ok(output) => println!("{}", output),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // init logging from RUST_LOG env var with info as default
     env_logger::Builder::from_env(env_logger::Env::default()
         .default_filter_or(DEFAULT_LOGGING))
         .format_timestamp_millis()
         .init();
     raise_open_files_limit();
-    let app_config = AntTpConfig::read_args();
+    cli.config.log_options();
 
-    anttp::run_server(app_config).await
+    anttp::run_server(cli.config).await
 }
 
 // The open files soft limit is often 1024 (e.g. when launched from a desktop session or IDE),

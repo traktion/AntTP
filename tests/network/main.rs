@@ -712,7 +712,11 @@ impl ServerProcess {
         let server = Self { process, log };
         for _ in 0..300 {
             if std::net::TcpStream::connect(&address).is_ok() {
-                return (server, TestServer { base_url: format!("http://{}", address), grpc_url: String::new() });
+                // it has no admin API
+                return (server, TestServer {
+                    base_url: format!("http://{}", address), grpc_url: String::new(),
+                    admin_address: ([127, 0, 0, 1], 0).into(), admin_token_file: Default::default(),
+                });
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

@@ -139,12 +139,26 @@ pub struct AntTpConfig {
     /// File that keeps which apps are allowed or blocked, for --app-permissions
     #[arg(long, default_value_t = AntTpConfig::get_default_permissions_file())]
     pub permissions_file: String,
+
+    /// Port of the private admin API, which is only open with --app-permissions, and only on 127.0.0.1
+    #[arg(long, global = true, default_value_t = 18886)]
+    pub admin_port: u16,
+
+    /// File for the token that the admin API needs. A new one is written each time AntTP starts
+    #[arg(long, global = true, default_value_t = AntTpConfig::get_default_admin_token_file())]
+    pub admin_token_file: String,
 }
 
 impl AntTpConfig {
 
     pub fn read_args() -> AntTpConfig {
         let ant_tp_config = AntTpConfig::parse();
+        ant_tp_config.log_options();
+        ant_tp_config
+    }
+
+    pub fn log_options(&self) {
+        let ant_tp_config = self;
         info!("Listen address: [{}]", ant_tp_config.listen_address);
         info!("Static file directory: [{}]", ant_tp_config.static_file_directory);
         info!("Wallet private key: [*****]");
@@ -178,7 +192,8 @@ impl AntTpConfig {
         info!("CORS allowed origins: {:?}", ant_tp_config.cors_allowed_origins);
         info!("App permissions: [{}]", ant_tp_config.app_permissions);
         info!("Permissions file: {:?}", ant_tp_config.permissions_file);
-        ant_tp_config
+        info!("Admin port: [{}]", ant_tp_config.admin_port);
+        info!("Admin token file: {:?}", ant_tp_config.admin_token_file);
     }
 
     /// Whether the gRPC server is started. It is not without uploads, as most of its calls write.
@@ -221,6 +236,11 @@ impl AntTpConfig {
     /// As above, but `anttp/permissions.json`.
     pub fn get_default_permissions_file() -> String {
         Self::in_data_directory("permissions.json")
+    }
+
+    /// As above, but `anttp/admin-token`.
+    pub fn get_default_admin_token_file() -> String {
+        Self::in_data_directory("admin-token")
     }
 
     fn in_data_directory(name: &str) -> String {

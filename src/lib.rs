@@ -1,4 +1,5 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, dead_code))]
+pub mod admin;
 pub mod client;
 pub mod config;
 pub mod cors;
@@ -85,6 +86,7 @@ use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, Archi
 use crate::model::resolve::Resolve;
 use crate::controller::permission_controller::AppPermission;
 use crate::permission::{AppState, Permissions};
+use crate::service::permission_service::PermissionService;
 use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -255,7 +257,22 @@ fn startup_error(message: String) -> io::Error {
 
 // Wiring instances conflicts with mockall - ignore testing for this function
 #[cfg(not(test))]
-pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
+pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
+    run(ant_tp_config, None).await
+}
+
+/// As [`run_server`], for an app that has AntTP inside it. Instead of opening the admin port, it sends
+/// `ready` the service to choose which apps may write, once AntTP listens. It needs `app_permissions`.
+#[cfg(not(test))]
+pub async fn run_embedded_server(ant_tp_config: AntTpConfig, ready: tokio::sync::oneshot::Sender<PermissionService>) -> io::Result<()> {
+    if !ant_tp_config.app_permissions {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "app_permissions is not set"));
+    }
+    run(ant_tp_config, Some(ready)).await
+}
+
+#[cfg(not(test))]
+async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<tokio::sync::oneshot::Sender<PermissionService>>) -> io::Result<()> {
     // before anything else, as a devnet changes the wallet and directories to use
     let target_network = TargetNetwork::select(&mut ant_tp_config).map_err(startup_error)?;
     let evm_network = target_network.evm_network.clone();
@@ -352,6 +369,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     // schedule idle disconnects for client_harness
     Runner::new().add(Box::new(caching_client_data.get_ref().clone())).run().await;
 
+    let permission_service = permissions_data.clone().map(|permissions| PermissionService::new(permissions, resolver_service_data.get_ref().clone()));
+
     // define services
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
     let command_service_data = Data::new(CommandService::new(command_registry, Executor::queues(ant_tp_config.command_buffer_size, ant_tp_config.command_threads)));
@@ -437,6 +456,7 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         info!("Tonic (gRPC) listener disabled (not built)");
     }
 
+    let (admin_port, admin_token_file) = (ant_tp_config.admin_port, ant_tp_config.admin_token_file.clone());
     let actix_config = ant_tp_config.clone();
     let openapi = ApiDoc::openapi();
     let actix_server = HttpServer::new(move || {
@@ -517,14 +537,31 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
         }
     })
         .bind(listen_address)?
-        .bind_rustls_0_23(https_listen_address, rustls_config())?
-        .run();
+        .bind_rustls_0_23(https_listen_address, rustls_config())?;
+
+    let mut admin_handle = None;
+    match (permission_service, permission_service_ready) {
+        (Some(permission_service), Some(ready)) => {
+            let _ = ready.send(permission_service);
+        }
+        (Some(permission_service), None) => {
+            let admin_server = admin::start(admin_port, &admin_token_file, permission_service)?;
+            admin_handle = Some(admin_server.handle());
+            tokio::spawn(admin_server);
+        }
+        (None, _) => {}
+    }
+    let actix_server = actix_server.run();
 
     // not held while the server runs, or stop_server could never take it
     ACTIX_SERVER_HANDLES.lock().await.push(actix_server.handle());
 
     info!("Starting Actix (HTTP) listener");
-    actix_server.await
+    let result = actix_server.await;
+    if let Some(admin_handle) = admin_handle {
+        admin_handle.stop(true).await;
+    }
+    result
 }
 
 /*async fn hydrate_access_checker(ant_tp_config: &AntTpConfig,

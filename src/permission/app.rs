@@ -54,6 +54,16 @@ impl App {
         }))
     }
 
+    /// Parses the origin of an app as the user gives it, which is what [`Self::origin`] returns.
+    pub fn from_origin(origin: &str) -> Result<Self, OriginError> {
+        if origin == "none" { Ok(Self::without_origin()) } else { origin.parse() }
+    }
+
+    /// The host that serves the app, with the port if it is not the default one.
+    pub fn host(&self) -> Option<&str> {
+        (self.0 != NO_ORIGIN).then_some(self.0.as_str())
+    }
+
     /// The origin to show the user, in one form whichever scheme was sent. `none` if there is none.
     pub fn origin(&self) -> String {
         if self.0 == NO_ORIGIN { "none".to_string() } else { format!("anttp://{}", self.0) }

@@ -10,4 +10,5 @@ pub mod middleware;
 mod permissions;
 
 pub use app::{App, OriginError};
-pub use permissions::{PermissionError, Permissions, AppState};
+pub use permissions::{AppSettings, AppState, PermissionError, Permissions};
+pub(crate) use permissions::write_private_file;

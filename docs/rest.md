@@ -212,7 +212,7 @@ To use the API from another origin, such as a development server, list it with `
 CORS does not fully protect your wallet from the apps you open: browsers send some uploads from other origins without asking first. Use [app permissions](#app-permissions) to refuse them, or `--uploads-disabled` if you don't need to upload.
 
 ### App Permissions
-With `--app-permissions`, only apps that you have allowed can write through the REST API, or sign or decrypt with the app key. It is off by default, as there is no way to allow an app while AntTP is running yet.
+With `--app-permissions`, only apps that you have allowed can write through the REST API, or sign or decrypt with the app key. It is off by default.
 
 Every request that isn't a `GET` or `HEAD` needs permission, whatever its `x-store-type`, as do `GET /command` and `GET /queue`, which show what other apps wrote. Other `GET`s can be read from any origin, including those that show who you are, such as your public key. `--cors-allowed-origins` then has no effect on the REST API, only on MCP and `/static`.
 
@@ -241,24 +241,19 @@ Check the state before a large upload too, as browsers may send all of it before
 
 *   **Names:** an app opened by its [PNR name](pnr.md) is allowed for the content that the name leads to at the time. Once other content is opened at that name, the app is undecided again, even if the name leads back later, as the other version may still be open. So you have to allow an app again after each update.
 *   **Paths:** apps opened by path (e.g. `http://localhost:18888/<address>/`), or by an IP address, share one origin, so they can't be allowed for good.
-*   **No origin:** clients that send no `Origin`, such as `curl`, share one entry, `(none)`.
+*   **No origin:** clients that send no `Origin`, such as `curl`, share one entry, `none`.
 
-The decisions are kept in a file (see `--permissions-file`), which is read when AntTP starts. Until there is a better way to change them, edit it while AntTP is stopped:
+To choose which apps are allowed while AntTP is running, use the command line:
 
-```json
-{
-  "version": 1,
-  "apps": {
-    "my-app": { "write": "allowed", "content": "<address that my-app leads to>" },
-    "other-app": { "write": "blocked" },
-    "(none)": { "write": "allowed" }
-  }
-}
+```bash
+anttp apps list
+anttp apps allow anttp://my-app
+anttp apps allow http://localhost:4200 --expires-in 900
+anttp apps block anttp://other-app
+anttp apps remove anttp://other-app
 ```
 
-Write each app as its host, without `anttp://` or `http://`, in lowercase. AntTP doesn't start if an entry is invalid.
-
-`GET http://v1.rest.api/resolve/my-app` returns the address for `content`, in lowercase. If it returns another name, look that up in the same way. Without `content`, the app stays allowed whatever its name leads to, so whoever can change the name can use your wallet.
+Your own programs can use the [admin API](admin.md) that this calls. The decisions are kept in a file (see `--permissions-file`), except those with a time limit, which also end when AntTP stops.
 
 **What this doesn't protect against:**
 

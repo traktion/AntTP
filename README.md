@@ -24,6 +24,7 @@ __IMPORTANT: AntTP has been ported to Autonomi 2.0 and mutable types are not cur
 *   **[REST API & Swagger UI](docs/rest.md)** - Interactive API documentation.
 *   **[gRPC API](docs/grpc.md)** - High-performance service interface.
 *   **[MCP Tools API](docs/mcp.md)** - Interface for AI agents.
+*   **[Admin API](docs/admin.md)** - Private API to choose which apps may write.
 *   **[Data Types](docs/data_types/)** - Detailed technical documentation for network data types.
     *   [Chunks](docs/data_types/chunks.md)
     *   [Files](docs/data_types/files.md)

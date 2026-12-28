@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 use log::{error, info};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use crate::permission::App;
+use actix_web::http::StatusCode;
+use actix_web::HttpResponse;
+use crate::permission::{App, OriginError};
 
 const VERSION: u32 = 1;
 
@@ -23,14 +25,48 @@ pub enum AppState {
     Blocked,
 }
 
+/// An app, and what was decided about it. More settings can be added later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// Always as `anttp://<host>`, or `none` for clients that send no `Origin`.
+    pub origin: String,
+    pub write: AppState,
+    /// The address that the app was allowed at, if its name could lead to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Seconds until an app that is allowed for a limited time is undecided again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionError {
-    #[error("[{0}] is shared by every app opened by path, so it can only be allowed for a limited time")]
+    #[error(transparent)]
+    Origin(#[from] OriginError),
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("nothing was found at [{0}], or it can't be looked up now, so it can't be allowed")]
+    NotFound(String),
+    #[error("[{}] is shared by every app opened by path, so it can only be allowed for a limited time", .0.origin())]
     Shared(App),
     #[error("[{0}] is not the address of an app, which is 64 lowercase hex characters")]
     Content(String),
     #[error("cannot use the permissions in [{}]: {}", .0.display(), .1)]
     File(PathBuf, io::Error),
+}
+
+impl actix_web::ResponseError for PermissionError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Origin(_) | Self::Invalid(_) | Self::Shared(_) | Self::Content(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::File(..) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        HttpResponse::build(self.status_code()).json(serde_json::json!({ "error": self.to_string() }))
+    }
 }
 
 /// What the user decided about an app, as it is saved. Unknown settings are refused, as they would be
@@ -84,19 +120,28 @@ impl Permissions {
     }
 
     fn state_at(&self, app: &App, now: SystemTime) -> AppState {
-        match self.decisions.lock().unwrap().get(app) {
-            None => AppState::Undecided,
-            Some(Decision::Blocked {}) => AppState::Blocked,
-            Some(Decision::Allowed { until: Some(until), .. }) if *until <= now => AppState::Undecided,
-            Some(Decision::Allowed { .. }) => AppState::Allowed,
-        }
+        state_of(self.decisions.lock().unwrap().get(app), now)
+    }
+
+    pub fn settings(&self, app: &App) -> AppSettings {
+        settings_of(app, self.decisions.lock().unwrap().get(app), SystemTime::now())
+    }
+
+    /// Every app that is allowed or blocked.
+    pub fn apps(&self) -> Vec<AppSettings> {
+        let now = SystemTime::now();
+        let decisions = self.decisions.lock().unwrap();
+        decisions.iter().map(|(app, decision)| settings_of(app, Some(decision), now))
+            .filter(|settings| settings.write != AppState::Undecided).collect()
     }
 
     /// Allows the app, for a limited time if `duration` is set. `content` is the address that its origin
     /// leads to now, which must be given if it could lead to another app later.
     pub fn allow(&self, app: App, content: Option<String>, duration: Option<Duration>) -> Result<(), PermissionError> {
-        // a time too far away to be represented is no limit, so it ends now instead
-        let until = duration.map(|duration| SystemTime::now().checked_add(duration).unwrap_or(SystemTime::UNIX_EPOCH));
+        let until = match duration {
+            Some(duration) => Some(SystemTime::now().checked_add(duration).ok_or(PermissionError::Invalid("the time limit is too long"))?),
+            None => None,
+        };
         let decision = Decision::Allowed { content, until };
         validate(&app, &decision)?;
         self.change(|decisions| { decisions.insert(app, decision); })
@@ -139,6 +184,25 @@ impl Permissions {
     }
 }
 
+fn state_of(decision: Option<&Decision>, now: SystemTime) -> AppState {
+    match decision {
+        None => AppState::Undecided,
+        Some(Decision::Blocked {}) => AppState::Blocked,
+        Some(Decision::Allowed { until: Some(until), .. }) if *until <= now => AppState::Undecided,
+        Some(Decision::Allowed { .. }) => AppState::Allowed,
+    }
+}
+
+fn settings_of(app: &App, decision: Option<&Decision>, now: SystemTime) -> AppSettings {
+    let mut settings = AppSettings { origin: app.origin(), write: state_of(decision, now), content: None, expires_in: None };
+    if settings.write == AppState::Allowed && let Some(Decision::Allowed { content, until }) = decision {
+        settings.content = content.clone();
+        // rounded up, as it is still allowed
+        settings.expires_in = until.map(|until| until.duration_since(now).unwrap_or_default().as_millis().div_ceil(1000) as u64);
+    }
+    settings
+}
+
 fn validate(app: &App, decision: &Decision) -> Result<(), PermissionError> {
     match decision {
         Decision::Allowed { until: None, .. } if app.is_shared() => Err(PermissionError::Shared(app.clone())),
@@ -164,23 +228,29 @@ fn load(path: &Path) -> io::Result<Decisions> {
     Ok(saved.apps)
 }
 
-/// Replaces the file, so that a crash leaves either the old one or the new one.
 fn save(path: &Path, decisions: &Decisions) -> io::Result<()> {
     let mut apps = decisions.clone();
     apps.retain(|_, decision| !matches!(decision, Decision::Allowed { until: Some(_), .. }));
     let content = serde_json::to_vec_pretty(&SavedPermissions { version: VERSION, apps })?;
+    write_private_file(path, &content)
+}
 
+/// Replaces a file, which only the user's account can read. A crash leaves either the old one or the
+/// new one.
+pub(crate) fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
     }
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".writing");
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // one left by a crash may have been given other permissions
+    let _ = fs::remove_file(&temporary);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temporary)?;
-    file.write_all(&content)?;
+    file.write_all(content)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&temporary, path)
@@ -275,8 +345,7 @@ mod tests {
         assert_eq!(permissions.state_at(&app("http://a"), after(901)), AppState::Undecided);
         assert_eq!(open(&directory).state(&app("http://a")), AppState::Undecided);
 
-        permissions.allow(app("http://a"), None, Some(Duration::MAX)).unwrap();
-        assert_eq!(permissions.state(&app("http://a")), AppState::Undecided);
+        assert!(matches!(permissions.allow(app("http://b"), None, Some(Duration::MAX)), Err(PermissionError::Invalid(_))));
     }
 
     #[test]

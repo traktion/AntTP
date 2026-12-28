@@ -1,0 +1,102 @@
+As an AntTP user
+I want a private admin API to choose which apps may write
+So that my browser can ask me and tell AntTP, but websites and apps can't
+
+## Background
+
+AntTP refuses writes from apps that the user hasn't allowed (#302). Permissions can't be set through the REST API at `//v1.rest.api`, as the apps that AntTP serves can send requests to it, and an app must not be able to allow itself. The main client will be chromium-anttp, which asks the user (traktion/chromium-anttp#11) and has a page to manage apps (traktion/chromium-anttp#10).
+
+This replaces the earlier plan, which also listed, approved and rejected held writes. Writes are no longer held, so there is no queue to approve, no cost to estimate and nothing to watch.
+
+## Proposal: a separate port, with a token
+
+Serve the admin API on its own port, e.g. `127.0.0.1:18886`. This works in the same way on Linux, macOS and Windows, with no need for Unix sockets or named pipes. chromium-anttp sends all web page traffic to the proxy port (18888), so its pages don't reach the admin port.
+
+The port alone isn't enough, as another browser, other local programs and (on Android) other apps can still connect to it. So it must:
+
+- only ever listen on loopback, whatever `--listen-address` is set to
+- require a random token on every request, created at each start and saved in a file that only the user's account can read
+- refuse any request with an `Origin` header, and any with a `Host` that isn't loopback
+- send no CORS headers
+- not be reachable through the proxy port, including with `CONNECT` (which only forwards to AntTP's own HTTPS port today, so this needs a test to keep it that way)
+
+This doesn't protect against malware running under the user's own account, which could read the token.
+
+When AntTP is embedded as a library (traktion/chromium-anttp#9, and on Android), the same calls should be available as functions, with no port or token. Both use the `permission` module from #302.
+
+Given a request without the right token, or with an `Origin` header
+When it is sent to the admin port
+Then it is refused and nothing is changed
+
+Given an app that is undecided
+When it is allowed
+Then its next write is run, without restarting AntTP
+
+Given an app that is allowed for a limited time
+When the time runs out, or AntTP restarts
+Then it is undecided again
+
+Given an app that is allowed or blocked
+When its entry is removed
+Then it is undecided again
+
+## Calls
+
+| Call | What it does |
+|---|---|
+| `GET /apps` | Lists the apps and their settings |
+| `GET /apps?origin=...` | One app, including whether it is undecided. The browser uses this to decide whether to ask the user |
+| `PUT /apps` | Adds or changes an app |
+| `DELETE /apps?origin=...` | Removes an app |
+
+For example:
+
+```json
+{ "origin": "anttp://my-app", "write": "allowed", "expires_in": 900 }
+```
+
+- `write` is `allowed` or `blocked`. `expires_in` is in seconds, and optional.
+- The origin can be given as `http://` or `anttp://`. It is saved in one form.
+- For a PNR name, AntTP saves the address it resolves to. If it can't be resolved, the call fails.
+- `localhost` and loopback addresses are refused without `expires_in`, as every app opened by path shares them.
+- `"origin": "none"` is the shared entry for clients that send no `Origin`, e.g. curl. #380 extends it to MCP and gRPC.
+- Each setting is separate, so that setting another one later (e.g. the filter in #364) never allows writes.
+
+Include a small command-line client, so that this can be tested, and used without chromium-anttp.
+
+Later, on the same port: cancel and retry (#299), flush and clear (#288), and contacts (#360).
+
+## What the browser does
+
+1. A call to an API host fails with a CORS error, which `AnttpURLLoader` sees in the browser process (see #302).
+2. The browser looks up the app with `GET /apps?origin=...`, using the origin it knows, not one given by the page.
+3. If the app is undecided, it asks the user, and sends the answer with `PUT /apps`.
+4. The user tries again in the app.
+
+A blocked app isn't asked about again. The browser should also limit how often an app can cause a prompt that the user has dismissed. It needs its own direct connection to the port, as the profile's normal one goes through the proxy, and must never pass the token to a page.
+
+## To work out
+
+- The port number and the CLI option for it.
+- Where the token file goes on each platform, and how the browser finds it.
+
+## Order
+
+Release together with #302.
+
+## Done when
+
+- Apps can be listed, allowed, allowed for a limited time, blocked and removed from the command line, and changes apply to the next request.
+- Tests show that requests with no token, a wrong token, an `Origin` header or another `Host` are refused, and that the admin API can't be reached through the proxy port.
+- The admin calls can also be made as library functions.
+- The docs cover the port, the token and what they don't protect against.
+- The spec file for this issue is included, and the patch version is bumped.
+
+## Amendments
+
+- The port is `18886`, set with `--admin-port`, and is only open with `--app-permissions`. It is always on `127.0.0.1`
+- The token is in `admin-token` in AntTP's data directory, set with `--admin-token-file`, which is where the browser finds it. It is written once AntTP has the port, so a second AntTP can't replace the token of one that is running
+- The command line is `anttp apps list`, `allow`, `block` and `remove`
+- `GET /apps` returns `{ "apps": [...] }`, without the apps whose time has run out
+- An app that has AntTP inside it starts it with `run_embedded_server`, which sends back a `PermissionService` and doesn't open the port
+- A blocked app can't have a time limit

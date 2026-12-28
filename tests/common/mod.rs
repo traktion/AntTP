@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anttp::config::anttp_config::AntTpConfig;
+use anttp::service::permission_service::PermissionService;
 use clap::Parser;
 use reqwest::{Client, Method, RequestBuilder};
 use rmcp::{RoleClient, ServiceExt};
@@ -38,6 +39,9 @@ pub struct TestServer {
     pub base_url: String,
     /// Empty for a server started without gRPC.
     pub grpc_url: String,
+    /// Where the admin API is, and its token, for a server started with `--app-permissions`.
+    pub admin_address: SocketAddr,
+    pub admin_token_file: PathBuf,
 }
 
 static SERVER: OnceLock<TestServer> = OnceLock::new();
@@ -58,12 +62,30 @@ pub fn server(options: impl FnOnce() -> ServerOptions) -> &'static TestServer {
 
 /// Starts a server of its own, which is not shared. Its name must be unique in the test binary.
 pub fn start_server(options: ServerOptions) -> TestServer {
+    start(options, run_server)
+}
+
+/// As [`start_server`], but as an app that has AntTP inside it does. It needs `--app-permissions`.
+pub fn start_embedded_server(options: ServerOptions) -> (TestServer, PermissionService) {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let server = start(options, |config| {
+        install_crypto_provider();
+        anttp::run_embedded_server(config, sender)
+    });
+    // sent before the server is ready for requests, which `start` waits for
+    let mut receiver = receiver;
+    (server, receiver.try_recv().expect("the permission service was not sent"))
+}
+
+fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: impl FnOnce(AntTpConfig) -> F + Send + 'static) -> TestServer {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let listen_address = free_local_address();
     let https_listen_address = free_local_address();
     let grpc_listen_address = free_local_address();
+    let admin_address = free_local_address();
     let cache_dir = clean_cache_dir(options.name);
+    let admin_token_file = cache_dir.join("admin-token");
 
     let mut args: Vec<String> = vec![
         "anttp".into(),
@@ -73,6 +95,8 @@ pub fn start_server(options: ServerOptions) -> TestServer {
         "--map-cache-directory".into(), cache_dir.join("cache").to_string_lossy().into_owned(),
         "--queue-directory".into(), cache_dir.join("queue").to_string_lossy().into_owned(),
         "--grpc-listen-address".into(), grpc_listen_address.to_string(),
+        "--admin-port".into(), admin_address.port().to_string(),
+        "--admin-token-file".into(), admin_token_file.to_string_lossy().into_owned(),
         "--immutable-disk-cache-size".into(), "64".into(),
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)
         "--immutable-memory-cache-size".into(), "4096".into(),
@@ -86,7 +110,7 @@ pub fn start_server(options: ServerOptions) -> TestServer {
 
     let server_thread = thread::Builder::new()
         .name(format!("anttp-{}", options.name))
-        .spawn(move || actix_web::rt::System::new().block_on(run_server(config)))
+        .spawn(move || actix_web::rt::System::new().block_on(run(config)))
         .expect("failed to spawn test server thread");
 
     // gRPC is left out of the build if protoc is not installed
@@ -102,15 +126,19 @@ pub fn start_server(options: ServerOptions) -> TestServer {
         thread::sleep(Duration::from_millis(100));
     }
 
-    TestServer { base_url: format!("http://{}", listen_address), grpc_url: format!("http://{}", grpc_listen_address) }
+    TestServer { base_url: format!("http://{}", listen_address), grpc_url: format!("http://{}", grpc_listen_address), admin_address, admin_token_file }
 }
 
 /// Runs AntTP until it stops. The MCP test client adds a second cryptography provider to the build,
 /// so rustls has to be told to use the one AntTP has when it is built by itself.
 pub async fn run_server(config: AntTpConfig) -> std::io::Result<()> {
+    install_crypto_provider();
+    anttp::run_server(config).await
+}
+
+fn install_crypto_provider() {
     // fails if it is set already, which is fine
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    anttp::run_server(config).await
 }
 
 fn free_local_address() -> SocketAddr {

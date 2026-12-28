@@ -12,11 +12,10 @@ use actix_web::http::Method;
 use actix_web::middleware::Next;
 use actix_web::web::Data;
 use actix_web::HttpResponse;
-use crate::permission::{App, OriginError, State};
 use log::info;
 use serde_json::json;
 use crate::reserved_host::{self, ReservedHost};
-use crate::service::permission_service::PermissionService;
+use crate::permission::{App, OriginError, Permissions, AppState};
 
 /// Where an app can find out whether it may write.
 pub const PERMISSIONS_PATH: &str = "/permissions";
@@ -27,17 +26,18 @@ const PRIVATE_PATHS: [&str; 2] = ["command", "queue"];
 pub fn app_of(headers: &HeaderMap) -> Result<App, OriginError> {
     let mut origins = headers.get_all(header::ORIGIN);
     match (origins.next(), origins.next()) {
-        (None, _) => Ok(App::NoOrigin),
-        (Some(origin), None) => origin.to_str().unwrap_or_default().parse().map(App::Origin),
+        (None, _) => Ok(App::without_origin()),
+        (Some(origin), None) => origin.to_str().unwrap_or_default().parse(),
         // browsers only send one
-        (Some(_), Some(_)) => "".parse().map(App::Origin),
+        (Some(_), Some(_)) => "".parse(),
     }
 }
 
 /// Whether a request needs permission: every REST API request does, except to read public data. A
-/// preflight needs what the request it asks for does.
+/// preflight needs what the request it asks for does. `CONNECT` doesn't: it only opens a tunnel to AntTP's
+/// own HTTPS listener, where each request in it is checked.
 fn needs_permission(request: &RequestHead) -> bool {
-    if reserved_host::of_request(request) != Some(ReservedHost::RestApi) {
+    if request.method == Method::CONNECT || reserved_host::of_request(request) != Some(ReservedHost::RestApi) {
         return false;
     }
     let requested_method = request.headers.get(header::ACCESS_CONTROL_REQUEST_METHOD).filter(|_| request.method == Method::OPTIONS);
@@ -53,7 +53,7 @@ fn needs_permission(request: &RequestHead) -> bool {
 
 /// Middleware that only passes on the requests of apps that are allowed.
 pub async fn check<B: MessageBody>(
-    permission_service: Data<PermissionService>,
+    permissions: Data<Permissions>,
     request: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
@@ -62,13 +62,13 @@ pub async fn check<B: MessageBody>(
     }
     let app = app_of(request.headers());
     let state = match &app {
-        Ok(app) => permission_service.state(app).await,
-        Err(_) => State::Blocked,
+        Ok(app) => permissions.state(app),
+        Err(_) => AppState::Blocked,
     };
-    if state == State::Allowed {
+    if state == AppState::Allowed {
         return Ok(next.call(request).await?.map_into_left_body());
     }
-    let app = app.map_or_else(|e| e.to_string(), |app| format!("[{}]", app));
+    let app = app.map_or_else(|e| e.to_string(), |app| format!("[{}]", app.origin()));
     info!("refused {} {} from {}, which is {:?}", request.method(), request.path(), app, state);
     // only clients other than browsers can read this
     let response = HttpResponse::Forbidden()
@@ -91,14 +91,12 @@ mod tests {
     use crate::config::anttp_config::AntTpConfig;
     use crate::controller::permission_controller;
     use crate::cors::build_cors;
-    use crate::service::permission_service::tests::service;
 
     const APP: &str = "http://my-app";
     const API: &str = "http://v1.rest.api";
 
     struct Server {
-        permissions: Data<PermissionService>,
-        content: Arc<std::sync::Mutex<Option<String>>>,
+        permissions: Data<Permissions>,
         /// How many requests reached a handler.
         handled: Arc<AtomicUsize>,
         _directory: tempfile::TempDir,
@@ -107,8 +105,8 @@ mod tests {
     impl Server {
         fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
-            let (permissions, content) = service(&directory, "1");
-            Self { permissions: Data::new(permissions), content, handled: Default::default(), _directory: directory }
+            let permissions = Permissions::open(directory.path().join("permissions.json")).unwrap();
+            Self { permissions: Data::new(permissions), handled: Default::default(), _directory: directory }
         }
 
         /// The status of the response, the origin that may read it, and whether the request was handled.
@@ -159,7 +157,7 @@ mod tests {
         assert_eq!(server.call(preflight(APP, "POST", "/pointer")).await, (StatusCode::FORBIDDEN, None, false));
         assert_eq!(server.call(write()).await, (StatusCode::FORBIDDEN, None, false));
 
-        server.permissions.allow(APP.parse().unwrap(), None).await.unwrap();
+        server.permissions.allow(APP.parse().unwrap(), Some(hex::encode([1; 32])), None).unwrap();
         assert_eq!(server.call(preflight(APP, "POST", "/pointer")).await, (StatusCode::OK, Some(APP.to_string()), false));
         assert_eq!(server.call(write()).await, (StatusCode::OK, Some(APP.to_string()), true));
         // the same app, and it is given the origin that it sent
@@ -175,22 +173,24 @@ mod tests {
     #[actix_web::test]
     async fn test_permission_ends_with_its_time_limit_or_content() {
         let server = Server::new();
-        server.permissions.allow(APP.parse().unwrap(), Some(Duration::from_millis(200))).await.unwrap();
+        server.permissions.allow(APP.parse().unwrap(), None, Some(Duration::from_millis(200))).unwrap();
         assert!(server.can_write(APP).await);
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(!server.can_write(APP).await);
 
-        server.permissions.allow(APP.parse().unwrap(), None).await.unwrap();
+        server.permissions.allow(APP.parse().unwrap(), Some(hex::encode([1; 32])), None).unwrap();
         assert!(server.can_write(APP).await);
-        *server.content.lock().unwrap() = Some("2".to_string());
-        assert!(!server.can_write(APP).await);
+        for byte in [2, 1] {
+            server.permissions.content_served("my-app", &hex::encode([byte; 32]));
+            assert!(!server.can_write(APP).await);
+        }
     }
 
     #[actix_web::test]
     async fn test_origins_that_cannot_be_allowed() {
         let server = Server::new();
-        server.permissions.allow(APP.parse().unwrap(), None).await.unwrap();
-        server.permissions.allow(App::NoOrigin, None).await.unwrap();
+        server.permissions.allow(APP.parse().unwrap(), Some(hex::encode([1; 32])), None).unwrap();
+        server.permissions.allow(App::without_origin(), None, None).unwrap();
         // listed for CORS only, which doesn't allow writes
         for origin in ["null", "https://my-app", "", "none", "http://listed", "http://my-app.other"] {
             assert!(!server.can_write(origin).await, "{}", origin);
@@ -204,7 +204,7 @@ mod tests {
         let server = Server::new();
         let write = || server.is_handled(Method::POST, None, "http://v1.rest.api/crypto/sign");
         assert!(!write().await);
-        server.permissions.allow(App::NoOrigin, None).await.unwrap();
+        server.permissions.allow(App::without_origin(), None, None).unwrap();
         assert!(write().await);
         assert!(!server.can_write(APP).await);
     }
@@ -265,9 +265,16 @@ mod tests {
         assert_eq!(get(Some(APP)).await, json!({ "origin": "anttp://my-app", "state": "undecided" }));
         assert_eq!(get(None).await, json!({ "origin": "none", "state": "undecided" }));
         assert_eq!(get(Some("null")).await, json!({ "origin": "null", "state": "blocked" }));
-        server.permissions.allow(APP.parse().unwrap(), None).await.unwrap();
+        server.permissions.allow(APP.parse().unwrap(), Some(hex::encode([1; 32])), None).unwrap();
         assert_eq!(get(Some(APP)).await["state"], "allowed");
         server.permissions.block(APP.parse().unwrap()).unwrap();
         assert_eq!(get(Some(APP)).await["state"], "blocked");
+    }
+
+    #[actix_web::test]
+    async fn test_tunnel_to_the_api_needs_no_permission() {
+        let server = Server::new();
+        let request = TestRequest::default().method(Method::CONNECT).uri("v1.rest.api:443");
+        assert_eq!(server.call(request).await, (StatusCode::OK, None, true));
     }
 }

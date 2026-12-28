@@ -1,9 +1,20 @@
 use actix_web::http::header;
 use actix_web::web::Data;
 use actix_web::{HttpRequest, HttpResponse};
-use crate::permission::State;
+use serde::Serialize;
+use utoipa::ToSchema;
 use crate::permission::middleware::app_of;
-use crate::service::permission_service::{AppPermission, PermissionService};
+use crate::permission::{Permissions, AppState};
+
+/// The caller's own permission.
+#[derive(Serialize, ToSchema)]
+pub struct AppPermission {
+    /// The app, always as `anttp://<host>`, or `none` for a client that sends no `Origin`. It is `null`
+    /// for an origin that can't be allowed.
+    #[schema(example = "anttp://my-app")]
+    origin: String,
+    state: AppState,
+}
 
 #[utoipa::path(
     get,
@@ -13,13 +24,11 @@ use crate::service::permission_service::{AppPermission, PermissionService};
         (status = NOT_FOUND, description = "AntTP was started without --app-permissions")
     ),
 )]
-pub async fn get_permissions(request: HttpRequest, permission_service: Data<PermissionService>) -> HttpResponse {
-    let (origin, state) = match app_of(request.headers()) {
-        Ok(app) => (app.to_string(), permission_service.state(&app).await),
-        // e.g. a sandboxed frame, which can't be allowed
-        Err(_) => ("null".to_string(), State::Blocked),
+pub async fn get_permissions(request: HttpRequest, permissions: Data<Permissions>) -> HttpResponse {
+    let permission = match app_of(request.headers()) {
+        Ok(app) => AppPermission { origin: app.origin(), state: permissions.state(&app) },
+        // e.g. a sandboxed frame
+        Err(_) => AppPermission { origin: "null".to_string(), state: AppState::Blocked },
     };
-    HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(AppPermission { origin, state: state.into() })
+    HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-store")).json(permission)
 }

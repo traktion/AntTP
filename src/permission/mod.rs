@@ -1,13 +1,13 @@
 //! Which apps may write through AntTP.
 //!
 //! An app is known by the origin that browsers send with its requests. It is undecided until the
-//! user allows or blocks it. [`origin`] and [`permissions`] know nothing of HTTP servers or of what is
-//! written: they only parse origins, keep the decisions, and answer whether an app is allowed.
-//! [`middleware`] applies that to requests.
+//! user allows or blocks it. [`Permissions`] keeps the decisions, and [`middleware`] applies them to
+//! requests. An app allowed by name is undecided again once other content is served at that name,
+//! which the resolver reports, so that checking a request never needs a lookup.
 
+mod app;
 pub mod middleware;
-mod origin;
 mod permissions;
 
-pub use origin::{App, Origin, OriginError};
-pub use permissions::{PermissionError, Permissions, State};
+pub use app::{App, OriginError};
+pub use permissions::{PermissionError, Permissions, AppState};

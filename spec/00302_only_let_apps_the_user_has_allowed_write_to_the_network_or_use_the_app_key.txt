@@ -114,4 +114,8 @@ After #344. It no longer depends on #288. Release it together with #303, as perm
 
 ## Amendments
 
-- The check is in its own module, `src/permission`, rather than in a separate `anttp-permissions` crate. The part that keeps the decisions still has no dependency on actix, tonic or the commands.
+- The check is in its own module, `src/permission`, rather than in a separate `anttp-permissions` crate.
+- Given an app that is allowed by name, when other content is served at that name, then it is undecided, and stays so if the name leads back to the allowed content, as pages of the other version may still be open
+- Given an app that is allowed by name, when the name changes but the new content hasn't been opened, then the app is still allowed. The resolver reports what it serves, so checking a request needs no lookup, and a network error can't change an app's state
+- The file has each app by its host, without a scheme, so that one app can't have two entries. Clients that send no `Origin` are `(none)` there, as an app could be named `none`
+- `CONNECT` needs no permission, as the requests inside the tunnel are checked

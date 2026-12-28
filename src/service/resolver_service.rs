@@ -4,6 +4,7 @@ use hex::{FromHex, ToHex};
 use log::{debug, error, info};
 use mockall::mock;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 #[double]
 use crate::client::ArchiveCachingClient;
 /*#[double]
@@ -40,8 +41,6 @@ pub struct ResolvedAddress {
     pub identity: Option<String>,
 }
 
-/// Most names followed from a host to the address it leads to.
-const MAX_NAME_HOPS: usize = 10;
 /// BLAKE3 derive-key context for the ETag of a text. It differs from the address of a chunk with the same
 /// content, as that is served with another content type.
 const TEXT_ETAG_CONTEXT: &str = "anttp.pnr.text.etag.v1";
@@ -64,6 +63,9 @@ impl ResolvedAddress {
     }
 }
 
+/// Told of each host that content is resolved for, and the address of that content, before it is served.
+pub type ContentObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ResolverService {
     archive_caching_client: ArchiveCachingClient,
@@ -72,6 +74,7 @@ pub struct ResolverService {
     bookmark_resolver: Data<tokio::sync::Mutex<BookmarkResolver>>,*/
     pointer_name_resolver: Data<PointerNameResolver>,
     ttl_default: u64,
+    content_observer: Option<ContentObserver>,
 }
 
 impl ResolverService {
@@ -82,7 +85,12 @@ impl ResolverService {
                pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
     ) -> ResolverService {
-        ResolverService { archive_caching_client, /*pointer_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default }
+        ResolverService { archive_caching_client, /*pointer_caching_client,*/ /*access_checker, bookmark_resolver,*/ pointer_name_resolver, ttl_default, content_observer: None }
+    }
+
+    pub fn with_content_observer(mut self, content_observer: Option<ContentObserver>) -> Self {
+        self.content_observer = content_observer;
+        self
     }
 }
 
@@ -95,6 +103,7 @@ mock! {
                pointer_name_resolver: Data<PointerNameResolver>,
                ttl_default: u64,
         ) -> Self;
+        pub fn with_content_observer(self, content_observer: Option<ContentObserver>) -> Self;
         pub async fn resolve(&self,
                              hostname: &str,
                              path: &str,
@@ -104,7 +113,6 @@ mock! {
         pub fn is_mutable_address(&self, hex_address: &String) -> bool;
         pub async fn resolve_bookmark(&self, name: &String) -> Option<String>;
         pub async fn resolve_name(&self, name: &String) -> Option<String>;
-        pub async fn resolve_site(&self, hostname: &str) -> Option<String>;
     }
     impl Clone for ResolverService {
         fn clone(&self) -> Self;
@@ -124,8 +132,12 @@ impl ResolverService {
         let (source, file_path) = split_source(site_name(hostname), path);
         /*let is_allowed_default = self.access_checker.lock().await.is_allowed_default();*/
         let is_allowed_default = true;
-        self.resolve_archive_or_file(
-            &source, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await
+        let resolved = self.resolve_archive_or_file(
+            &source, &file_path, false, is_allowed_default, headers, 0, self.ttl_default).await?;
+        if let (Some(content_observer), Some(resolved)) = (&self.content_observer, &resolved) {
+            content_observer(hostname, &hex::encode(resolved.xor_name));
+        }
+        Ok(resolved)
     }
 
     async fn resolve_archive_or_file(
@@ -138,7 +150,7 @@ impl ResolverService {
         iteration: usize,
         ttl: u64,
     ) -> Result<Option<ResolvedAddress>, GetError> {
-        if iteration > MAX_NAME_HOPS {
+        if iteration > 10 {
             error!("cyclic reference loop - resolve aborting");
             Ok(None)
         } else if self.is_bookmark(archive_directory).await {
@@ -265,19 +277,6 @@ impl ResolverService {
         }
     }
 
-    /// The address of the site that a host is for, following names as [`Self::resolve`] does. There is
-    /// none for AntTP itself (an IP address or `localhost`), or for a name that leads to a text.
-    pub async fn resolve_site(&self, hostname: &str) -> Option<String> {
-        let mut site = site_name(hostname).to_string();
-        for _ in 0..=MAX_NAME_HOPS {
-            if self.is_immutable_address(&site) {
-                return Some(site.to_lowercase());
-            }
-            site = self.resolve_name(&site).await?;
-        }
-        None
-    }
-
     pub async fn resolve_name_item(&self, name: &String) -> Option<Resolve> {
         self.resolve_name(name).await.map(|resolved_address| Resolve {
             name: name.clone(),
@@ -361,21 +360,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_site_is_the_address_of_the_host() {
-        let mut mock_pnr = MockPointerNameResolver::default();
-        mock_pnr.expect_resolve().returning(|name| match name.as_str() {
-            "site" => Some(ResolvedRecord::address(TARGET_ADDRESS.to_string(), 60)),
-            "note" => Some(ResolvedRecord::text("a text".to_string(), 60)),
-            "loop" => Some(ResolvedRecord::address("loop".to_string(), 60)),
-            _ => None,
-        });
-        let service = create_test_service(MockArchiveCachingClient::default(), mock_pnr);
-        for host in ["site", "site:8080", "site.localhost:18888", TARGET_ADDRESS, &TARGET_ADDRESS.to_uppercase()] {
-            assert_eq!(service.resolve_site(host).await.as_deref(), Some(TARGET_ADDRESS), "{}", host);
-        }
-        for host in ["note", "loop", "other", "localhost:18888", "127.0.0.1", "[::1]:18888", ""] {
-            assert_eq!(service.resolve_site(host).await, None, "{}", host);
-        }
+    async fn test_observer_is_told_what_each_host_leads_to() {
+        let mut mock_archive = MockArchiveCachingClient::default();
+        mock_archive.expect_archive_get().returning(|_| Err(ArchiveError::GetError(GetError::RecordNotFound("test".to_string()))));
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let observed = seen.clone();
+        let service = create_test_service(mock_archive, pnr_resolving("my-site", 60))
+            .with_content_observer(Some(Arc::new(move |host, address| observed.lock().unwrap().push((host.to_string(), address.to_string())))));
+
+        let mut not_modified = HeaderMap::new();
+        not_modified.insert(IF_NONE_MATCH, TARGET_ADDRESS.parse().unwrap());
+        service.resolve("my-site", "page", &HeaderMap::new()).await.unwrap().unwrap();
+        service.resolve("my-site:8080", "", &not_modified).await.unwrap().unwrap();
+        // nothing is served, e.g. as the name can't be looked up
+        assert!(service.resolve("unknown", "", &HeaderMap::new()).await.unwrap().is_none());
+        let expected = ["my-site", "my-site:8080"].map(|host| (host.to_string(), TARGET_ADDRESS.to_string()));
+        assert_eq!(*seen.lock().unwrap(), expected);
     }
 
     #[tokio::test]

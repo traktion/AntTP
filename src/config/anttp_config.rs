@@ -131,8 +131,8 @@ pub struct AntTpConfig {
     #[arg(long, value_delimiter = ',', value_parser = parse_origin)]
     pub cors_allowed_origins: Vec<String>,
 
-    /// Only let apps that the user has allowed write through the REST API, use the app key, or list
-    /// the commands. Replaces --cors-allowed-origins for the REST API
+    /// Only let apps that the user has allowed write through the REST API, sign or decrypt with the app
+    /// key, or list the commands. Replaces --cors-allowed-origins for the REST API
     #[arg(long, default_value_t = false)]
     pub app_permissions: bool,
 

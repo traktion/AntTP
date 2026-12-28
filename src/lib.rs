@@ -83,11 +83,12 @@ use crate::service::content_hash_service::ContentHashService;
 use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
-use crate::permission::Permissions;
-use crate::service::permission_service::{AppPermission, AppState, PermissionService};
+use crate::controller::permission_controller::AppPermission;
+use crate::permission::{AppState, Permissions};
 use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
+use crate::service::resolver_service::ContentObserver;
 use crate::tool::McpTool;
 #[cfg(not(grpc_disabled))]
 use crate::grpc::archive_handler::{ArchiveHandler, ArchiveServiceServer};
@@ -332,20 +333,24 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
     let access_checker_data = hydrate_access_checker(
         &ant_tp_config, &command_executor, &caching_client, &streaming_client, &bookmark_resolver_data, &pointer_name_resolver_data).await;*/
 
+    // before listening, so that AntTP doesn't start if it can't be read
+    let permissions_data = if ant_tp_config.app_permissions {
+        Some(Data::new(Permissions::open(&ant_tp_config.permissions_file).map_err(|e| startup_error(e.to_string()))?))
+    } else {
+        None
+    };
+    // an app allowed by name has to be allowed again once the name leads elsewhere
+    let content_observer = permissions_data.clone().map(|permissions| -> ContentObserver {
+        Arc::new(move |host, address| permissions.content_served(host, address))
+    });
+
     let resolver_service_data = Data::new(
         ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
+            .with_content_observer(content_observer)
     );
 
     // schedule idle disconnects for client_harness
     Runner::new().add(Box::new(caching_client_data.get_ref().clone())).run().await;
-
-    // before listening, so that AntTP doesn't start if it can't be read
-    let permissions = if ant_tp_config.app_permissions {
-        Some(Permissions::open(&ant_tp_config.permissions_file).map_err(|e| startup_error(e.to_string()))?)
-    } else {
-        None
-    };
-    let permission_service_data = permissions.map(|permissions| Data::new(PermissionService::new(permissions, resolver_service_data.get_ref().clone())));
 
     // define services
     let file_service = FileService::new(chunk_caching_client.clone(), ant_tp_config.download_threads);
@@ -457,8 +462,8 @@ pub async fn run_server(mut ant_tp_config: AntTpConfig) -> io::Result<()> {
                     .default_service(web::to(reserved_host::not_found))
             );
         }
-        if let Some(permission_service_data) = &permission_service_data {
-            app = app.app_data(permission_service_data.clone());
+        if let Some(permissions_data) = &permissions_data {
+            app = app.app_data(permissions_data.clone());
         }
         let app = app
             .service(

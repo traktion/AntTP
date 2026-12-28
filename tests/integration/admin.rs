@@ -147,6 +147,17 @@ async fn apps_are_managed_from_the_command_line() {
 
     assert_eq!(run(&["list"]), ok("No apps are allowed or blocked"));
     write(&api, "http://localhost:4200", 403).await;
+    // the command that a refusal gives has to work
+    for (origin, expected) in [(Some("http://localhost:4300"), "anttp://localhost:4300 allowed, for 3600 seconds"), (None, "none allowed")] {
+        let mut request = api.post("http://v1.rest.api/binary/chunk").body("refused");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let refusal = send_json(request, 403).await;
+        let command = str_field(&refusal, "error").split_once("anttp apps ").unwrap().1;
+        assert_eq!(run(&command.split(' ').collect::<Vec<_>>()), ok(expected));
+        run(&["remove", origin.unwrap_or("none")]);
+    }
     let (_, allowed) = run(&["allow", "http://localhost:4200", "--expires-in", "900"]);
     assert_eq!(allowed, "anttp://localhost:4200 allowed, for 900 seconds");
     write(&api, "http://localhost:4200", 201).await;
@@ -156,6 +167,8 @@ async fn apps_are_managed_from_the_command_line() {
     assert_eq!(list.lines().count(), 3, "{}", list);
     assert_eq!(run(&["remove", "none"]), ok("none undecided"));
 
+    let (is_ok, error) = run(&["allow", "http://localhost:4300"]);
+    assert!(!is_ok && error.contains("--expires-in"), "{}", error);
     let (is_ok, error) = run(&["allow", "my-app"]);
     assert!(!is_ok && error.contains("is not the origin of an app"), "{}", error);
 }

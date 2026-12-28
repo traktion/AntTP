@@ -47,7 +47,7 @@ pub enum PermissionError {
     Invalid(&'static str),
     #[error("nothing was found at [{0}], or it can't be looked up now, so it can't be allowed")]
     NotFound(String),
-    #[error("[{}] is shared by every app opened by path, so it can only be allowed for a limited time", .0.origin())]
+    #[error("[{}] is shared by every app opened by path, so it can only be allowed for a limited time, with expires_in (--expires-in on the command line)", .0.origin())]
     Shared(App),
     #[error("[{0}] is not the address of an app, which is 64 lowercase hex characters")]
     Content(String),

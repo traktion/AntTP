@@ -69,7 +69,9 @@ pub async fn check<B: MessageBody>(
         return Ok(next.call(request).await?.map_into_left_body());
     }
     let error = match &app {
-        Ok(app) => format!("[{0}] is not allowed to use this API. To allow it, run: anttp apps allow {0}", app.origin()),
+        Ok(app) => format!("[{0}] is not allowed to use this API. To allow it, run: anttp apps allow {0}{1}", app.origin(),
+            // it can only be allowed for a limited time
+            if app.is_shared() { " --expires-in 3600" } else { "" }),
         Err(e) => format!("{}, so it can't be allowed to use this API", e),
     };
     info!("refused {} {}, as it is {:?}: {}", request.method(), request.path(), state, error);

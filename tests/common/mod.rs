@@ -62,19 +62,36 @@ pub fn server(options: impl FnOnce() -> ServerOptions) -> &'static TestServer {
 
 /// Starts a server of its own, which is not shared. Its name must be unique in the test binary.
 pub fn start_server(options: ServerOptions) -> TestServer {
-    start(options, run_server)
+    let has_admin_api = options.extra_args.iter().any(|arg| arg == "--app-permissions");
+    let server = start(options, run_server);
+    // written last, once the admin port is open
+    if has_admin_api {
+        wait_for("the admin token", || server.admin_token_file.exists().then_some(()));
+    }
+    server
 }
 
 /// As [`start_server`], but as an app that has AntTP inside it does. It needs `--app-permissions`.
 pub fn start_embedded_server(options: ServerOptions) -> (TestServer, PermissionService) {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
     let server = start(options, |config| {
         install_crypto_provider();
         anttp::run_embedded_server(config, sender)
     });
-    // sent before the server is ready for requests, which `start` waits for
-    let mut receiver = receiver;
-    (server, receiver.try_recv().expect("the permission service was not sent"))
+    let permission_service = wait_for("the permission service", || receiver.try_recv().ok());
+    (server, permission_service)
+}
+
+/// Waits for a server that already accepts connections to finish starting.
+fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = get() {
+            return value;
+        }
+        assert!(started.elapsed() < STARTUP_TIMEOUT, "{} was not ready within {:?}", what, STARTUP_TIMEOUT);
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: impl FnOnce(AntTpConfig) -> F + Send + 'static) -> TestServer {

@@ -100,3 +100,5 @@ Release together with #302.
 - `GET /apps` returns `{ "apps": [...] }`, without the apps whose time has run out
 - An app that has AntTP inside it starts it with `run_embedded_server`, which sends back a `PermissionService` and doesn't open the port
 - A blocked app can't have a time limit
+- Given an app that is allowed by name, when the zone of its name can't be fetched, then the name isn't resolved and the app stays allowed. Before, the address of the zone was taken for the app's content
+- Given an app on `localhost` or an IP address without permission, when it is refused, then the command in the error includes `--expires-in`, as it can only be allowed for a limited time

@@ -27,7 +27,7 @@ pub enum CreateError {
     Encryption(String),
     #[error("serialization failed: {0}")]
     Serialization(String),
-    #[error("source data missing: {0}")]
+    #[error("local storage failed: {0}")]
     TemporaryStorage(String),
     #[error("write queue is full: {0}")]
     QueueFull(String),
@@ -81,7 +81,7 @@ pub enum UpdateError {
     NotDerivedAddress(String),
     #[error("app key missing: {0}")]
     AppKeyMissing(String),
-    #[error("source data missing: {0}")]
+    #[error("local storage failed: {0}")]
     TemporaryStorage(String),
     #[error("write queue is full: {0}")]
     QueueFull(String),

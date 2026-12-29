@@ -11,7 +11,7 @@ use crate::client::Written;
 use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::command::chunk::create_chunk_command::CreateChunkCommand;
 use crate::error::chunk_error::ChunkError;
-use crate::error::GetError;
+use crate::error::{CreateError, GetError};
 use crate::controller::StoreType;
 
 #[derive(Clone)]
@@ -63,7 +63,17 @@ impl ChunkCachingClient {
         }
         // only once the write is accepted, so a refused one is not served
         debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
-        self.caching_client.get_hybrid_cache().insert(hex::encode(chunk.address), Vec::from(chunk.content.clone()));
+        let cache = self.caching_client.get_hybrid_cache();
+        let key = hex::encode(chunk.address);
+        match store_type {
+            StoreType::Memory => cache.insert_unverified(key, chunk.content.to_vec()),
+            // the only copy
+            StoreType::Disk => cache.insert_reliably(vec![(key, chunk.content.clone())]).await.map_err(CreateError::from)?,
+            StoreType::Network => if let Err(e) = cache.insert_reliably(vec![(key.clone(), chunk.content.clone())]).await {
+                // the write is already queued, so an error could make the client pay for it again
+                warn!("chunk [{}] will be read from the network once it leaves memory, as it is not in the disk cache: {}", key, e);
+            },
+        }
         Ok(Written::new(chunk.address, command_id))
     }
 
@@ -138,6 +148,7 @@ mod tests {
     use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
     use crate::client::hybrid_cache_ext::HybridCacheExt;
+    use crate::client::hybrid_cache_ext::test_utils::disk_cache;
 
     async fn fetch_error(error: anyhow::Error) -> ChunkError {
         let hybrid_cache = HybridCacheBuilder::new().memory(1024).storage().build().await.unwrap();
@@ -174,5 +185,40 @@ mod tests {
         caching_client.expect_get_queue_store().return_const(store);
         let read = ChunkCachingClient::new(caching_client).chunk_get_internal(&chunk.address).await.unwrap();
         assert_eq!(read.content, chunk.content);
+    }
+
+    /// A client whose disk cache is in `directory`, and refuses every write if `is_broken`.
+    async fn disk_client(directory: &std::path::Path, is_broken: bool) -> ChunkCachingClient {
+        let store = Arc::new(QueueStore::closed("unused"));
+        let harness = ClientHarness::new(evmlib::Network::ArbitrumOne, AntTpConfig::parse_from(&["anttp"]), store.clone());
+        let mut caching_client = CachingClient::default();
+        caching_client.expect_get_hybrid_cache().return_const(Data::new(disk_cache(directory, 64, is_broken).await));
+        caching_client.expect_get_client_harness().return_const(Data::new(Mutex::new(harness)));
+        caching_client.expect_get_queue_store().return_const(store);
+        caching_client.expect_send_create_command().returning(|command| Ok(command.id()));
+        ChunkCachingClient::new(caching_client)
+    }
+
+    #[tokio::test]
+    async fn test_chunk_is_on_disk_once_it_is_stored() {
+        let chunk = DataChunk::from_content(Bytes::from_static(b"stored"));
+        for store_type in [StoreType::Disk, StoreType::Network] {
+            let directory = tempfile::tempdir().unwrap();
+            let client = disk_client(directory.path(), false).await;
+            client.chunk_put(&chunk, store_type).await.unwrap();
+            let on_disk = client.caching_client.get_hybrid_cache().storage().load(&hex::encode(chunk.address)).await.unwrap();
+            assert!(matches!(on_disk, foyer::Load::Entry { value, .. } if value == chunk.content));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunk_that_cannot_be_written_to_disk_only_fails_without_another_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = disk_client(directory.path(), true).await;
+        let chunk = DataChunk::from_content(Bytes::from_static(b"refused"));
+        let error = client.chunk_put(&chunk, StoreType::Disk).await.unwrap_err();
+        assert!(matches!(error, ChunkError::CreateError(CreateError::TemporaryStorage(_))), "got {:?}", error);
+        // it is queued for the network, so it is not lost
+        assert_eq!(client.chunk_put(&chunk, StoreType::Network).await.unwrap().command_ids.len(), 1);
     }
 }

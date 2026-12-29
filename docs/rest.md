@@ -39,7 +39,7 @@ The REST API supports all primary Autonomi data types:
 ### Custom Storage Header (`x-store-type`)
 Developers can use the `x-store-type` header to control where data is stored. It accepts `memory`, `disk` or `network`:
 *   `network`: (Default) Data is cached locally and uploaded to the Autonomi Network. A missing header or unrecognised value is treated as `network`.
-*   `disk`: Data is stored only on the local AntTP instance on disk. This is useful for testing or local-only data without incurring network costs. The disk store is a cache, not permanent storage: entries can be evicted when it fills up, and some AntTP upgrades [wipe it](performance.md#disk-cache-wipes-on-upgrade).
+*   `disk`: Data is stored only on the local AntTP instance on disk. This is useful for testing or local-only data without incurring network costs. The disk store is a cache, not permanent storage: entries can be evicted when it fills up, and some AntTP upgrades [wipe it](performance.md#disk-cache-wipes-on-upgrade). A write only succeeds once all of the data is on disk. If it can't be written, or doesn't fit in the disk cache, `507` is returned.
 *   `memory`: Data is stored only on the local AntTP instance in memory. As above, but resets on restart.
 
 ### Async Operations

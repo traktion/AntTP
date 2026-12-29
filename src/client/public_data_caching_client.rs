@@ -8,6 +8,7 @@ use mockall::mock;
 use mockall_double::double;
 #[double]
 use crate::client::CachingClient;
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::Written;
 use crate::client::command::public_data::create_public_data_command::CreatePublicDataCommand;
 #[double]
@@ -58,11 +59,7 @@ impl PublicDataCachingClient {
             command_id = Some(self.caching_client.send_create_command(command).await?);
         }
         // only once the write is accepted, so a refused one is not served
-        for chunk in &chunks {
-            let chunk_address = hex::encode(chunk.address);
-            info!("updating cache ({:?}) with chunk at address [{}]", store_type, chunk_address);
-            self.cache_insert(&store_type, chunk_address, chunk.content.to_vec());
-        }
+        self.cache_chunks(&store_type, chunks).await?;
         Ok(Written::new(data_address, command_id))
     }
 
@@ -87,12 +84,16 @@ impl PublicDataCachingClient {
         Ok((chunks[0].address, chunks))
     }
 
-    fn cache_insert(&self, store_type: &StoreType, key: String, value: Vec<u8>) {
+    async fn cache_chunks(&self, store_type: &StoreType, chunks: Vec<DataChunk>) -> Result<(), CreateError> {
+        let cache = self.caching_client.get_hybrid_cache();
+        let entries = chunks.into_iter().map(|chunk| (hex::encode(chunk.address), chunk.content))
+            .inspect(|(address, _)| info!("updating cache ({:?}) with chunk at address [{}]", store_type, address));
         if *store_type == StoreType::Disk {
-            self.caching_client.get_hybrid_cache().insert(key, value);
+            cache.insert_reliably(entries.collect()).await?;
         } else {
-            self.caching_client.get_hybrid_cache().memory().insert(key, value);
+            entries.for_each(|(address, content)| cache.insert_in_memory(address, content.to_vec()));
         }
+        Ok(())
     }
 
     pub async fn data_get_public(&self, addr: &XorName) -> Result<Bytes, PublicDataError> {
@@ -130,6 +131,7 @@ mod tests {
     use crate::client::write_queue::queue_store::QueueStore;
     use crate::config::anttp_config::AntTpConfig;
     use foyer::{HybridCache, HybridCacheBuilder};
+    use crate::client::hybrid_cache_ext::test_utils::disk_cache;
 
     const MB: usize = 1_000_000;
 
@@ -215,6 +217,29 @@ mod tests {
     async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_on_disk() {
         let data_map = assert_all_chunks_cached(13 * MB, StoreType::Disk).await;
         assert!(data_map.is_child());
+    }
+
+    #[tokio::test]
+    async fn test_every_chunk_is_on_disk_once_it_is_stored() {
+        // more than foyer queues for the disk at once
+        let chunks: Vec<DataChunk> = (0..10).map(|i| DataChunk::from_content(Bytes::from(vec![i; 4 * MB]))).collect();
+        for (disk_mb, fits) in [(128, true), (32, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = Data::new(disk_cache(directory.path(), disk_mb, false).await);
+            let mut caching_client = MockCachingClient::default();
+            caching_client.expect_get_hybrid_cache().return_const(cache.clone());
+            let client = PublicDataCachingClient::new(caching_client, MockStreamingClient::default());
+            let result = client.cache_chunks(&StoreType::Disk, chunks.clone()).await;
+            if !fits {
+                assert!(matches!(result, Err(CreateError::TemporaryStorage(_))), "got {:?}", result);
+                continue;
+            }
+            result.unwrap();
+            for chunk in &chunks {
+                let on_disk = cache.storage().load(&hex::encode(chunk.address)).await.unwrap();
+                assert!(matches!(on_disk, foyer::Load::Entry { value, .. } if value == chunk.content));
+            }
+        }
     }
 
     #[tokio::test]

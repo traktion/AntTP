@@ -1,0 +1,59 @@
+As an AntTP user
+I want data stored with `x-store-type: disk` to be on disk when the upload succeeds
+So that I don't lose it
+
+## Background
+
+Large uploads with `x-store-type: disk` return `201`, but most of their chunks may never be written to disk. The data can be read while its chunks are still in memory, then it is lost, as the network has no copy of it.
+
+foyer queues disk writes, and silently skips new ones while more than 16 MB is waiting (`submit_queue_size_threshold`). AntTP adds all the chunks of an upload at once (`PublicDataCachingClient::data_put_public`), which is faster than the disk can take them. foyer only counts the skipped writes in a metric (`storage_queue_channel_overflow`).
+
+## How to reproduce
+
+Seen on 2026-12-20 with a release build and default cache sizes, on an SSD. Random data was sent to `POST /binary/public_data` with `x-store-type: disk`, then read back:
+
+| Upload | Response | Read back | After a restart |
+|---|---|---|---|
+| 10 MB | 201 | Correct | Correct |
+| 60 MB | 201 | 404 | 404 |
+| 200 MB | 201 | 404 | 404 |
+
+The disk cache has room for 1,024 MB, so this is not eviction from the disk. The files were read largest first, after all three uploads, so the 200 MB upload had pushed the 60 MB one out of memory.
+
+In a separate test of foyer, 24 entries of 4 MB were added at once and only 3 reached the disk. With 50 ms between them, all 24 did.
+
+Given data that fits in the disk cache is uploaded with `x-store-type: disk`
+When the response is `201`
+Then every chunk of it has been written to the disk cache
+And it can still be read after it leaves memory, and after a restart
+
+Given several large uploads at the same time, with `x-store-type: disk`
+When they are stored
+Then none of them lose chunks
+
+Given a chunk can't be written to the disk cache
+When the upload finishes
+Then an error is returned, not `201`
+
+Given data is read from the network
+When its chunks are cached
+Then the response does not wait for the disk, as skipped writes only mean fetching them again
+
+## Notes
+
+- A possible fix is to wait for the queued writes (`storage().wait()`) every few chunks and before responding, then check that each chunk is on disk and retry any that are not. Waiting alone may not be enough, as other requests share the same queue.
+- Raising `submit_queue_size_threshold` only moves the limit, and uses more memory.
+- Check the other writes that use `x-store-type: disk`: chunks, archives, pointers and PNR zones. Small ones can be skipped too, if a large upload is filling the queue.
+- Without a disk cache, data stored with `disk` is only kept in memory, as now.
+- The current tests don't show this: their uploads are 13 MB at most, and are read back while still in memory. Add one that is larger than 16 MB and reads the chunks from disk.
+- Include the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+- Given anything is written to foyer, then it goes through `HybridCacheExt`, so that it can be replaced by a write of foyer's own once foyer fixes this (foyer-rs/foyer#1334 and #1378)
+- Given large uploads, then chunks are queued for the disk two at a time, by one upload at a time, so that they don't overflow foyer's 16 MB buffer. Raising foyer's limits only moves the size at which chunks are lost
+- Given a chunk, PNR zone or identity document is sent to the network, then it is written to the disk cache in the same way. If that fails, a warning is logged and the write still succeeds, as it is already queued and would otherwise be repeated and paid for again. It is read from the write queue or the network instead
+- Given foyer stops writing to the disk (foyer-rs/foyer#1373), then a write fails after 10 seconds rather than waiting forever
+- Given data doesn't fit in the disk cache, then `507` is returned
+- Public data and pointers sent to the network, and anything stored with `memory`, are still handled as before. #368 moves them to the same write as `disk`

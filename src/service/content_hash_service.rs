@@ -7,6 +7,7 @@ use actix_web::web::Data;
 use ant_core::data::XorName;
 use bytes::Bytes;
 use foyer::{HybridCache, Load};
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt};
 use log::debug;
@@ -146,13 +147,7 @@ impl ContentHashService {
     /// The memory cache counts entries, not bytes, so a hash would take the place of a chunk.
     /// The hash is kept on disk only, unless there is no disk cache.
     fn store(hybrid_cache: &HybridCache<String, Vec<u8>>, key: String, hash: &[u8; 32]) {
-        if hybrid_cache.is_hybrid() {
-            if hybrid_cache.storage_writer(key.clone()).insert(hash.to_vec()).is_none() {
-                debug!("hash of [{}] was not written to the disk cache", key);
-            }
-        } else {
-            hybrid_cache.memory().insert(key, hash.to_vec());
-        }
+        hybrid_cache.insert_on_disk_unverified(key, hash.to_vec());
     }
 
     /// A `get` would put the hash in the memory cache too, so the disk cache is read directly.

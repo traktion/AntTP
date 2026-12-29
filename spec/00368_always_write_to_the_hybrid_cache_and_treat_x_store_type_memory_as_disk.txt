@@ -71,7 +71,7 @@ To add for pointers: if the cache write of a `network` pointer fails, remove its
 
 ## Amendments
 
-- Given a pointer is sent to the network, when it can't be written to the disk cache, then it is removed from the cache, and is read from the write queue or the network instead
+- Given a pointer is sent to the network, when it can't be written to the disk cache, then the older one is deleted from disk, and the new one is still served from memory. The older one can come back if AntTP is killed before the pointer is written to disk again. This is accepted, as it is rare
 - Given public data or a chunk is sent to the network, when it can't all be written to the disk cache, then the write still succeeds and a warning is logged
-- Given data is sent to the network, then the response waits until it is in the disk cache, or can't be
+- Given data is sent to the network, then the response waits until it is in the disk cache, or can't be, for up to 10 seconds per write
 - Given #369 isn't done yet, when the network refuses a final pointer, then it is served from the cache after a restart too. #369 should be done before this is released

@@ -18,6 +18,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 /// foyer never finishes a flush if it has run out of clean blocks (foyer-rs/foyer#1373).
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a write to the network waits for the disk cache, including for other writes.
+const NETWORK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Held while a batch is written, as batches written together could overflow foyer's buffer. It is
 /// released between batches, so that a small write doesn't wait for all of a large one.
 static DISK_WRITES: Mutex<()> = Mutex::const_new(());
@@ -56,10 +59,11 @@ pub trait HybridCacheExt {
     /// what can be fetched again.
     fn insert_unverified(&self, key: String, value: Vec<u8>);
 
-    /// Caches a write that was accepted, with [`Self::insert_reliably`]. Returns whether it was cached.
+    /// Caches a write that was accepted, with [`Self::insert_reliably`]. Returns whether it is on disk.
     ///
     /// Fails if it can't be written with [`StoreType::Disk`], as it is then the only copy. With
     /// [`StoreType::Network`] it is queued already, so an error could make the client pay for it again.
+    /// It is then only kept in memory, and the disk may still hold an older value.
     fn insert_accepted(&self, entries: Vec<(String, Bytes)>, store_type: &StoreType) -> impl Future<Output = io::Result<bool>> + Send;
 
     /// Writes to disk only, unless foyer drops it, or to memory if there is no disk cache. Doesn't
@@ -100,13 +104,16 @@ impl HybridCacheExt for HybridCache<String, Vec<u8>> {
     }
 
     async fn insert_accepted(&self, entries: Vec<(String, Bytes)>, store_type: &StoreType) -> io::Result<bool> {
-        match self.insert_reliably(entries).await {
-            Err(e) if *store_type == StoreType::Network => {
-                warn!("Data sent to the network was not all cached, so it may have to be fetched again: {}", e);
-                Ok(false)
-            }
-            result => result.map(|_| true),
+        if *store_type == StoreType::Disk {
+            return self.insert_reliably(entries).await.map(|_| true);
         }
+        let written = tokio::time::timeout(NETWORK_WRITE_TIMEOUT, self.insert_reliably(entries.clone())).await
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "the disk cache is too slow, or has stopped writing")));
+        if let Err(e) = &written {
+            warn!("Data sent to the network was not all written to the disk cache, so it may have to be fetched again: {}", e);
+            entries.into_iter().for_each(|(key, value)| insert_in_memory(self, key, value.to_vec()));
+        }
+        Ok(written.is_ok())
     }
 
     fn insert_on_disk_unverified(&self, key: String, value: Vec<u8>) {
@@ -118,8 +125,8 @@ impl HybridCacheExt for HybridCache<String, Vec<u8>> {
     }
 }
 
-/// Only for when there is no disk cache. Otherwise, the disk could still hold an older value of the
-/// key, which would be read once this one is evicted.
+/// Only for when there is no disk cache, or it can't be written. The disk could still hold an older
+/// value of the key, which would be read once this one is evicted.
 fn insert_in_memory(cache: &HybridCache<String, Vec<u8>>, key: String, value: Vec<u8>) {
     cache.memory().insert(key, value);
 }
@@ -302,6 +309,17 @@ mod tests {
         let cache = HybridCacheBuilder::new().memory(16).storage().build().await.unwrap();
         cache.insert_reliably(vec![("a".to_string(), Bytes::from_static(b"a"))]).await.unwrap();
         assert_eq!(cache.get("a").await.unwrap().unwrap().value(), b"a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_network_write_does_not_wait_long_for_the_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = disk_cache(directory.path(), 64, false).await;
+        // as when the write before it is stuck
+        let _turn = DISK_WRITES.lock().await;
+        let entry = ("key".to_string(), Bytes::from_static(b"new"));
+        assert!(!cache.insert_accepted(vec![entry], &StoreType::Network).await.unwrap());
+        assert_eq!(cache.get("key").await.unwrap().unwrap().value(), b"new");
     }
 
     #[test]

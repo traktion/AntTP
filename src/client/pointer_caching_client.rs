@@ -223,8 +223,8 @@ impl PointerCachingClient {
         let key = Self::cache_key(&pointer.address());
         let cache = self.caching_client.get_hybrid_cache();
         if !cache.insert_accepted(vec![(key.clone(), serialised_cache_item.into())], store_type).await? {
-            // an older state, or a "not found", could be read from disk once this one leaves memory
-            cache.remove(&key);
+            // or an older state, or a "not found", could be read from disk once this one leaves memory
+            cache.storage().delete(&key);
         }
         Ok(())
     }
@@ -593,9 +593,9 @@ mod tests {
 
         let created = client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await;
         assert!(matches!(created, Err(PointerError::CreateError(CreateError::TemporaryStorage(_)))), "got {:?}", created);
-        // it is queued, so it is read from there rather than the cache
+        // it is queued, and still served from memory
         let queued = client.pointer_finalize(&secret_key, &owner, target(1), StoreType::Network).await.unwrap();
         assert_eq!(queued.command_ids.len(), 1);
-        assert!(client.pointer_get_cached(&queued.value.address()).await.unwrap().is_none());
+        assert!(client.pointer_get_cached(&queued.value.address()).await.unwrap().unwrap().is_terminal());
     }
 }

@@ -113,7 +113,7 @@ impl PointerCachingClient {
                 command_id = Some(client.caching_client.send_create_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
-            client.cache_pointer(&pointer, &store_type);
+            client.cache_pointer(&pointer, &store_type).await?;
             Ok(Written::new(pointer, command_id))
         }).await
     }
@@ -143,7 +143,7 @@ impl PointerCachingClient {
                 command_id = Some(client.caching_client.send_update_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
-            client.cache_pointer(&pointer, &store_type);
+            client.cache_pointer(&pointer, &store_type).await?;
             Ok(Written::new(pointer, command_id))
         }).await
     }
@@ -207,28 +207,27 @@ impl PointerCachingClient {
                 command_id = Some(client.caching_client.send_update_command(command).await?);
             }
             // only once the write is accepted, so a refused one is not served
-            client.cache_pointer(&pointer, &store_type);
+            client.cache_pointer(&pointer, &store_type).await?;
             Ok(Written::new(pointer, command_id))
         }).await
     }
 
-    fn cache_pointer(&self, pointer: &Pointer, store_type: &StoreType) {
+    async fn cache_pointer(&self, pointer: &Pointer, store_type: &StoreType) -> Result<(), CreateError> {
         let address_hex = hex::encode(pointer.address());
         let ttl = if *store_type != StoreType::Network { u64::MAX } else { Self::ttl_of(pointer, self.caching_client.get_ant_tp_config().cached_mutable_ttl) };
         let cache_item = CacheItem::new(Some(pointer.to_bytes()), ttl);
-        match rmp_serde::to_vec(&cache_item) {
-            Ok(serialised_cache_item) => {
-                info!("updating cache with pointer at address [{}] to target [{}], counter [{}] and TTL [{}]",
-                    address_hex, hex::encode(pointer.target().address), pointer.counter(), ttl);
-                let key = Self::cache_key(&pointer.address());
-                if *store_type == StoreType::Disk {
-                    self.caching_client.get_hybrid_cache().insert(key, serialised_cache_item);
-                } else {
-                    self.caching_client.get_hybrid_cache().memory().insert(key, serialised_cache_item);
-                }
-            },
-            Err(e) => warn!("Failed to serialize pointer for [{}]: {}", address_hex, e),
+        let serialised_cache_item = rmp_serde::to_vec(&cache_item)
+            .map_err(|e| CreateError::Serialization(format!("Failed to serialize pointer for [{}]: {}", address_hex, e)))?;
+        info!("updating cache with pointer at address [{}] to target [{}], counter [{}] and TTL [{}]",
+            address_hex, hex::encode(pointer.target().address), pointer.counter(), ttl);
+        let key = Self::cache_key(&pointer.address());
+        let cache = self.caching_client.get_hybrid_cache();
+        if *store_type == StoreType::Disk {
+            cache.insert_reliably(vec![(key, serialised_cache_item.into())]).await?;
+        } else {
+            cache.insert_in_memory(key, serialised_cache_item);
         }
+        Ok(())
     }
 
     pub async fn pointer_get(&self, address: &XorName) -> Result<Pointer, PointerError> {
@@ -324,7 +323,7 @@ impl PointerCachingClient {
         let cache_item = CacheItem::new(Some(pointer.to_bytes()), ttl_override);
         match rmp_serde::to_vec(&cache_item) {
             Ok(serialised_cache_item) => {
-                self.caching_client.get_hybrid_cache().insert(Self::cache_key(address), serialised_cache_item);
+                self.caching_client.get_hybrid_cache().insert_unverified(Self::cache_key(address), serialised_cache_item);
             },
             Err(e) => warn!("Failed to update TTL for pointer [{}] in hybrid cache: {}", hex::encode(address), e),
         }
@@ -391,6 +390,7 @@ mod tests {
     use ant_core::data::{ml_dsa_65, EvmNetwork, PointerTargetKind};
     use clap::Parser;
     use foyer::{HybridCache, HybridCacheBuilder};
+    use crate::client::hybrid_cache_ext::test_utils::disk_cache;
     use crate::client::client_harness::ClientHarness;
     use crate::client::MockCachingClient;
     use crate::client::write_queue::queue_store::QueueStore;
@@ -504,7 +504,7 @@ mod tests {
                 let (client, queued) = pointer_client(false).await;
                 if cached_as_missing {
                     let missing = rmp_serde::to_vec(&CacheItem::<Vec<u8>>::new(None, 60)).unwrap();
-                    client.caching_client.get_hybrid_cache().insert(PointerCachingClient::cache_key(&address), missing);
+                    client.caching_client.get_hybrid_cache().insert_unverified(PointerCachingClient::cache_key(&address), missing);
                     assert!(matches!(client.pointer_get(&address).await, Err(PointerError::GetError(GetError::RecordNotFound(_)))));
                 }
                 let result = update(&client, is_final).await;
@@ -561,5 +561,26 @@ mod tests {
         let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
         assert_eq!(cached.target().address, [0; 32]);
         assert!(!cached.is_terminal());
+    }
+
+    #[tokio::test]
+    async fn test_pointer_is_on_disk_once_it_is_stored() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        for is_broken in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = Data::new(disk_cache(directory.path(), 64, is_broken).await);
+            let client = PointerCachingClient::new(caching_client(cache.clone(), Targets::default(), false));
+            let created = client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await;
+            if is_broken {
+                assert!(matches!(created, Err(PointerError::CreateError(CreateError::TemporaryStorage(_)))), "got {:?}", created);
+                continue;
+            }
+            let updated = client.pointer_update(&secret_key, &owner, target(1), StoreType::Disk).await.unwrap().value;
+            let on_disk = match cache.storage().load(&PointerCachingClient::cache_key(&updated.address())).await.unwrap() {
+                foyer::Load::Entry { value, .. } => rmp_serde::from_slice::<CacheItem<Vec<u8>>>(&value).unwrap(),
+                _ => panic!("not on disk"),
+            };
+            assert_eq!(Pointer::from_bytes(&on_disk.item.unwrap()).unwrap().counter(), 1);
+        }
     }
 }

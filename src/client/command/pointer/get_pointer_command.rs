@@ -11,6 +11,7 @@ use crate::client::client_harness::ClientHarness;
 use crate::client::command::error::CommandError;
 use crate::client::command::{Command, CommandContext, CommandLane};
 use crate::client::command::command_details::CommandPayload;
+use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::POINTER_CACHE_KEY;
 use crate::client::write_queue::queue_store::QueueStore;
 
@@ -80,7 +81,7 @@ impl Command for GetPointerCommand {
         // the cache may have dropped the state of a queued write
         let known_pointer = cached_pointer.into_iter().chain(self.queue_store.pointer(&self.pointer_address)).max_by_key(Pointer::counter);
         let new_cache_item = refreshed_cache_item(&pointer_address_hex, known_pointer, network_pointer, self.ttl);
-        self.hybrid_cache.insert(cache_key, rmp_serde::to_vec(&new_cache_item)?);
+        self.hybrid_cache.insert_unverified(cache_key, rmp_serde::to_vec(&new_cache_item)?);
         Ok(())
     }
 

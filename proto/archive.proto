@@ -20,26 +20,26 @@ message CreateArchiveRequest {
   reserved 1; // was archive_type
   repeated File files = 2;
   optional string path = 3;
-  optional string store_type = 4;
+  optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message UpdateArchiveRequest {
   string address = 1;
   repeated File files = 2;
   optional string path = 3;
-  optional string store_type = 4;
+  optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message TruncateArchiveRequest {
   string address = 1;
   string path = 2;
-  optional string store_type = 3;
+  optional string store_type = 3; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message GetArchiveRequest {
   string address = 1;
   optional string path = 2;
-  optional string store_type = 3;
+  optional string store_type = 3; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message ListArchiveRequest {
@@ -54,7 +54,7 @@ message ListArchiveResponse {
 
 message PushArchiveRequest {
   string address = 1;
-  optional string store_type = 2;
+  optional string store_type = 2; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message ArchiveResponse {

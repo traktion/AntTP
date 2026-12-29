@@ -240,12 +240,12 @@ mod tests {
                 version: None,
                 signature: None,
             }),
-            store_type: Some("memory".to_string()),
+            store_type: Some("disk".to_string()),
             is_immutable: true,
             data_seed: None,
         };
         assert_eq!(req.pnr_zone.unwrap().name, "mysite");
-        assert_eq!(req.store_type.unwrap(), "memory");
+        assert_eq!(req.store_type.unwrap(), "disk");
         assert!(req.is_immutable);
     }
 
@@ -295,12 +295,12 @@ mod tests {
                 version: None,
                 signature: None,
             }),
-            store_type: Some("memory".to_string()),
+            store_type: Some("disk".to_string()),
             data_seed: None,
         };
         assert_eq!(req.name, "mysite");
         assert_eq!(req.pnr_zone.unwrap().name, "mysite");
-        assert_eq!(req.store_type.unwrap(), "memory");
+        assert_eq!(req.store_type.unwrap(), "disk");
     }
 
     #[tokio::test]
@@ -325,13 +325,13 @@ mod tests {
                 record_type: PnrRecordType::A as i32,
                 ttl: 3600,
             }),
-            store_type: Some("memory".to_string()),
+            store_type: Some("disk".to_string()),
             data_seed: None,
         };
         assert_eq!(req.name, "mysite");
         assert_eq!(req.record, "www");
         assert_eq!(req.pnr_record.unwrap().address.as_deref(), Some("address1"));
-        assert_eq!(req.store_type.unwrap(), "memory");
+        assert_eq!(req.store_type.unwrap(), "disk");
     }
 }
 

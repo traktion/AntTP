@@ -36,7 +36,7 @@ async fn write(api: &Api, origin: &str, expected_status: u16) {
 #[tokio::test]
 async fn app_is_allowed_blocked_and_removed_without_a_restart() {
     let server = start_server(options("admin-apps"));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let name = unique_name("app");
     let (origin, shown) = (format!("http://{}", name), format!("anttp://{}", name));
     let app = format!("/apps?origin={}", origin);
@@ -111,7 +111,7 @@ async fn requests_that_may_not_be_the_users_are_refused_and_change_nothing() {
 #[tokio::test]
 async fn admin_api_cannot_be_reached_through_the_proxy() {
     let server = start_server(options("admin-proxy"));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let admin_url = format!("http://{}/apps", server.admin_address);
     for url in [admin_url.as_str(), "http://localhost/apps", "http://v1.rest.api/apps", "http://admin.anttp/apps"] {
         send(api.get(url).bearer_auth(token(&server)), 404).await;
@@ -134,7 +134,7 @@ async fn admin_api_cannot_be_reached_through_the_proxy() {
 #[tokio::test]
 async fn apps_are_managed_from_the_command_line() {
     let server = start_server(options("admin-cli"));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let run = |args: &[&str]| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_anttp")).arg("apps").args(args)
             .args(["--admin-port", &server.admin_address.port().to_string(), "--admin-token-file", &server.admin_token_file.to_string_lossy()])
@@ -176,7 +176,7 @@ async fn apps_are_managed_from_the_command_line() {
 #[tokio::test]
 async fn embedded_server_has_the_same_calls_as_functions() {
     let (server, permission_service) = start_embedded_server(options("admin-embedded"));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     assert!(TcpStream::connect(server.admin_address).await.is_err(), "the admin port is open");
     assert!(!server.admin_token_file.exists());
 

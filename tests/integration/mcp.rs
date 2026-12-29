@@ -72,7 +72,7 @@ async fn pointer_tools_take_an_optional_data_seed() {
             arguments.as_object_mut().unwrap().extend(seed.as_object().unwrap().clone());
             arguments
         };
-        let write = with_seed(json!({ "address": name, "name": name, "content": target, "store_type": "memory" }));
+        let write = with_seed(json!({ "address": name, "name": name, "content": target, "store_type": "disk" }));
         let created = call_tool(&mcp, "create_pointer", write.clone()).await.unwrap();
         let updated = call_tool(&mcp, "update_pointer", write).await.unwrap();
         let fetched = call_tool(&mcp, "get_pointer", with_seed(json!({ "address": name }))).await.unwrap();
@@ -89,7 +89,7 @@ async fn pointer_tools_take_an_optional_data_seed() {
     assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "personal " })).await.is_err());
 
     // another seed, so there is no pointer to update
-    let mistyped = json!({ "address": name, "name": name, "content": target, "store_type": "memory", "data_seed": "my-recipe" });
+    let mistyped = json!({ "address": name, "name": name, "content": target, "store_type": "disk", "data_seed": "my-recipe" });
     assert!(call_tool(&mcp, "update_pointer", mistyped).await.is_err());
     assert!(call_tool(&mcp, "get_pointer", json!({ "address": name, "data_seed": "my-recipe" })).await.is_err());
 }
@@ -99,7 +99,7 @@ async fn pnr_tools_take_an_optional_data_seed() {
     let mcp = mcp_client(server()).await;
     for seed in [None, Some("my-recipes"), Some("personal")] {
         let name = unique_name("mcp-pnr");
-        let mut write = json!({ "name": name, "record": "www", "address": "ab".repeat(32), "ttl": 60, "store_type": "memory" });
+        let mut write = json!({ "name": name, "record": "www", "address": "ab".repeat(32), "ttl": 60, "store_type": "disk" });
         if let Some(seed) = seed {
             write["data_seed"] = json!(seed);
         }
@@ -124,14 +124,14 @@ async fn pnr_tools_take_id_records_in_immutable_zones() {
     let (d0, _) = crate::identity::identity_of_its_own(&crate::api()).await;
     let name = unique_name("mcp-id");
     let id = json!({ "address": d0, "record_type": "ID" });
-    let created = call_tool(&mcp, "create_immutable_pnr_zone", json!({ "name": name, "records": { "": id }, "store_type": "memory" })).await.unwrap();
+    let created = call_tool(&mcp, "create_immutable_pnr_zone", json!({ "name": name, "records": { "": id }, "store_type": "disk" })).await.unwrap();
     assert_eq!(created["records"][""], json!({ "address": d0, "record_type": "ID", "ttl": 60 }));
     assert!(created["personal_address"].is_null());
 
-    let fetched = call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": "", "store_type": "memory" })).await.unwrap();
+    let fetched = call_tool(&mcp, "get_pnr_record", json!({ "name": name, "record": "", "store_type": "disk" })).await.unwrap();
     assert_eq!((&fetched["identity"]["head"], &fetched["identity"]["key_status"]), (&json!(d0), &json!("current")));
     // never in a mutable zone
-    let update = json!({ "name": name, "record": "id", "address": d0, "record_type": "ID", "ttl": 60, "store_type": "memory" });
+    let update = json!({ "name": name, "record": "id", "address": d0, "record_type": "ID", "ttl": 60, "store_type": "disk" });
     assert!(call_tool(&mcp, "update_pnr_record", update).await.is_err());
 }
 
@@ -140,9 +140,9 @@ async fn pnr_tools_take_text_records() {
     let mcp = mcp_client(server()).await;
     let name = unique_name("mcp-text");
     let address = "ab".repeat(32);
-    call_tool(&mcp, "create_pnr_zone", json!({ "name": name, "address": address, "ttl": 60, "store_type": "memory" })).await.unwrap();
+    call_tool(&mcp, "create_pnr_zone", json!({ "name": name, "address": address, "ttl": 60, "store_type": "disk" })).await.unwrap();
     let update = |fields: Value| {
-        let mut arguments = json!({ "name": name, "record": "note", "ttl": 60, "store_type": "memory" });
+        let mut arguments = json!({ "name": name, "record": "note", "ttl": 60, "store_type": "disk" });
         arguments.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         call_tool(&mcp, "update_pnr_record", arguments)
     };
@@ -169,16 +169,16 @@ async fn pnr_tools_take_text_records() {
 async fn pnr_tools_sign_zones() {
     // a key has one identity document, so this has a server of its own
     let server = crate::identity::server_with_own_key("mcp-pnr-signed");
-    let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "memory")).await;
+    let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "disk")).await;
     let document = identity["document"].as_str().unwrap();
     let mcp = mcp_client(&server).await;
     let name = unique_name("mcp-signed");
-    let write = json!({ "name": name, "address": "ab".repeat(32), "ttl": 60, "store_type": "memory", "is_signed": true });
+    let write = json!({ "name": name, "address": "ab".repeat(32), "ttl": 60, "store_type": "disk", "is_signed": true });
     let created = call_tool(&mcp, "create_pnr_zone", write).await.unwrap();
     assert_eq!((&created["is_signed"], &created["signature"]["document"]), (&json!(true), &json!(document)));
 
     for (signer, verified) in [(document.to_string(), true), ("declared".to_string(), true), ("ab".repeat(32), false)] {
-        let get = json!({ "name": name, "store_type": "memory", "signer_public_key": signer });
+        let get = json!({ "name": name, "store_type": "disk", "signer_public_key": signer });
         let fetched = call_tool(&mcp, "get_pnr_zone", get.clone()).await.unwrap();
         assert_eq!((&fetched["is_signed"], &fetched["signature"]["verified"]), (&json!(true), &json!(verified)), "{}", fetched);
         let mut get_record = get;
@@ -188,7 +188,7 @@ async fn pnr_tools_sign_zones() {
     }
 
     // an update keeps it signed
-    let update = json!({ "name": name, "address": "cd".repeat(32), "ttl": 60, "store_type": "memory" });
+    let update = json!({ "name": name, "address": "cd".repeat(32), "ttl": 60, "store_type": "disk" });
     let updated = call_tool(&mcp, "update_pnr_zone", update).await.unwrap();
     assert_eq!((&updated["is_signed"], &updated["version"]), (&json!(true), &json!(1)));
 }

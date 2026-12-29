@@ -16,7 +16,7 @@ use crate::tool::McpTool;
 struct CreateChunkRequest {
     #[schemars(description = "Base64 encoded content of the chunk")]
     content: String,
-    #[schemars(description = "Store chunk on memory, disk or network")]
+    #[schemars(description = "Store chunk on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 

@@ -16,8 +16,8 @@ use crate::service::identity_service::{Identity, IdentityRequest, IdentityServic
         example = json!({ "next_seed": "my long next app seed, kept offline", "claims": { "nickname": "alice", "website": "anttp://alice" } })
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
     ),
     responses(
         (status = CREATED, description = "First document of the identity, holding the app key. Its address is the identity", body = Identity),
@@ -44,8 +44,8 @@ pub async fn post_identity(
     ),
     params(
         ("address" = String, Path, description = "Address of the identity, or of any document of its chain"),
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish, \
-            and only look up pointers in the local cache", example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish, \
+            and only looks up pointers in the local cache. memory is deprecated, and is the same as disk", example = "disk"),
     ),
     responses(
         (status = OK, description = "New head of the identity, holding the app key, and linked from a final pointer owned by the app key", body = Identity),
@@ -70,7 +70,7 @@ pub async fn put_identity(
     path = "/identity/{address}",
     params(
         ("address" = String, Path, description = "Address of the identity, or of any document of its chain"),
-        ("x-store-type", Header, description = "memory or disk only looks up pointers in the local cache (default: network)", example = "network"),
+        ("x-store-type", Header, description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "The document, its identity and head, and the status of its key. A broken link is reported with valid set to false", body = Identity),
@@ -90,7 +90,7 @@ pub async fn get_identity(
     get,
     path = "/identity",
     params(
-        ("x-store-type", Header, description = "memory or disk only looks up pointers in the local cache (default: network)", example = "network"),
+        ("x-store-type", Header, description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "The identity document of the app key: the one the final pointer at the app key's own address leads to", body = Identity),

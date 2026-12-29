@@ -203,7 +203,7 @@ A broken link is reported with `valid` set to `false` and an `invalid_reason`, a
 
 The pointers are final, so once found they are cached for good. A pointer that is not found is cached for 10 times `--cached-mutable-ttl` (50 seconds by default). Elsewhere, an expired pointer is served while it is refreshed in the background, but here it is refreshed first, so that a `current` key is never older than that: an hour-old "not found" would hide a rotation. If it can't be refreshed, the key is `unresolved`. A `superseded` key can still become `compromised`, if a later rotation marks it.
 
-With `x-store-type: memory` or `disk`, pointers are only looked up in the local cache, as they are for local PNR zones. Creating or rotating with them is local to the node, but binding there: the final pointer at the app key's address is kept in its cache for good, as a final pointer can't change, so the same key can't then create or rotate on the network from that node until its cache is cleared. Try identities out with a throwaway app seed.
+With `x-store-type: disk`, pointers are only looked up in the local cache, as they are for local PNR zones. Creating or rotating with them is local to the node, but binding there: the final pointer at the app key's address is kept in its cache for good, as a final pointer can't change, so the same key can't then create or rotate on the network from that node until its cache is cleared. Try identities out with a throwaway app seed.
 
 ## Verifying signatures
 

@@ -1,8 +1,8 @@
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::json;
-use crate::api;
-use crate::common::{send, send_json, str_field};
+use crate::{api, server};
+use crate::common::{Api, send, send_json, str_field};
 
 #[tokio::test]
 async fn create_chunk_then_get_as_json_and_binary() {
@@ -51,11 +51,12 @@ async fn same_content_gives_same_address() {
 }
 
 #[tokio::test]
-async fn disk_chunk_can_be_retrieved() {
-    let api = crate::disk_api();
-    let content = b"Hello Disk World";
+async fn chunk_stored_with_deprecated_memory_type_is_not_published() {
+    let api = Api::new(server(), "memory");
+    let content = b"Hello Deprecated World";
 
     let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.to_vec()), 201).await;
+    assert_eq!(created["command_ids"], json!([]));
     let address = str_field(&created, "address");
 
     let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", address)), 200).await;

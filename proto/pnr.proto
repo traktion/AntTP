@@ -70,7 +70,7 @@ enum PnrRecordType {
 
 message CreatePnrRequest {
   PnrZone pnr_zone = 1;
-  optional string store_type = 2;
+  optional string store_type = 2; // disk or network (default: network). memory is deprecated, and is the same as disk
   bool is_immutable = 3;
   // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 4;
@@ -79,7 +79,7 @@ message CreatePnrRequest {
 message UpdatePnrRequest {
   string name = 1;
   PnrZone pnr_zone = 2;
-  optional string store_type = 3;
+  optional string store_type = 3; // disk or network (default: network). memory is deprecated, and is the same as disk
   // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 4;
 }
@@ -88,7 +88,7 @@ message UpdatePnrRecordRequest {
   string name = 1;
   string record = 2;
   PnrRecord pnr_record = 3;
-  optional string store_type = 4;
+  optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
   // Namespace of the name: resolver (default), personal, or a custom seed in the format of a name.
   optional string data_seed = 5;
 }
@@ -103,7 +103,7 @@ message GetPnrRequest {
   // matches zones signed by any document of the same identity. Without it, nothing is verified.
   optional string signer_public_key = 3;
   // memory or disk only looks up the pointers of the signer's identity in the local cache (default: network).
-  optional string store_type = 4;
+  optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message GetPnrRecordRequest {
@@ -118,7 +118,7 @@ message GetPnrRecordRequest {
   optional string signer_public_key = 4;
   // memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID
   // record, in the local cache (default: network).
-  optional string store_type = 5;
+  optional string store_type = 5; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message PnrRecordResponse {

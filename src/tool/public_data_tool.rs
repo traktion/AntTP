@@ -18,7 +18,7 @@ use crate::tool::McpTool;
 struct CreatePublicDataRequest {
     #[schemars(description = "Base64 encoded content of the public data")]
     content: String,
-    #[schemars(description = "Store public data on memory, disk or network")]
+    #[schemars(description = "Store public data on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 

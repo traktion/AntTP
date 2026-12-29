@@ -5,7 +5,7 @@ use bytes::Bytes;
 use chunk_streamer::chunk_encrypter::ChunkEncrypter;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
-use crate::{api, disk_api};
+use crate::api;
 use crate::common::{send, send_json, str_field, Api};
 
 pub fn files_form(files: &[(&str, &str)]) -> Form {
@@ -105,12 +105,12 @@ async fn update_archive_at_path_then_delete_path() {
 }
 
 #[tokio::test]
-async fn push_archive_from_memory_to_disk() {
+async fn push_archive_locally() {
     let address = create_archive(&api(), &[("pushed.txt", "pushed content")]).await;
 
-    let pushed = send_json(disk_api().post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let pushed = send_json(api().post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
-    assert_eq!(get_file(&disk_api(), &address, "pushed.txt").await, "pushed content");
+    assert_eq!(get_file(&api(), &address, "pushed.txt").await, "pushed content");
 }
 
 #[tokio::test]

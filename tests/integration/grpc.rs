@@ -80,7 +80,7 @@ mod pointer {
         let mut client = grpc_pointer_client(server()).await;
         let name = unique_name("grpc-seed");
         let pointer = Some(Pointer { name: Some(name.clone()), content: "ab".repeat(32), ..Default::default() });
-        let store_type = Some("memory".to_string());
+        let store_type = Some("disk".to_string());
         let mut addresses = vec![];
         for data_seed in [None, Some("My-Recipes".to_string())] {
             let created = client.create_pointer(CreatePointerRequest {
@@ -123,7 +123,7 @@ mod pnr {
     #[tokio::test]
     async fn zones_take_an_optional_data_seed() {
         let mut client = grpc_pnr_client(server()).await;
-        let store_type = Some("memory".to_string());
+        let store_type = Some("disk".to_string());
         for seed in [None, Some("my-recipes"), Some("personal")] {
             let data_seed = seed.map(str::to_string);
             let name = unique_name("grpc-pnr");
@@ -159,7 +159,7 @@ mod pnr {
         let record = |text: String| PnrRecord { text: Some(text), record_type: PnrRecordType::Txt.into(), ttl: 60, ..Default::default() };
         let create = |record: PnrRecord| CreatePnrRequest {
             pnr_zone: Some(PnrZone { name: name.clone(), records: [("".to_string(), record)].into(), ..Default::default() }),
-            store_type: Some("memory".to_string()), ..Default::default()
+            store_type: Some("disk".to_string()), ..Default::default()
         };
         let large = client.create_pnr(create(record("a".repeat(5 * 1024 * 1024)))).await.unwrap_err();
         assert_eq!(large.code(), tonic::Code::ResourceExhausted);
@@ -167,7 +167,7 @@ mod pnr {
 
         client.create_pnr(create(record("hello".to_string()))).await.unwrap();
         let update = |record: PnrRecord| UpdatePnrRecordRequest {
-            name: name.clone(), record: "empty".to_string(), pnr_record: Some(record), store_type: Some("memory".to_string()), data_seed: None,
+            name: name.clone(), record: "empty".to_string(), pnr_record: Some(record), store_type: Some("disk".to_string()), data_seed: None,
         };
         client.update_pnr_record(update(record(String::new()))).await.unwrap();
         for (key, text) in [("", "hello"), ("empty", "")] {
@@ -198,14 +198,14 @@ mod pnr {
         let record = PnrRecord { address: Some(d0.clone()), record_type: PnrRecordType::Id.into(), ttl: 60, ..Default::default() };
         let create = |name: &str, is_immutable: bool| CreatePnrRequest {
             pnr_zone: Some(PnrZone { name: name.to_string(), records: [("".to_string(), record.clone())].into(), ..Default::default() }),
-            store_type: Some("memory".to_string()), is_immutable, ..Default::default()
+            store_type: Some("disk".to_string()), is_immutable, ..Default::default()
         };
         let mutable = client.create_pnr(create(&unique_name("grpc-id"), false)).await.unwrap_err();
         assert_eq!(mutable.code(), tonic::Code::InvalidArgument);
 
         let name = unique_name("grpc-id");
         client.create_pnr(create(&name, true)).await.unwrap();
-        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), store_type: Some("memory".to_string()), ..Default::default() };
+        let request = GetPnrRecordRequest { name: name.clone(), record: String::new(), store_type: Some("disk".to_string()), ..Default::default() };
         let fetched = client.get_pnr_record(request).await.unwrap().into_inner();
         assert_eq!(fetched.pnr_record.unwrap(), record);
         let identity = fetched.identity.unwrap();
@@ -216,25 +216,25 @@ mod pnr {
     async fn zones_can_be_signed() {
         // a key has one identity document, so this has a server of its own
         let server = crate::identity::server_with_own_key("grpc-pnr-signed");
-        let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "memory")).await;
+        let identity = crate::identity::create_identity(&crate::common::Api::new(&server, "disk")).await;
         let document = identity["document"].as_str().unwrap().to_string();
         let mut client = grpc_pnr_client(&server).await;
         let name = unique_name("grpc-signed");
         let record = PnrRecord { text: Some("hello".to_string()), record_type: PnrRecordType::Txt.into(), ttl: 60, ..Default::default() };
         let pnr_zone = PnrZone { name: name.clone(), records: [("".to_string(), record)].into(), is_signed: Some(true), ..Default::default() };
         let created = client.create_pnr(CreatePnrRequest {
-            pnr_zone: Some(pnr_zone), store_type: Some("memory".to_string()), ..Default::default()
+            pnr_zone: Some(pnr_zone), store_type: Some("disk".to_string()), ..Default::default()
         }).await.unwrap().into_inner().pnr_zone.unwrap();
         assert_eq!((created.is_signed, created.version), (Some(true), Some(0)));
         assert_eq!(created.signature.unwrap().document, document);
 
         for (signer, verified) in [(document.clone(), "true"), ("declared".to_string(), "true"), ("ab".repeat(32), "false")] {
-            let request = GetPnrRequest { name: name.clone(), signer_public_key: Some(signer.clone()), store_type: Some("memory".to_string()), ..Default::default() };
+            let request = GetPnrRequest { name: name.clone(), signer_public_key: Some(signer.clone()), store_type: Some("disk".to_string()), ..Default::default() };
             let fetched = client.get_pnr(request).await.unwrap().into_inner().pnr_zone.unwrap();
             let signature = fetched.signature.unwrap();
             assert_eq!((fetched.is_signed, signature.verified.as_deref(), signature.key_status.as_deref()), (Some(true), Some(verified), Some("current")), "{}", signer);
 
-            let request = GetPnrRecordRequest { name: name.clone(), signer_public_key: Some(signer), store_type: Some("memory".to_string()), ..Default::default() };
+            let request = GetPnrRecordRequest { name: name.clone(), signer_public_key: Some(signer), store_type: Some("disk".to_string()), ..Default::default() };
             let record = client.get_pnr_record(request).await.unwrap().into_inner();
             assert_eq!((record.is_signed, record.signature), (true, Some(signature)));
         }
@@ -271,37 +271,37 @@ mod identity {
     use crate::common::{grpc_crypto_client, grpc_identity_client, unique_name};
     use crate::server;
 
-    fn memory() -> Option<String> {
-        Some("memory".to_string())
+    fn disk() -> Option<String> {
+        Some("disk".to_string())
     }
 
     #[tokio::test]
     async fn create_resolve_and_verify() {
         let server = crate::identity::server_with_own_key("identity-create-grpc");
         let mut client = grpc_identity_client(&server).await;
-        let request = CreateIdentityRequest { next_seed: Some(unique_name("next-seed")), store_type: memory(), ..Default::default() };
+        let request = CreateIdentityRequest { next_seed: Some(unique_name("next-seed")), store_type: disk(), ..Default::default() };
         let created = client.create_identity(request).await.unwrap().into_inner();
         assert_eq!(created.identity.as_ref(), Some(&created.document));
 
-        let request = ResolveIdentityRequest { address: created.document.clone(), store_type: memory() };
+        let request = ResolveIdentityRequest { address: created.document.clone(), store_type: disk() };
         let resolved = client.resolve_identity(request).await.unwrap().into_inner();
         assert_eq!((resolved.key_status.as_str(), resolved.valid), ("current", true));
 
         let mut crypto = grpc_crypto_client(&server).await;
         let data = Crypto { data: "68656c6c6f20776f726c64".to_string(), ..Default::default() };
         let signed = crypto.sign(CryptoRequest { public_key: None, crypto: vec![data], store_type: None }).await.unwrap().into_inner().crypto;
-        let request = CryptoRequest { public_key: Some(created.document.clone()), crypto: vec![Crypto { verified: false, ..signed[0].clone() }], store_type: memory() };
+        let request = CryptoRequest { public_key: Some(created.document.clone()), crypto: vec![Crypto { verified: false, ..signed[0].clone() }], store_type: disk() };
         let verified = crypto.verify(request).await.unwrap().into_inner().crypto;
         assert!(verified[0].verified && !verified[0].pending);
         assert_eq!((verified[0].key_status.as_deref(), verified[0].identity.as_ref()), (Some("current"), Some(&created.document)));
 
         // the app key is not the next key of the identity it created
-        let request = RotateIdentityRequest { address: created.document.clone(), next_seed: Some(unique_name("next-seed")), store_type: memory(), ..Default::default() };
+        let request = RotateIdentityRequest { address: created.document.clone(), next_seed: Some(unique_name("next-seed")), store_type: disk(), ..Default::default() };
         assert_eq!(client.rotate_identity(request).await.unwrap_err().code(), Code::PermissionDenied);
 
-        let app_identity = client.get_app_identity(GetAppIdentityRequest { store_type: memory() }).await.unwrap().into_inner();
+        let app_identity = client.get_app_identity(GetAppIdentityRequest { store_type: disk() }).await.unwrap().into_inner();
         assert_eq!(app_identity.document, created.document);
-        let again = CreateIdentityRequest { next_seed: Some(unique_name("next-seed")), store_type: memory(), ..Default::default() };
+        let again = CreateIdentityRequest { next_seed: Some(unique_name("next-seed")), store_type: disk(), ..Default::default() };
         assert_eq!(client.create_identity(again).await.unwrap_err().code(), Code::AlreadyExists);
     }
 
@@ -311,22 +311,22 @@ mod identity {
         assert_eq!(client.create_identity(CreateIdentityRequest::default()).await.unwrap_err().code(), Code::InvalidArgument);
         let request = ResolveIdentityRequest { address: "not an address".to_string(), store_type: None };
         assert_eq!(client.resolve_identity(request).await.unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(client.get_app_identity(GetAppIdentityRequest { store_type: memory() }).await.unwrap_err().code(), Code::NotFound);
+        assert_eq!(client.get_app_identity(GetAppIdentityRequest { store_type: disk() }).await.unwrap_err().code(), Code::NotFound);
     }
 
     #[tokio::test]
     async fn rotate() {
         let server = crate::identity::server_with_own_key("identity-rotate-grpc");
-        let (d0, _) = crate::identity::identity_rotating_to_app_key(&crate::common::Api::new(&server, "memory")).await;
+        let (d0, _) = crate::identity::identity_rotating_to_app_key(&crate::common::Api::new(&server, "disk")).await;
         let mut client = grpc_identity_client(&server).await;
 
         let claims = std::collections::HashMap::from([("nickname".to_string(), "rotated".to_string())]);
         let request = RotateIdentityRequest { address: d0.clone(), next_seed: Some(unique_name("next-seed")), claims: claims.clone(),
-            compromised: vec![d0.clone()], store_type: memory(), ..Default::default() };
+            compromised: vec![d0.clone()], store_type: disk(), ..Default::default() };
         let rotated = client.rotate_identity(request).await.unwrap().into_inner();
         assert_eq!((rotated.previous.as_ref(), rotated.chain.len(), rotated.claims), (Some(&d0), 2, claims));
 
-        let resolved = client.resolve_identity(ResolveIdentityRequest { address: d0, store_type: memory() }).await.unwrap().into_inner();
+        let resolved = client.resolve_identity(ResolveIdentityRequest { address: d0, store_type: disk() }).await.unwrap().into_inner();
         assert_eq!((resolved.key_status.as_str(), resolved.head), ("compromised", Some(rotated.document)));
     }
 }

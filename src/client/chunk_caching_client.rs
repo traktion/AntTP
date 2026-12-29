@@ -63,17 +63,8 @@ impl ChunkCachingClient {
         }
         // only once the write is accepted, so a refused one is not served
         debug!("creating chunk with address [{}] in cache", hex::encode(chunk.address));
-        let cache = self.caching_client.get_hybrid_cache();
-        let key = hex::encode(chunk.address);
-        match store_type {
-            StoreType::Memory => cache.insert_unverified(key, chunk.content.to_vec()),
-            // the only copy
-            StoreType::Disk => cache.insert_reliably(vec![(key, chunk.content.clone())]).await.map_err(CreateError::from)?,
-            StoreType::Network => if let Err(e) = cache.insert_reliably(vec![(key.clone(), chunk.content.clone())]).await {
-                // the write is already queued, so an error could make the client pay for it again
-                warn!("chunk [{}] will be read from the network once it leaves memory, as it is not in the disk cache: {}", key, e);
-            },
-        }
+        self.caching_client.get_hybrid_cache().insert_accepted(vec![(hex::encode(chunk.address), chunk.content.clone())], &store_type)
+            .await.map_err(CreateError::from)?;
         Ok(Written::new(chunk.address, command_id))
     }
 

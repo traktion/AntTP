@@ -16,8 +16,8 @@ use crate::service::pointer_service::{Pointer, PointerService};
         (status = BAD_REQUEST, description = "Pointer body or x-data-seed was invalid")
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),
@@ -38,8 +38,8 @@ pub async fn post_pointer(
     path = "/pointer/{address}",
     params(
         ("address", description = "Address or name of pointer"),
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can update its pointers",
         example = "personal"),
     ),

@@ -76,7 +76,7 @@ pub fn sign_with(secret_key: &MlDsaSecretKey, data_hex: &str) -> String {
 #[tokio::test]
 async fn create_identity_then_resolve_and_verify() {
     let server = server_with_own_key("identity-create");
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     // the app key has no document yet
     send(api.get("http://v1.rest.api/identity"), 404).await;
     let created = create_identity(&api).await;
@@ -129,7 +129,7 @@ async fn create_identity_needs_a_next_key() {
 #[tokio::test]
 async fn rotate_identity_and_mark_the_old_key_as_compromised() {
     let server = server_with_own_key("identity-rotate");
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let (d0, old_key) = identity_rotating_to_app_key(&api).await;
     let old_signature = sign_with(&old_key, DATA_HEX);
     assert_eq!(resolve(&api, &d0).await["key_status"], "current");
@@ -220,7 +220,7 @@ fn signer(verified: &str, identity: &str, key_status: &str) -> (Option<String>, 
 #[tokio::test]
 async fn archive_files_declare_their_signer() {
     let server = server_with_own_key("archive-signer");
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     // without an identity, files are signed without a document
     let before = create_archive(&api, &[("old.txt", "before the identity")]).await;
     let old_url = format!("/{}/old.txt", before);
@@ -258,7 +258,7 @@ async fn archive_files_keep_their_signer_after_a_rotation() {
     const CONTENT: &str = "signed before the rotation";
     for (name, is_compromised) in [("archive-signer-rotated", false), ("archive-signer-compromised", true)] {
         let server = server_with_own_key(name);
-        let api = Api::new(&server, "memory");
+        let api = Api::new(&server, "disk");
         let (d0, old_key) = identity_rotating_to_app_key(&api).await;
         let xorname = hex::encode(xor_name::XorName::from_content(CONTENT.as_bytes()).0);
         let signature = sign_with(&old_key, &xorname);
@@ -286,38 +286,38 @@ async fn archive_files_keep_their_signer_after_a_rotation() {
 #[tokio::test]
 async fn create_resolve_and_verify_over_mcp() {
     let server = server_with_own_key("identity-create-mcp");
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let mcp = mcp_client(&server).await;
-    let created = call_tool(&mcp, "create_identity", json!({ "next_seed": unique_name("next-seed"), "store_type": "memory" })).await.unwrap();
+    let created = call_tool(&mcp, "create_identity", json!({ "next_seed": unique_name("next-seed"), "store_type": "disk" })).await.unwrap();
     let address = str_field(&created, "document");
 
-    let resolved = call_tool(&mcp, "resolve_identity", json!({ "address": address, "store_type": "memory" })).await.unwrap();
+    let resolved = call_tool(&mcp, "resolve_identity", json!({ "address": address, "store_type": "disk" })).await.unwrap();
     assert_eq!((&resolved["identity"], &resolved["key_status"]), (&json!(address), &json!("current")));
 
-    let arguments = json!({ "public_key": address, "crypto_map": { DATA_HEX: sign(&api, DATA_HEX).await }, "store_type": "memory" });
+    let arguments = json!({ "public_key": address, "crypto_map": { DATA_HEX: sign(&api, DATA_HEX).await }, "store_type": "disk" });
     let verified = call_tool(&mcp, "verify_signatures", arguments).await.unwrap();
     assert_eq!((&verified[DATA_HEX]["verified"], &verified[DATA_HEX]["key_status"]), (&json!(true), &json!("current")));
 
     // the app key is not the next key of the identity it created
-    let arguments = json!({ "address": address, "next_seed": unique_name("next-seed"), "store_type": "memory" });
+    let arguments = json!({ "address": address, "next_seed": unique_name("next-seed"), "store_type": "disk" });
     assert!(call_tool(&mcp, "rotate_identity", arguments).await.is_err());
-    let app_identity = call_tool(&mcp, "get_app_identity", json!({ "store_type": "memory" })).await.unwrap();
+    let app_identity = call_tool(&mcp, "get_app_identity", json!({ "store_type": "disk" })).await.unwrap();
     assert_eq!(app_identity["document"], json!(address));
 }
 
 #[tokio::test]
 async fn rotate_over_mcp() {
     let server = server_with_own_key("identity-rotate-mcp");
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let (d0, _) = identity_rotating_to_app_key(&api).await;
     let mcp = mcp_client(&server).await;
 
     let arguments = json!({ "address": d0, "next_seed": unique_name("next-seed"), "compromised": [d0],
-        "claims": { "nickname": "rotated" }, "store_type": "memory" });
+        "claims": { "nickname": "rotated" }, "store_type": "disk" });
     let rotated = call_tool(&mcp, "rotate_identity", arguments).await.unwrap();
     assert_eq!((&rotated["previous"], &rotated["key_status"]), (&json!(d0), &json!("current")));
     assert_eq!(rotated["claims"], json!({ "nickname": "rotated" }));
 
-    let resolved = call_tool(&mcp, "resolve_identity", json!({ "address": d0, "store_type": "memory" })).await.unwrap();
+    let resolved = call_tool(&mcp, "resolve_identity", json!({ "address": d0, "store_type": "disk" })).await.unwrap();
     assert_eq!((&resolved["key_status"], &resolved["head"]), (&json!("compromised"), &rotated["document"]));
 }

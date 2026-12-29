@@ -560,7 +560,7 @@ mod tests {
         });
         let service = service(public_data_service, archive_client(""), MockFileService::default());
 
-        let result = service.truncate_archive(XorName::default().encode_hex(), "delete.txt".to_string(), StoreType::Memory).await.unwrap();
+        let result = service.truncate_archive(XorName::default().encode_hex(), "delete.txt".to_string(), StoreType::Disk).await.unwrap();
 
         assert_eq!(result.address, Some(XorName::from([1; 32]).encode_hex()));
         assert_eq!(tar_paths(&uploaded.lock().unwrap()), vec!["keep.txt", "archive.tar.idx"]);
@@ -689,8 +689,8 @@ mod tests {
 
     async fn truncate_both(service: &Arc<ArchiveService>, address_a: String, address_b: String) {
         let (service_a, service_b) = (service.clone(), service.clone());
-        let a = tokio::spawn(async move { service_a.truncate_archive(address_a, "delete.txt".to_string(), StoreType::Memory).await.unwrap() });
-        let b = tokio::spawn(async move { service_b.truncate_archive(address_b, "delete.txt".to_string(), StoreType::Memory).await.unwrap() });
+        let a = tokio::spawn(async move { service_a.truncate_archive(address_a, "delete.txt".to_string(), StoreType::Disk).await.unwrap() });
+        let b = tokio::spawn(async move { service_b.truncate_archive(address_b, "delete.txt".to_string(), StoreType::Disk).await.unwrap() });
         a.await.unwrap();
         b.await.unwrap();
     }

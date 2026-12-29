@@ -1,0 +1,77 @@
+As an AntTP user
+I want everything that is cached to go through foyer's hybrid cache
+So that what I stored doesn't disappear, or turn into an older answer, when the memory cache is full or AntTP is restarted
+
+## Background
+
+The hybrid cache keeps memory and disk in step. Two places bypass it with `get_hybrid_cache().memory().insert(...)`, for any store type but `disk`. So data sent to the `network` is only cached in memory, although nobody asked for that:
+
+- `PointerCachingClient::cache_pointer`, for pointers, and so also names and identities
+- `PublicDataCachingClient::cache_insert`, for public data and archives
+
+The memory cache only has 32 slots by default, shared by chunks and pointers.
+
+## Problem
+
+"Not found" is cached for a pointer in memory and on disk, for 10 times `cached_mutable_ttl` (50s by default). A pointer that is created after that only replaces it in memory. Once the pointer is evicted, or AntTP is restarted, the older "not found" is read from disk.
+
+Reproduced with 0.27.35 on a devnet: look up a free name, create a final pointer with it, wait until its command is `COMPLETED`, look up 40 other names, then look it up again.
+
+| `--immutable-memory-cache-size` | After 40 other lookups | After a restart instead |
+|---|---|---|
+| 32 (default) | 404, until 52s after the first lookup | 404 |
+| 4096 | 200 | 404 |
+
+In IMIM, comments that were just stored disappear for a while (traktion/imim2#40).
+
+Public data is named by its content, so it isn't served wrongly, but it has to be downloaded again once it is evicted.
+
+## Proposal
+
+- Always write with `HybridCacheExt::insert_reliably` (added in #386), as `disk` does, never to memory only.
+- Treat `x-store-type: memory` as `disk`, and mark it as deprecated in the REST, gRPC and MCP docs. Log a warning when it is used.
+
+Given a pointer is cached as not found
+When it is created or updated with any store type
+Then the "not found" is replaced in memory and on disk
+
+Given a pointer or public data was sent to the network
+When it is evicted from memory, or AntTP is restarted
+Then it is read from the disk cache
+
+Given a write has `x-store-type: memory`
+When it is accepted
+Then it is stored as with `disk`, nothing is sent to the network, and a warning says that `memory` is deprecated
+
+## Notes
+
+- Don't remove `memory` from `StoreType` without replacing it: unknown values are treated as `network`, so clients that still send it would publish their data, and pay for it.
+- `ContentHashService::store` only writes to memory without a disk cache (through `insert_on_disk_unverified`), so it can stay.
+- `ChunkCachingClient::chunk_put` already uses the hybrid cache for every store type, but doesn't check that `memory` writes reach the disk.
+- Do this together with #369, which removes refused pointers from the cache, or before it is released. Otherwise a refused pointer is served after a restart too.
+- foyer skips disk writes while its queue is full (#347), which could still leave an older entry on disk. `insert_reliably` checks and retries them, but can still fail, e.g. if the disk is full. See below for pointers.
+- Most integration tests use `memory`, so they can move to `disk`.
+
+## What to undo from #347
+
+#386 (for #347) kept `memory` writes, and network writes of pointers and public data, as they were. These parts are only there for that, so remove them here:
+
+- `HybridCacheExt::insert_in_memory`: take it out of the trait, so that nothing else can write to memory only. The fallbacks without a disk cache, in `insert_reliably` and `insert_on_disk_unverified`, still need it as a private function.
+- `PointerCachingClient::cache_pointer`: the branch that calls `insert_in_memory` for any store type but `disk`.
+- `PublicDataCachingClient::cache_chunks` (was `cache_insert`): the same branch.
+- `ChunkCachingClient::chunk_put`: the `StoreType::Memory` case, which calls `insert_unverified`. It becomes the same as `disk`.
+
+Keep these:
+
+- `insert_unverified`, for refreshed pointers and changed TTLs, as reads must not wait for the disk.
+- What `chunk_put` does if the cache write fails: `disk` returns an error, but `network` only logs a warning, as the write is already queued and a retry could be paid for twice. Pointers and public data need the same, so share it rather than copy it.
+
+To add for pointers: if the cache write of a `network` pointer fails, remove its entry from the cache too. Otherwise an older pointer, or a "not found", is read from disk once the new one leaves memory. Chunks don't need this, as their content can't change.
+
+
+## Amendments
+
+- Given a pointer is sent to the network, when it can't be written to the disk cache, then the older one is deleted from disk, and the new one is still served from memory. The older one can come back if AntTP is killed before the pointer is written to disk again. This is accepted, as it is rare
+- Given public data or a chunk is sent to the network, when it can't all be written to the disk cache, then the write still succeeds and a warning is logged
+- Given data is sent to the network, then the response waits until it is in the disk cache, or can't be, for up to 10 seconds per write
+- Given #369 isn't done yet, when the network refuses a final pointer, then it is served from the cache after a restart too. #369 should be done before this is released

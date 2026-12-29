@@ -26,7 +26,7 @@ message CreateIdentityRequest {
   // It is public and can never be deleted
   map<string, string> claims = 3;
   // memory, disk or network (default)
-  optional string store_type = 4;
+  optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message RotateIdentityRequest {
@@ -37,18 +37,18 @@ message RotateIdentityRequest {
   map<string, string> claims = 4;
   // earlier documents of the chain whose keys must no longer be trusted
   repeated string compromised = 5;
-  optional string store_type = 6;
+  optional string store_type = 6; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message ResolveIdentityRequest {
   // the identity, or any document of its chain
   string address = 1;
   // memory or disk only looks up pointers in the local cache (default: network)
-  optional string store_type = 2;
+  optional string store_type = 2; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message GetAppIdentityRequest {
-  optional string store_type = 1;
+  optional string store_type = 1; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message IdentityResponse {

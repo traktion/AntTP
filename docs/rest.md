@@ -37,15 +37,15 @@ The REST API supports all primary Autonomi data types:
 *   **Identities:** `/identity` (see [Identity Documents](data_types/identity.md))
 
 ### Custom Storage Header (`x-store-type`)
-Developers can use the `x-store-type` header to control where data is stored. It accepts `memory`, `disk` or `network`:
+Developers can use the `x-store-type` header to control where data is stored. It accepts `disk` or `network`:
 *   `network`: (Default) Data is cached locally and uploaded to the Autonomi Network. A missing header or unrecognised value is treated as `network`.
 *   `disk`: Data is stored only on the local AntTP instance on disk. This is useful for testing or local-only data without incurring network costs. The disk store is a cache, not permanent storage: entries can be evicted when it fills up, and some AntTP upgrades [wipe it](performance.md#disk-cache-wipes-on-upgrade). A write only succeeds once all of the data is on disk. If it can't be written, or doesn't fit in the disk cache, `507` is returned.
-*   `memory`: Data is stored only on the local AntTP instance in memory. As above, but resets on restart.
+*   `memory`: Deprecated. It is the same as `disk`, and logs a warning. Use `disk` instead.
 
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
-Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write with `GET http://v1.rest.api/command/{id}`, which returns `404` if the command is not listed. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: memory` or `disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
+Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write with `GET http://v1.rest.api/command/{id}`, which returns `404` if the command is not listed. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
 
 ```json
 {

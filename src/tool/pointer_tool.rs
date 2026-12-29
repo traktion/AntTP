@@ -22,7 +22,7 @@ struct CreatePointerRequest {
     target_kind: Option<String>,
     #[schemars(description = "Make the pointer final so it can never change: a pointer target transfers the address to that pointer, a chunk target freezes it (default: false)")]
     is_final: Option<bool>,
-    #[schemars(description = "Store pointer on memory, disk or network")]
+    #[schemars(description = "Store pointer on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name")]
     data_seed: Option<String>,
@@ -40,7 +40,7 @@ struct UpdatePointerRequest {
     target_kind: Option<String>,
     #[schemars(description = "Make the pointer final so it can never change: a pointer target transfers the address to that pointer, a chunk target freezes it (default: false)")]
     is_final: Option<bool>,
-    #[schemars(description = "Store pointer on memory, disk or network")]
+    #[schemars(description = "Store pointer on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Seed of the key that owns the pointer: personal (default), resolver, or a custom seed in the format of a name")]
     data_seed: Option<String>,

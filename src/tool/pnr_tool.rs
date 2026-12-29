@@ -21,7 +21,7 @@ struct PnrRequest {
     address: String,
     #[schemars(description = "Time To Live (TTL) for the default PNR record (default: 60)")]
     ttl: u64,
-    #[schemars(description = "Store PNR zone on memory, disk or network")]
+    #[schemars(description = "Store PNR zone on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
@@ -37,7 +37,7 @@ struct UpdatePnrRequest {
     address: String,
     #[schemars(description = "Time To Live (TTL) for the default PNR record (default: 60)")]
     ttl: u64,
-    #[schemars(description = "Store PNR zone on memory, disk or network")]
+    #[schemars(description = "Store PNR zone on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
@@ -63,7 +63,7 @@ struct ImmutablePnrRequest {
     name: String,
     #[schemars(description = "Records of the zone, by name. The empty name is the record of the bare name, e.g. an ID record there makes http://<name>/ serve the latest document of the identity")]
     records: HashMap<String, ImmutablePnrRecord>,
-    #[schemars(description = "Store PNR zone on memory, disk or network")]
+    #[schemars(description = "Store PNR zone on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
@@ -85,7 +85,7 @@ struct UpdatePnrRecordRequest {
     ttl: u64,
     #[schemars(description = "Type of the PNR record: A for an address (default), or TXT for a text. ID records are only allowed in immutable zones")]
     record_type: Option<PnrRecordType>,
-    #[schemars(description = "Store PNR zone on memory, disk or network")]
+    #[schemars(description = "Store PNR zone on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
     #[schemars(description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name")]
     data_seed: Option<String>,
@@ -99,7 +99,7 @@ struct GetPnrRequest {
     data_seed: Option<String>,
     #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,
-    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)")]
+    #[schemars(description = "disk only looks up the pointers of the signer's identity in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 
@@ -113,7 +113,7 @@ struct GetPnrRecordRequest {
     data_seed: Option<String>,
     #[schemars(description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified")]
     signer_public_key: Option<String>,
-    #[schemars(description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)")]
+    #[schemars(description = "disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 
@@ -251,13 +251,13 @@ mod tests {
             "name": "test_pnr",
             "address": "0x123",
             "ttl": 60,
-            "store_type": "memory"
+            "store_type": "disk"
         }"#;
         let request: PnrRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.name, "test_pnr");
         assert_eq!(request.address, "0x123");
         assert_eq!(request.ttl, 60);
-        assert_eq!(request.store_type, "memory");
+        assert_eq!(request.store_type, "disk");
     }
 
     #[tokio::test]
@@ -268,7 +268,7 @@ mod tests {
             "address": "0x123",
             "ttl": 60,
             "record_type": "A",
-            "store_type": "memory"
+            "store_type": "disk"
         }"#;
         let request: UpdatePnrRecordRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.name, "test_pnr");
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(request.address.as_deref(), Some("0x123"));
         assert_eq!(request.ttl, 60);
         assert_eq!(request.record_type, Some(PnrRecordType::A));
-        assert_eq!(request.store_type, "memory");
+        assert_eq!(request.store_type, "disk");
     }
 
     #[tokio::test]
@@ -284,7 +284,7 @@ mod tests {
         let json = r#"{
             "name": "alice",
             "records": { "": { "address": "ab", "record_type": "ID" }, "note": { "text": "hi", "record_type": "TXT", "ttl": 30 } },
-            "store_type": "memory"
+            "store_type": "disk"
         }"#;
         let request: ImmutablePnrRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.records[""].record_type, Some(PnrRecordType::ID));
@@ -298,13 +298,13 @@ mod tests {
             "name": "test_pnr",
             "address": "0x123",
             "ttl": 60,
-            "store_type": "memory"
+            "store_type": "disk"
         }"#;
         let request: UpdatePnrRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.name, "test_pnr");
         assert_eq!(request.address, "0x123");
         assert_eq!(request.ttl, 60);
-        assert_eq!(request.store_type, "memory");
+        assert_eq!(request.store_type, "disk");
     }
 }
 

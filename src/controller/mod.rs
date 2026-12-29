@@ -1,5 +1,6 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use actix_web::HttpRequest;
+use log::warn;
 use crate::error::CreateError;
 use crate::model::pnr_name::parse_name;
 
@@ -17,28 +18,21 @@ pub mod identity_controller;
 pub mod permission_controller;
 pub mod admin_controller;
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq)]
 pub enum StoreType {
-    Memory,
     Disk,
     Network
-}
-
-impl PartialEq for StoreType {
-    fn eq(&self, other: &Self) -> bool {
-        match other {
-            StoreType::Memory => matches!(self, StoreType::Memory),
-            StoreType::Disk => matches!(self, StoreType::Disk),
-            StoreType::Network => matches!(self, StoreType::Network),
-        }
-    }
 }
 
 impl From<String> for StoreType {
     fn from(s: String) -> Self {
         match s.to_lowercase().as_str() {
-            "memory" => StoreType::Memory,
             "disk" => StoreType::Disk,
+            // still accepted, as anything unknown is published to the network, and paid for
+            "memory" => {
+                warn!("The store type 'memory' is deprecated, and is the same as 'disk'. Use 'disk' instead");
+                StoreType::Disk
+            }
             _ => StoreType::Network
         }
     }
@@ -106,23 +100,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cache_type_eq() {
-        assert_eq!(StoreType::Memory == StoreType::Memory, true);
-        assert_eq!(StoreType::Memory == StoreType::Disk, false);
-        assert_eq!(StoreType::Memory == StoreType::Network, false);
-
-        assert_eq!(StoreType::Disk == StoreType::Disk, true);
-        assert_eq!(StoreType::Disk == StoreType::Memory, false);
-        assert_eq!(StoreType::Disk == StoreType::Network, false);
-
-        assert_eq!(StoreType::Network == StoreType::Network, true);
-        assert_eq!(StoreType::Network == StoreType::Memory, false);
-        assert_eq!(StoreType::Network == StoreType::Disk, false);
-    }
-
-    #[test]
     fn test_cache_type_from_string() {
-        assert_eq!(StoreType::from("memory".to_string()), StoreType::Memory);
+        // deprecated, but must never be published
+        assert_eq!(StoreType::from("memory".to_string()), StoreType::Disk);
+        assert_eq!(StoreType::from("Memory".to_string()), StoreType::Disk);
         assert_eq!(StoreType::from("disk".to_string()), StoreType::Disk);
         assert_eq!(StoreType::from("network".to_string()), StoreType::Network);
         assert_eq!(StoreType::from("other".to_string()), StoreType::Network);
@@ -136,7 +117,7 @@ mod tests {
         let req = TestRequest::default()
             .insert_header(("x-store-type", "memory"))
             .to_http_request();
-        assert_eq!(get_store_type(&req), StoreType::Memory);
+        assert_eq!(get_store_type(&req), StoreType::Disk);
 
         let req = TestRequest::default()
             .insert_header(("x-store-type", "disk"))

@@ -1093,7 +1093,7 @@ mod tests {
         assert_eq!(verify(&service, &d0, &sign(APP_SEED, data), data).await.verified, Some(Verified::Pending));
         assert_eq!(verify(&service, &d0, &sign(NEXT_SEED, data), data).await.verified, Some(Verified::False));
         // the cache is only looked at for local writes
-        let cached = service.resolve_identity(d0, StoreType::Memory).await.unwrap();
+        let cached = service.resolve_identity(d0, StoreType::Disk).await.unwrap();
         assert_eq!(cached.key_status, KeyStatus::Current);
     }
 

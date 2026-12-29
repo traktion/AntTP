@@ -624,7 +624,7 @@ mod id_records {
     #[tokio::test]
     async fn name_leads_to_the_latest_key_of_an_identity() {
         let server = server_with_own_key("pnr-id-rotate");
-        let api = Api::new(&server, "memory");
+        let api = Api::new(&server, "disk");
         let (d0, _) = identity_rotating_to_app_key(&api).await;
         let name = unique_name("pnr-id");
         let site = create_chunk(&api, "the site of an identity").await;
@@ -723,7 +723,7 @@ mod signing {
     #[tokio::test]
     async fn signed_zone_is_verified_and_stays_signed() {
         let server = server_with_own_key("pnr-signed");
-        let api = Api::new(&server, "memory");
+        let api = Api::new(&server, "disk");
         let identity = create_identity(&api).await;
         let document = str_field(&identity, "document").to_string();
         let name = unique_name("pnr-signed");
@@ -784,7 +784,7 @@ mod signing {
     #[tokio::test]
     async fn signing_without_an_identity_is_refused() {
         let server = server_with_own_key("pnr-signed-no-identity");
-        let api = Api::new(&server, "memory");
+        let api = Api::new(&server, "disk");
         let name = unique_name("pnr-no-identity");
         let zone = |is_signed: Option<bool>| {
             let mut zone = json!({ "name": name, "records": { "": text("hello") } });

@@ -1,4 +1,4 @@
-use crate::{api, disk_api};
+use crate::api;
 use crate::common::{send, send_json, str_field};
 
 #[tokio::test]
@@ -33,14 +33,14 @@ async fn large_public_data_round_trips_across_chunks() {
 }
 
 #[tokio::test]
-async fn push_public_data_from_memory_to_disk() {
+async fn push_public_data_locally() {
     let content = b"public data to push";
     let created = send_json(api().post("http://v1.rest.api/binary/public_data").body(content.to_vec()), 201).await;
     let address = str_field(&created, "address");
 
-    let pushed = send_json(disk_api().post(&format!("http://v1.rest.api/public_data/{}", address)), 200).await;
+    let pushed = send_json(api().post(&format!("http://v1.rest.api/public_data/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
 
-    let response = send(disk_api().get(&format!("http://v1.rest.api/binary/public_data/{}", address)), 200).await;
+    let response = send(api().get(&format!("http://v1.rest.api/binary/public_data/{}", address)), 200).await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), content);
 }

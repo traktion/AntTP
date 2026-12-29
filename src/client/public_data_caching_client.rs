@@ -85,14 +85,10 @@ impl PublicDataCachingClient {
     }
 
     async fn cache_chunks(&self, store_type: &StoreType, chunks: Vec<DataChunk>) -> Result<(), CreateError> {
-        let cache = self.caching_client.get_hybrid_cache();
         let entries = chunks.into_iter().map(|chunk| (hex::encode(chunk.address), chunk.content))
-            .inspect(|(address, _)| info!("updating cache ({:?}) with chunk at address [{}]", store_type, address));
-        if *store_type == StoreType::Disk {
-            cache.insert_reliably(entries.collect()).await?;
-        } else {
-            entries.for_each(|(address, content)| cache.insert_in_memory(address, content.to_vec()));
-        }
+            .inspect(|(address, _)| info!("updating cache ({:?}) with chunk at address [{}]", store_type, address))
+            .collect();
+        self.caching_client.get_hybrid_cache().insert_accepted(entries, store_type).await?;
         Ok(())
     }
 
@@ -203,18 +199,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_data_put_public_caches_all_chunks_for_small_data() {
-        let data_map = assert_all_chunks_cached(3 * MB, StoreType::Memory).await;
+        let data_map = assert_all_chunks_cached(3 * MB, StoreType::Disk).await;
         assert!(!data_map.is_child());
     }
 
     #[tokio::test]
-    async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_in_memory() {
-        let data_map = assert_all_chunks_cached(13 * MB, StoreType::Memory).await;
-        assert!(data_map.is_child());
-    }
-
-    #[tokio::test]
-    async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map_on_disk() {
+    async fn test_data_put_public_caches_all_chunks_for_shrunk_data_map() {
         let data_map = assert_all_chunks_cached(13 * MB, StoreType::Disk).await;
         assert!(data_map.is_child());
     }
@@ -223,15 +213,16 @@ mod tests {
     async fn test_every_chunk_is_on_disk_once_it_is_stored() {
         // more than foyer queues for the disk at once
         let chunks: Vec<DataChunk> = (0..10).map(|i| DataChunk::from_content(Bytes::from(vec![i; 4 * MB]))).collect();
-        for (disk_mb, fits) in [(128, true), (32, false)] {
+        for (disk_mb, store_type) in [(128, StoreType::Disk), (128, StoreType::Network), (32, StoreType::Disk), (32, StoreType::Network)] {
             let directory = tempfile::tempdir().unwrap();
             let cache = Data::new(disk_cache(directory.path(), disk_mb, false).await);
             let mut caching_client = MockCachingClient::default();
             caching_client.expect_get_hybrid_cache().return_const(cache.clone());
             let client = PublicDataCachingClient::new(caching_client, MockStreamingClient::default());
-            let result = client.cache_chunks(&StoreType::Disk, chunks.clone()).await;
-            if !fits {
-                assert!(matches!(result, Err(CreateError::TemporaryStorage(_))), "got {:?}", result);
+            let result = client.cache_chunks(&store_type, chunks.clone()).await;
+            if disk_mb == 32 {
+                // it doesn't fit, which only matters if there is no other copy
+                assert_eq!(matches!(result, Err(CreateError::TemporaryStorage(_))), store_type == StoreType::Disk, "got {:?}", result);
                 continue;
             }
             result.unwrap();

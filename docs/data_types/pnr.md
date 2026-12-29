@@ -81,13 +81,13 @@ sequenceDiagram
 *   `PATCH v1.rest.api/pnr/{name}`: Add or replace records in a mutable zone.
 *   `PUT v1.rest.api/pnr/{name}/{record}`: Add or replace a single record in a mutable zone.
 *   `GET v1.rest.api/pnr/{name}`: Retrieve the zone for a name, verifying its signature if it is signed.
-*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone, with the version and signature of the zone. An `ID` record has its `identity` too, resolved to the head of its chain. `x-store-type: memory` or `disk` only looks up its pointers in the local cache.
+*   `GET v1.rest.api/pnr/{name}/{record}`: Retrieve a single record of a zone, with the version and signature of the zone. An `ID` record has its `identity` too, resolved to the head of its chain. `x-store-type: disk` only looks up its pointers in the local cache.
 
 Only a zone name, without dots, can be registered. For what the endpoints do with a name beneath a zone, e.g. `blog.mysite`, see [Names in the API](../pnr.md#names-in-the-api).
 
 A record is of the type `A`, with an `address`, `TXT`, with a `text` that is stored in the zone, or `ID`, with the `address` of the first document of an identity, which only immutable zones can have. See [Records and Sub-names](../pnr.md#records-and-sub-names) and [ID Records](../pnr.md#id-records). The record of the bare name has an empty key, so it can't be used in a path: get or update the zone instead, or use gRPC or MCP.
 
-All write endpoints accept the `x-store-type` header (`memory`, `disk` or `network`), and the zone's `is_signed`, see [Signed Zones](#signed-zones).
+All write endpoints accept the `x-store-type` header (`disk` or `network`), and the zone's `is_signed`, see [Signed Zones](#signed-zones).
 
 All endpoints accept the `x-data-seed` header, which chooses the namespace of the name: `resolver` (default), `personal` or a custom seed. Use `data_seed` in gRPC and MCP requests. See [Namespaces](../pnr.md#namespaces).
 
@@ -165,7 +165,7 @@ The version of a zone is not signed: it is the counter of the pointer that leads
 
 `verified` is `true`, `false` or `pending`, and `key_status` is `current`, `superseded`, `compromised` or `unresolved`, as in [identity documents](identity.md). A zone signed before its identity was rotated still verifies, with its key `superseded`, unless the key is marked as compromised. `invalid_reason` says why a zone is not verified, e.g. because its records were changed without signing it again, or it was copied to another name. A zone that isn't signed is returned as before, with `is_signed: false`, rather than as invalid.
 
-To verify that a zone is from a signer you expect, send them in `x-signer-public-key` instead: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else, and is `pending` if a failed lookup means that can't be told yet. `x-store-type: memory` or `disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
+To verify that a zone is from a signer you expect, send them in `x-signer-public-key` instead: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else, and is `pending` if a failed lookup means that can't be told yet. `x-store-type: disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
 
 Hosts are resolved from signed zones as from any other, without checking the signature: whether to refuse a host whose zone isn't verified is left for later.
 

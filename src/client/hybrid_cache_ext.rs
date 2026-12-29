@@ -5,6 +5,7 @@ use bytes::Bytes;
 use foyer::{HybridCache, HybridCacheEntry, Load};
 use log::{debug, warn};
 use tokio::sync::Mutex;
+use crate::controller::StoreType;
 
 /// The most that is queued for the disk at once by reliable writes: two full chunks. foyer (0.22.6)
 /// gathers writes in a 16 MB buffer while the last one is being flushed, and drops those that don't fit.
@@ -55,9 +56,11 @@ pub trait HybridCacheExt {
     /// what can be fetched again.
     fn insert_unverified(&self, key: String, value: Vec<u8>);
 
-    /// Writes to memory only. The disk cache may still hold an older value of the key, which is
-    /// read once this one is evicted.
-    fn insert_in_memory(&self, key: String, value: Vec<u8>);
+    /// Caches a write that was accepted, with [`Self::insert_reliably`]. Returns whether it was cached.
+    ///
+    /// Fails if it can't be written with [`StoreType::Disk`], as it is then the only copy. With
+    /// [`StoreType::Network`] it is queued already, so an error could make the client pay for it again.
+    fn insert_accepted(&self, entries: Vec<(String, Bytes)>, store_type: &StoreType) -> impl Future<Output = io::Result<bool>> + Send;
 
     /// Writes to disk only, unless foyer drops it, or to memory if there is no disk cache. Doesn't
     /// wait for the disk.
@@ -78,7 +81,7 @@ impl HybridCacheExt for HybridCache<String, Vec<u8>> {
 
     async fn insert_reliably(&self, entries: Vec<(String, Bytes)>) -> io::Result<()> {
         if !self.is_hybrid() {
-            entries.into_iter().for_each(|(key, value)| self.insert_in_memory(key, value.to_vec()));
+            entries.into_iter().for_each(|(key, value)| insert_in_memory(self, key, value.to_vec()));
             return Ok(());
         }
         for batch in batches(&entries) {
@@ -96,17 +99,29 @@ impl HybridCacheExt for HybridCache<String, Vec<u8>> {
         self.insert(key, value);
     }
 
-    fn insert_in_memory(&self, key: String, value: Vec<u8>) {
-        self.memory().insert(key, value);
+    async fn insert_accepted(&self, entries: Vec<(String, Bytes)>, store_type: &StoreType) -> io::Result<bool> {
+        match self.insert_reliably(entries).await {
+            Err(e) if *store_type == StoreType::Network => {
+                warn!("Data sent to the network was not all cached, so it may have to be fetched again: {}", e);
+                Ok(false)
+            }
+            result => result.map(|_| true),
+        }
     }
 
     fn insert_on_disk_unverified(&self, key: String, value: Vec<u8>) {
         if !self.is_hybrid() {
-            self.insert_in_memory(key, value);
+            insert_in_memory(self, key, value);
         } else if self.storage_writer(key.clone()).insert(value).is_none() {
             debug!("[{}] was not written to the disk cache", key);
         }
     }
+}
+
+/// Only for when there is no disk cache. Otherwise, the disk could still hold an older value of the
+/// key, which would be read once this one is evicted.
+fn insert_in_memory(cache: &HybridCache<String, Vec<u8>>, key: String, value: Vec<u8>) {
+    cache.memory().insert(key, value);
 }
 
 /// Splits `entries` into batches of up to `MAX_BATCH_SIZE`, or of a single entry if it is larger.

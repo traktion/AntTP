@@ -22,7 +22,7 @@ struct CreateArchiveRequest {
     files: HashMap<String, String>,
     #[schemars(description = "Optional shared target path (directory) for all files in the archive")]
     path: Option<String>,
-    #[schemars(description = "Store archive on memory, disk or network")]
+    #[schemars(description = "Store archive on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 
@@ -34,7 +34,7 @@ struct UpdateArchiveRequest {
     files: HashMap<String, String>,
     #[schemars(description = "Optional shared target path (directory) for all files in the archive")]
     path: Option<String>,
-    #[schemars(description = "Store archive on memory, disk or network")]
+    #[schemars(description = "Store archive on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 
@@ -44,7 +44,7 @@ struct TruncateArchiveRequest {
     address: String,
     #[schemars(description = "The path within the archive to truncate (all files under this path will be removed)")]
     path: String,
-    #[schemars(description = "Store archive on memory, disk or network")]
+    #[schemars(description = "Store archive on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 
@@ -68,7 +68,7 @@ struct ListArchiveRequest {
 struct PushArchiveRequest {
     #[schemars(description = "Hex-encoded data address of the archive to push")]
     address: String,
-    #[schemars(description = "Store archive on memory, disk or network")]
+    #[schemars(description = "Store archive on disk or network. memory is deprecated, and is the same as disk")]
     store_type: String,
 }
 
@@ -213,11 +213,11 @@ mod tests {
         let request = CreateArchiveRequest {
             files,
             path: None,
-            store_type: "memory".to_string(),
+            store_type: "disk".to_string(),
         };
         let json = serde_json::to_string(&request).unwrap();
         let deserialized: CreateArchiveRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.store_type, "memory");
+        assert_eq!(deserialized.store_type, "disk");
         assert_eq!(deserialized.files.get("test.txt").unwrap(), "SGVsbG8gd29ybGQ=");
     }
 
@@ -244,13 +244,13 @@ mod tests {
         let request = TruncateArchiveRequest {
             address: "0x123".to_string(),
             path: "folder/".to_string(),
-            store_type: "memory".to_string(),
+            store_type: "disk".to_string(),
         };
         let json = serde_json::to_string(&request).unwrap();
         let deserialized: TruncateArchiveRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.address, "0x123");
         assert_eq!(deserialized.path, "folder/");
-        assert_eq!(deserialized.store_type, "memory");
+        assert_eq!(deserialized.store_type, "disk");
     }
 
     #[tokio::test]

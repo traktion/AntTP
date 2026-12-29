@@ -54,7 +54,7 @@ sequenceDiagram
 *   `GET v1.rest.api/archive/{address}`: List the root of an archive.
 *   `GET v1.rest.api/archive/{address}/{path}`: Get a file (base64 content) or list a directory in an archive.
 *   `DELETE v1.rest.api/archive/{address}/{path}`: Remove a file or directory from an archive.
-*   `POST v1.rest.api/archive/{address}`: Push a staged archive (from memory or disk cache) to the network.
+*   `POST v1.rest.api/archive/{address}`: Push a staged archive (from the local cache) to the network.
 
 ### MCP Tools
 *   `create_archive`: Creates a new archive.

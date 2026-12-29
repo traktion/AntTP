@@ -20,7 +20,7 @@ MCP and gRPC endpoints at the protocol level. They replace the former Postman/Ne
   an MCP client (from `rmcp`) and a gRPC client (generated from `proto/`).
 - `integration/`: integration tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,
   and one is shown as ignored, if `protoc` is not installed. Data is only stored in the local cache
-  (`x-store-type: memory`, or `disk` where that is what's being tested), so no tokens are spent.
+  (`x-store-type: disk`), so no tokens are spent.
 - `network/`: network tests, which publish to a network (`x-store-type: network`) and pay for it, on a
   local devnet unless told otherwise. They are ignored by default.
 

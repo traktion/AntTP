@@ -13,7 +13,7 @@ message PublicData {
 
 message CreatePublicDataRequest {
   bytes data = 1;
-  optional string store_type = 2;
+  optional string store_type = 2; // disk or network (default: network). memory is deprecated, and is the same as disk
 }
 
 message PublicDataResponse {

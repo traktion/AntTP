@@ -24,8 +24,8 @@ use crate::service::pnr_service::PnrService;
         (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
     ),
@@ -58,8 +58,8 @@ pub async fn post_mutable_pnr(
         (status = SERVICE_UNAVAILABLE, description = "The zone is to be signed, but whether the app key's identity document is current could not be checked, as a pointer or document could not be looked up")
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
     ),
@@ -80,8 +80,8 @@ pub async fn post_immutable_pnr(
     path = "/pnr/{name}",
     params(
         ("name", description = "Name of the PNR zone. The name in the body is ignored"),
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
     ),
@@ -118,8 +118,8 @@ pub async fn put_pnr(
     path = "/pnr/{name}",
     params(
         ("name", description = "Name of the PNR zone. The name in the body is ignored"),
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
     ),
@@ -159,7 +159,7 @@ pub async fn patch_pnr(
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
-        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity in the local cache (default: network)", example = "network"),
+        ("x-store-type", Header, description = "disk only looks up the pointers of the signer's identity in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer in `signature`, with the verification result if x-signer-public-key was sent", body = PnrZone),
@@ -187,8 +187,8 @@ pub async fn get_pnr(
     params(
         ("name", description = "Name of the PNR zone. For a name beneath it (e.g. blog.mysite), the record is beneath that name"),
         ("record", description = "PNR record key"),
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
     ),
@@ -229,7 +229,7 @@ pub async fn put_pnr_record(
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
-        ("x-store-type", Header, description = "memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network)", example = "network"),
+        ("x-store-type", Header, description = "disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone. An ID record has its identity too, resolved to the head of its chain, unless it could not be resolved", body = PnrZoneRecord),

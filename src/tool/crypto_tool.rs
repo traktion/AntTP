@@ -19,7 +19,7 @@ struct CryptoVerifyRequest {
     public_key: String,
     #[schemars(description = "Map of data hex to signature hex")]
     crypto_map: HashMap<String, String>,
-    #[schemars(description = "memory or disk only looks up the pointers of an identity in the local cache (default: network)")]
+    #[schemars(description = "disk only looks up the pointers of an identity in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 

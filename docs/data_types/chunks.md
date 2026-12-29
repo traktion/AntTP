@@ -59,10 +59,10 @@ sequenceDiagram
 *   `GetChunk`: Retrieves a chunk.
 
 ## Storage Options (`x-store-type`)
-When uploading chunks, you can use the `x-store-type` header (`memory`, `disk` or `network`) to control persistence:
+When uploading chunks, you can use the `x-store-type` header (`disk` or `network`) to control persistence:
 *   `network`: (Default) Upload to the Autonomi Network.
 *   `disk`: Store only in the local AntTP disk cache. This is not permanent storage: entries can be evicted, and some AntTP upgrades [wipe the cache](../performance.md#disk-cache-wipes-on-upgrade). `507` is returned if the chunk can't be written to disk.
-*   `memory`: Store only in the local AntTP memory cache. As above, but resets on restart.
+*   `memory`: Deprecated. It is the same as `disk`.
 
 ---
 [Up](../../README.md) | [Next >>](files.md)

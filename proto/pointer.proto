@@ -22,7 +22,7 @@ message Pointer {
 
 message CreatePointerRequest {
   Pointer pointer = 1;
-  optional string store_type = 2;
+  optional string store_type = 2; // disk or network (default: network). memory is deprecated, and is the same as disk
   // personal (default), resolver, or a custom seed in the format of a name
   optional string data_seed = 3;
 }
@@ -30,7 +30,7 @@ message CreatePointerRequest {
 message UpdatePointerRequest {
   string address = 1;
   Pointer pointer = 2;
-  optional string store_type = 3;
+  optional string store_type = 3; // disk or network (default: network). memory is deprecated, and is the same as disk
   // personal (default), resolver, or a custom seed in the format of a name
   optional string data_seed = 4;
 }

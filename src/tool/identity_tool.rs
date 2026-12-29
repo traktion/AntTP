@@ -18,7 +18,7 @@ struct CreateIdentityRequest {
     next_seed: Option<String>,
     #[schemars(description = "What to share, by key, e.g. {\"nickname\": \"alice\", \"website\": \"anttp://alice\"}. It is public and can never be deleted")]
     claims: Option<Claims>,
-    #[schemars(description = "Store the document on memory, disk or network (default: network)")]
+    #[schemars(description = "Store the document on disk or network (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 
@@ -34,7 +34,7 @@ struct RotateIdentityRequest {
     claims: Option<Claims>,
     #[schemars(description = "Addresses of earlier documents of the chain whose keys must no longer be trusted")]
     compromised: Option<Vec<String>>,
-    #[schemars(description = "Store the document and its pointer on memory, disk or network (default: network)")]
+    #[schemars(description = "Store the document and its pointer on disk or network (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 
@@ -42,13 +42,13 @@ struct RotateIdentityRequest {
 struct ResolveIdentityRequest {
     #[schemars(description = "Address of the identity, or of any document of its chain")]
     address: String,
-    #[schemars(description = "memory or disk only looks up pointers in the local cache (default: network)")]
+    #[schemars(description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetAppIdentityRequest {
-    #[schemars(description = "memory or disk only looks up pointers in the local cache (default: network)")]
+    #[schemars(description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
 }
 

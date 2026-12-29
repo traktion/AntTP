@@ -18,8 +18,8 @@ use crate::service::chunk_service::{Chunk, ChunkService};
         (status = CREATED, description = "Chunk found successfully", body = Chunk),
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
     ),
 )]
 pub async fn post_chunk(
@@ -43,8 +43,8 @@ pub async fn post_chunk(
         (status = CREATED, description = "Chunk uploaded successfully", body = Chunk),
     ),
     params(
-        ("x-store-type", Header, description = "Store type: memory, disk or network (default: network). memory and disk only cache locally and do not publish",
-        example = "memory"),
+        ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
+        example = "disk"),
     ),
 )]
 pub async fn post_chunk_binary(

@@ -59,7 +59,7 @@ impl PublicDataService {
         };
         // Retrieve the public data (from cache or network)
         let bytes = self.public_data_caching_client.data_get_public(&data_address).await?;
-        // Push to the target store type (memory/disk/network)
+        // Push to the target store type (disk/network)
         let written = self.public_data_caching_client.data_put_public(bytes, store_type).await?;
         Ok(Chunk::new(None, Some(written.value.encode_hex())).with_command_ids(&written.command_ids))
     }
@@ -100,7 +100,7 @@ mod tests {
         let service = create_test_service(mock_client);
         let bytes = Bytes::from("test data");
 
-        let result = service.create_public_data(bytes, StoreType::Memory).await;
+        let result = service.create_public_data(bytes, StoreType::Disk).await;
         assert!(result.is_ok());
         let chunk = result.unwrap();
         assert_eq!(chunk.address, Some(expected_hex));

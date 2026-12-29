@@ -35,7 +35,7 @@ async fn app_has_to_be_allowed_again_once_its_name_leads_elsewhere() {
     // the address is that of the content, so it is the same on both servers
     let first = create_chunk(&api(), "first version").await;
     let (server, file) = server_with_permissions("permissions-name", json!({ &name: { "write": "allowed", "content": first } }));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let write = || api.post("http://v1.rest.api/binary/chunk").header("origin", &origin).body("written by the app");
     let open_app = async |content: &str| {
         let response = send(api.get(&format!("{}/", origin)), 200).await;
@@ -70,7 +70,7 @@ async fn app_has_to_be_allowed_again_once_its_name_leads_elsewhere() {
 #[tokio::test]
 async fn refused_app_changes_nothing_and_sees_only_its_own_state() {
     let (server, file) = server_with_permissions("permissions-refused", json!({ "blocked": { "write": "blocked" } }));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let saved = std::fs::read_to_string(&file).unwrap();
     let content = "not stored";
     let address = create_chunk(&crate::api(), content).await;
@@ -129,7 +129,7 @@ async fn there_are_no_permissions_unless_they_are_turned_on() {
 #[tokio::test]
 async fn https_tunnel_to_the_api_can_be_opened_without_permission() {
     let (server, _) = server_with_permissions("permissions-tunnel", json!({ "(none)": { "write": "blocked" } }));
-    let api = Api::new(&server, "memory");
+    let api = Api::new(&server, "disk");
     let body = send_json(api.post("http://v1.rest.api/binary/chunk").body("not stored"), 403).await;
     assert!(str_field(&body, "error").contains("anttp apps allow none"), "{}", body);
 

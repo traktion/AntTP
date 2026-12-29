@@ -222,10 +222,9 @@ impl PointerCachingClient {
             address_hex, hex::encode(pointer.target().address), pointer.counter(), ttl);
         let key = Self::cache_key(&pointer.address());
         let cache = self.caching_client.get_hybrid_cache();
-        if *store_type == StoreType::Disk {
-            cache.insert_reliably(vec![(key, serialised_cache_item.into())]).await?;
-        } else {
-            cache.insert_in_memory(key, serialised_cache_item);
+        if !cache.insert_accepted(vec![(key.clone(), serialised_cache_item.into())], store_type).await? {
+            // an older state, or a "not found", could be read from disk once this one leaves memory
+            cache.remove(&key);
         }
         Ok(())
     }
@@ -460,7 +459,7 @@ mod tests {
     async fn test_writes_to_a_pointer_are_queued_in_the_order_they_are_signed() {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
         let (client, queued) = pointer_client(false).await;
-        client.pointer_create(&secret_key, &owner, target(0), StoreType::Memory).await.unwrap();
+        client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await.unwrap();
 
         let mut writes = vec![];
         for byte in 1..=8 {
@@ -555,7 +554,7 @@ mod tests {
     async fn test_refused_write_is_not_served() {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
         let (client, _) = pointer_client(true).await;
-        client.pointer_create(&secret_key, &owner, target(0), StoreType::Memory).await.unwrap();
+        client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await.unwrap();
 
         assert!(client.pointer_finalize(&secret_key, &owner, target(1), StoreType::Network).await.is_err());
         let cached = client.pointer_get_cached(&ant_core::data::pointer_address(&owner)).await.unwrap().unwrap();
@@ -563,24 +562,40 @@ mod tests {
         assert!(!cached.is_terminal());
     }
 
-    #[tokio::test]
-    async fn test_pointer_is_on_disk_once_it_is_stored() {
+    /// The pointer in the disk cache, if any.
+    async fn on_disk(cache: &HybridCache<String, Vec<u8>>, address: &XorName) -> Option<Pointer> {
+        let foyer::Load::Entry { value, .. } = cache.storage().load(&PointerCachingClient::cache_key(address)).await.unwrap() else { return None };
+        rmp_serde::from_slice::<CacheItem<Vec<u8>>>(&value).unwrap().item.map(|bytes| Pointer::from_bytes(&bytes).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stored_pointer_replaces_the_older_one_on_disk() {
         let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
-        for is_broken in [false, true] {
+        let address = ant_core::data::pointer_address(&owner);
+        for store_type in [StoreType::Disk, StoreType::Network] {
             let directory = tempfile::tempdir().unwrap();
-            let cache = Data::new(disk_cache(directory.path(), 64, is_broken).await);
+            let cache = Data::new(disk_cache(directory.path(), 64, false).await);
             let client = PointerCachingClient::new(caching_client(cache.clone(), Targets::default(), false));
-            let created = client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await;
-            if is_broken {
-                assert!(matches!(created, Err(PointerError::CreateError(CreateError::TemporaryStorage(_)))), "got {:?}", created);
-                continue;
-            }
-            let updated = client.pointer_update(&secret_key, &owner, target(1), StoreType::Disk).await.unwrap().value;
-            let on_disk = match cache.storage().load(&PointerCachingClient::cache_key(&updated.address())).await.unwrap() {
-                foyer::Load::Entry { value, .. } => rmp_serde::from_slice::<CacheItem<Vec<u8>>>(&value).unwrap(),
-                _ => panic!("not on disk"),
-            };
-            assert_eq!(Pointer::from_bytes(&on_disk.item.unwrap()).unwrap().counter(), 1);
+            let missing = rmp_serde::to_vec(&CacheItem::<Vec<u8>>::new(None, 60)).unwrap();
+            cache.insert_reliably(vec![(PointerCachingClient::cache_key(&address), missing.into())]).await.unwrap();
+
+            client.pointer_finalize(&secret_key, &owner, target(1), store_type).await.unwrap();
+            assert!(on_disk(&cache, &address).await.unwrap().is_terminal());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_pointer_that_cannot_be_written_to_disk() {
+        let (owner, secret_key) = ml_dsa_65().generate_keypair_from_seed(&[1u8; 32]);
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Data::new(disk_cache(directory.path(), 64, true).await);
+        let client = PointerCachingClient::new(caching_client(cache, Targets::default(), false));
+
+        let created = client.pointer_create(&secret_key, &owner, target(0), StoreType::Disk).await;
+        assert!(matches!(created, Err(PointerError::CreateError(CreateError::TemporaryStorage(_)))), "got {:?}", created);
+        // it is queued, so it is read from there rather than the cache
+        let queued = client.pointer_finalize(&secret_key, &owner, target(1), StoreType::Network).await.unwrap();
+        assert_eq!(queued.command_ids.len(), 1);
+        assert!(client.pointer_get_cached(&queued.value.address()).await.unwrap().is_none());
     }
 }

@@ -270,11 +270,11 @@ async fn update_pointer_created_by_another_instance() {
 
 #[tokio::test]
 #[ignore = "needs a devnet: run devnet/test.sh"]
-async fn publish_archive_from_memory() {
+async fn publish_archive_from_disk() {
     // build the archive locally for free, then publish it in one go
-    let memory_api = Api::new(server(), "memory");
+    let local_api = Api::new(server(), "disk");
     let form = Form::new().part("files", Part::bytes(b"paid archive file".to_vec()).file_name("file.txt"));
-    let created = send_json(memory_api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
+    let created = send_json(local_api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
     let address = str_field(&created, "address");
 
     let api = api();

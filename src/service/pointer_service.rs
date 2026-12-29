@@ -340,12 +340,12 @@ mod tests {
         mock_resolver_service.expect_is_immutable_address().returning(|_| true);
         mock_pointer_caching_client
             .expect_pointer_update()
-            .withf(|_, _, t, s| t.kind() == Some(PointerTargetKind::Pointer) && *s == StoreType::Memory)
+            .withf(|_, _, t, s| t.kind() == Some(PointerTargetKind::Pointer) && *s == StoreType::Disk)
             .times(1)
             .returning(move |_, _, _, _| Ok(Written::new(record.clone(), Some(3))));
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), mock_resolver_service);
-        let updated = service.update_pointer(address_hex.clone(), pointer_request(Some("test-pointer"), Some("pointer")), StoreType::Memory, data_seed).await.unwrap();
+        let updated = service.update_pointer(address_hex.clone(), pointer_request(Some("test-pointer"), Some("pointer")), StoreType::Disk, data_seed).await.unwrap();
 
         assert_eq!(updated.address, Some(address_hex));
         assert_eq!(updated.counter, Some(1));
@@ -547,7 +547,7 @@ mod tests {
 
         let service = PointerService::new(mock_pointer_caching_client, test_config(), MockResolverService::default());
         let request = pointer_request(Some("frozen"), None).with_final(true);
-        let created = service.create_pointer(request, StoreType::Memory, data_seed).await.unwrap();
+        let created = service.create_pointer(request, StoreType::Disk, data_seed).await.unwrap();
 
         assert_eq!(created.is_final, Some(true));
         assert_eq!(created.target_kind, Some("chunk".to_string()));

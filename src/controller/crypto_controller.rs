@@ -25,7 +25,7 @@ pub async fn get_public_key(crypto_service: Data<CryptoService>) -> Result<HttpR
     path = "/crypto/verify/{public_key}",
     params(
         ("public_key" = String, Path, description = "ML-DSA-65 public key as hex string (3,904 characters), or the address of an identity document (64 characters), whose key and chain are checked as well"),
-        ("x-store-type", Header, description = "memory or disk only looks up the pointers of an identity in the local cache (default: network)",
+        ("x-store-type", Header, description = "disk only looks up the pointers of an identity in the local cache (default: network). memory is deprecated, and is the same as disk",
         example = "network"),
     ),
     request_body(

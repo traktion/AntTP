@@ -1256,6 +1256,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-build",
+ "tower-layer",
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",

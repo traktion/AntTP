@@ -5,8 +5,10 @@
 mod common;
 
 use std::fs::File;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use actix_web::rt::task::JoinHandle;
 use anttp::config::anttp_config::AntTpConfig;
@@ -69,13 +71,38 @@ fn assert_queue_is_released(config: &AntTpConfig) {
     lock.try_lock().expect("the queue directory is still locked");
 }
 
+/// The UDP sockets this process has open, which only a P2P node uses.
+#[cfg(target_os = "linux")]
+fn udp_sockets() -> usize {
+    let sockets: Vec<String> = ["/proc/self/net/udp", "/proc/self/net/udp6"].iter()
+        .flat_map(|path| std::fs::read_to_string(path).unwrap_or_default().lines().skip(1)
+            .filter_map(|line| line.split_whitespace().nth(9).map(|inode| format!("socket:[{}]", inode))).collect::<Vec<_>>())
+        .collect();
+    std::fs::read_dir("/proc/self/fd").unwrap().flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter(|link| sockets.iter().any(|socket| link.as_os_str() == socket.as_str())).count()
+}
+
+/// How often a P2P node was shut down, as told by the log.
+static NODES_SHUT_DOWN: AtomicUsize = AtomicUsize::new(0);
+
+fn start_logging() {
+    env_logger::builder().is_test(true).filter_module("anttp", log::LevelFilter::Info).format(|out, record| {
+        let message = record.args().to_string();
+        if message == "network node shut down" {
+            NODES_SHUT_DOWN.fetch_add(1, Ordering::SeqCst);
+        }
+        writeln!(out, "[{} {}] {}", record.level(), record.target(), message)
+    }).init();
+}
+
 fn queued(config: &AntTpConfig, kind: &str) -> usize {
     std::fs::read_dir(Path::new(&config.queue_directory).join(kind)).unwrap().count()
 }
 
 #[actix_web::test]
 async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    start_logging();
     let directory = tempfile::tempdir().unwrap();
     // where the bootstrap peers are looked for on each system. Without any, writes wait for good
     for variable in ["XDG_CONFIG_HOME", "HOME", "APPDATA"] {
@@ -113,4 +140,22 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
     drop(taken);
     let (third, _) = start(&config).await;
     third.stop().await;
+
+    // stopped while it connects to resume the writes, which it can't as no peer answers
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::create_dir_all(directory.path().join("ant")).unwrap();
+        std::fs::write(directory.path().join("ant/bootstrap_peers.toml"), "peers = [\"127.0.0.1:9\"]").unwrap();
+        assert_eq!(udp_sockets(), 0);
+        let (fourth, _) = start(&config).await;
+        let started = Instant::now();
+        while udp_sockets() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(30), "did not start to connect");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(NODES_SHUT_DOWN.load(Ordering::SeqCst), 0);
+        fourth.stop().await;
+        // not whether its sockets are closed, as saorsa-transport leaves them open after any shutdown
+        assert_eq!(NODES_SHUT_DOWN.load(Ordering::SeqCst), 1, "the node was left running");
+    }
 }

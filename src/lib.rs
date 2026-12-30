@@ -59,6 +59,10 @@ use crate::client::ArchiveCachingClient;
 use crate::background::Background;
 #[cfg(not(any(test, grpc_disabled)))]
 use crate::background::GRPC_STOP_TIMEOUT;
+#[cfg(not(grpc_disabled))]
+use crate::grpc::cut_off::CutOffLayer;
+#[cfg(not(grpc_disabled))]
+use tokio_util::sync::CancellationToken;
 use crate::client::client_harness::{check_devnet, disconnect_when_idle, ClientHarness};
 use crate::client::write_queue::payment_batcher::full_payment;
 use crate::client::write_queue::queue_store::QueueStore;
@@ -276,6 +280,8 @@ async fn run(ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::syn
     let background = Arc::new(Background::default());
     let result = serve(ant_tp_config, admin_services_ready, &background).await;
     background.stop().await;
+    // it may have ended by itself
+    SERVERS.lock().await.retain(|(_, other)| !Arc::ptr_eq(other, &background));
     result
 }
 
@@ -438,7 +444,9 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
         info!("Starting Tonic (gRPC) listener on port {}", grpc_listen_address);
         let listeners = background.listeners.clone();
         background.listeners.spawn_to_end(async move {
+            let cut_off = CancellationToken::new();
             let server = Server::builder()
+                .layer(CutOffLayer { cut_off: cut_off.clone() })
                 .add_service(PointerServiceServer::new(pointer_handler))
                 .add_service(ChunkServiceServer::new(chunk_handler))
                 .add_service(CommandServiceServer::new(command_handler))
@@ -450,15 +458,19 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
                 .add_service(IdentityServiceServer::new(identity_handler))
                 .serve_with_shutdown(grpc_listen_address, listeners.stopping());
             // a client can keep a call open for as long as it likes
-            let time_is_up = async {
+            let end_calls = async {
                 listeners.stopping().await;
                 tokio::time::sleep(GRPC_STOP_TIMEOUT).await;
+                log::warn!("ending gRPC calls that did not finish within {:?}", GRPC_STOP_TIMEOUT);
+                cut_off.cancel();
+                // for the clients to be told
+                tokio::time::sleep(Duration::from_secs(1)).await;
             };
             tokio::select! {
                 result = server => if let Err(e) = result {
                     log::error!("gRPC server error: {}", e);
                 },
-                _ = time_is_up => log::warn!("gRPC calls did not finish within {:?}", GRPC_STOP_TIMEOUT),
+                _ = end_calls => {}
             }
         });
     } else {
@@ -703,12 +715,14 @@ pub async fn stop_server() -> Result<(), String> {
     if servers.is_empty() {
         return Err("Actix server handle not found or already stopped".to_string());
     }
-    for (handle, background) in servers {
+    futures_util::future::join_all(servers.into_iter().map(|(handle, background)| async move {
+        // first, so that gRPC takes no more calls while HTTP requests finish
+        background.listeners.start_stopping();
         info!("Stopping Actix server gracefully...");
         handle.stop(true).await;
         info!("Actix server stopped");
         background.stop().await;
-    }
+    })).await;
     Ok(())
 }
 

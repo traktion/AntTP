@@ -41,9 +41,14 @@ impl TaskGroup {
         self.stopping.is_cancelled()
     }
 
+    /// Tells the tasks to stop, without waiting for them. Call [`Self::stop`] to do so.
+    pub fn start_stopping(&self) {
+        self.stopping.cancel();
+    }
+
     /// Stops the tasks, and waits until they have all ended.
     pub async fn stop(&self) {
-        self.stopping.cancel();
+        self.start_stopping();
         self.tracker.close();
         self.tracker.wait().await;
     }

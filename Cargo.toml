@@ -55,6 +55,7 @@ tempfile = "3"
 async-stream = "0.3.6"
 tonic = { version = "0.12", features = ["router"], optional = true }
 prost = { version = "0.13", optional = true }
+tower-layer = { version = "0.3", optional = true }
 rustls = { version = "0.23.40", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 rcgen = "0.14.10"
@@ -91,4 +92,4 @@ tonic-build = { version = "0.12", optional = true }
 
 [features]
 default = ["grpc"]
-grpc = ["dep:tonic", "dep:prost", "dep:tonic-build"]
+grpc = ["dep:tonic", "dep:prost", "dep:tonic-build", "dep:tower-layer"]

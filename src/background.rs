@@ -1,18 +1,17 @@
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
 use foyer::HybridCache;
 use log::{info, warn};
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
-use crate::client::client_harness::{shut_down, ClientHarness};
+use crate::client::client_harness::{disconnect, ClientHarness};
 use crate::client::task_group::TaskGroup;
 use crate::client::write_queue::queue_store::QueueStore;
 
 /// How long gRPC calls that are running may take to finish once AntTP is stopping.
 #[cfg(not(grpc_disabled))]
-pub const GRPC_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+pub const GRPC_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What an AntTP server runs or holds open besides its HTTP listeners. It is filled in as the server
 /// starts, so that whatever was started can be stopped, even if the rest fails to start.
@@ -54,10 +53,7 @@ impl Background {
         if let Some((client_harness, stopping)) = self.network.get() {
             // first, as the harness is locked for as long as it is connecting
             stopping.cancel();
-            let client = client_harness.lock().await.take_client();
-            if let Some(client) = client {
-                shut_down(client).await;
-            }
+            disconnect(client_harness).await;
         }
         if let Some(hybrid_cache) = self.hybrid_cache.get() && let Err(e) = hybrid_cache.close().await {
             warn!("failed to close the cache: {}", e);

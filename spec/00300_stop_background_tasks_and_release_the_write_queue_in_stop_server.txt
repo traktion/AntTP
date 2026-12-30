@@ -21,4 +21,4 @@ Have `stop_server()` also stop the background tasks: stop the scheduler, take no
 - Given a write that is running, when AntTP stops, then it is stopped where it is rather than waited for, as if AntTP had been killed: what it has paid for is on disk, and the next start carries on from there
 - Given a server that stops for any reason (`stop_server()`, Ctrl+C, or a port that is taken as it starts), then its background tasks are stopped and the queue directory is unlocked
 - Given a server that is stopped, then it also disconnects from the network and closes the disk cache, so that the next start can use the same cache directory
-- Given a gRPC call that is still open, when AntTP stops, then it has up to 5 seconds to finish
+- Given a gRPC call that is still open, when AntTP stops, then it has up to 5 seconds to finish, and is then ended. No new calls are accepted meanwhile

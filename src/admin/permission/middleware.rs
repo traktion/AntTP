@@ -15,7 +15,7 @@ use actix_web::HttpResponse;
 use log::info;
 use serde_json::json;
 use crate::reserved_host::{self, ReservedHost};
-use crate::permission::{App, OriginError, Permissions, AppState};
+use crate::admin::permission::{App, OriginError, Permissions, AppState};
 
 /// Where an app can find out whether it may write.
 pub const PERMISSIONS_PATH: &str = "/permissions";

@@ -140,7 +140,11 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = AntTpConfig::get_default_permissions_file())]
     pub permissions_file: String,
 
-    /// Port of the private admin API, which is only open with --app-permissions, and only on 127.0.0.1
+    /// File that keeps your contacts: the identities you know, or have blocked
+    #[arg(long, default_value_t = AntTpConfig::get_default_contacts_file())]
+    pub contacts_file: String,
+
+    /// Port of the private admin API, which is only open on 127.0.0.1
     #[arg(long, global = true, default_value_t = 18886)]
     pub admin_port: u16,
 
@@ -192,6 +196,7 @@ impl AntTpConfig {
         info!("CORS allowed origins: {:?}", ant_tp_config.cors_allowed_origins);
         info!("App permissions: [{}]", ant_tp_config.app_permissions);
         info!("Permissions file: {:?}", ant_tp_config.permissions_file);
+        info!("Contacts file: {:?}", ant_tp_config.contacts_file);
         info!("Admin port: [{}]", ant_tp_config.admin_port);
         info!("Admin token file: {:?}", ant_tp_config.admin_token_file);
     }
@@ -236,6 +241,11 @@ impl AntTpConfig {
     /// As above, but `anttp/permissions.json`.
     pub fn get_default_permissions_file() -> String {
         Self::in_data_directory("permissions.json")
+    }
+
+    /// As above, but `anttp/contacts.json`.
+    pub fn get_default_contacts_file() -> String {
+        Self::in_data_directory("contacts.json")
     }
 
     /// As above, but `anttp/admin-token`.

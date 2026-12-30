@@ -2,8 +2,7 @@ use actix_web::web::{Data, Json, Query};
 use actix_web::HttpResponse;
 use serde::Deserialize;
 use serde_json::json;
-use crate::permission::PermissionError;
-use crate::service::permission_service::{AppUpdate, PermissionService};
+use crate::admin::permission::{AppUpdate, PermissionError, PermissionService};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

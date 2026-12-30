@@ -1,6 +1,6 @@
 [package]
 name = "anttp"
-version = "0.27.46"
+version = "0.27.47"
 edition = "2024"
 authors = ["Paul Green"]
 description = "AntTP is an HTTP server for the Autonomi Network"
@@ -29,7 +29,7 @@ tiny-keccak = { version = "2.0", features = ["sha3"] }
 hex = "0.4"
 globset = "0.4"
 mime = "0.3"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 tokio = "1.48"
 rmp-serde = "1.3"

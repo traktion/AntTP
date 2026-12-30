@@ -4,7 +4,7 @@ use actix_web::web::Data;
 use log::info;
 use mockall_double::double;
 use serde::{Deserialize, Serialize};
-use crate::permission::{App, AppSettings, AppState, PermissionError, Permissions};
+use crate::admin::permission::{App, AppSettings, AppState, PermissionError, Permissions};
 use crate::reserved_host;
 #[double]
 use crate::service::resolver_service::ResolverService;

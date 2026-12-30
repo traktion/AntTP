@@ -3,8 +3,8 @@ use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use anttp::service::permission_service::AppUpdate;
-use anttp::permission::AppState;
+use anttp::admin::permission::AppUpdate;
+use anttp::admin::permission::AppState;
 use crate::common::{send, send_json, start_embedded_server, start_server, str_field, unique_name, Api, ServerOptions, TestServer};
 use crate::pnr::{create_chunk, record};
 
@@ -14,12 +14,12 @@ fn options(name: &'static str) -> ServerOptions {
     ServerOptions { name, extra_args: vec!["--app-permissions".into(), "--permissions-file".into(), file.to_string_lossy().into_owned()] }
 }
 
-fn token(server: &TestServer) -> String {
+pub fn token(server: &TestServer) -> String {
     std::fs::read_to_string(&server.admin_token_file).unwrap()
 }
 
 /// A request to the admin port, with its token.
-fn admin(server: &TestServer, method: Method, path: &str) -> RequestBuilder {
+pub fn admin(server: &TestServer, method: Method, path: &str) -> RequestBuilder {
     Client::builder().no_proxy().build().unwrap()
         .request(method, format!("http://{}{}", server.admin_address, path)).bearer_auth(token(server))
 }
@@ -175,11 +175,12 @@ async fn apps_are_managed_from_the_command_line() {
 
 #[tokio::test]
 async fn embedded_server_has_the_same_calls_as_functions() {
-    let (server, permission_service) = start_embedded_server(options("admin-embedded"));
+    let (server, services) = start_embedded_server(options("admin-embedded"));
     let api = Api::new(&server, "disk");
     assert!(TcpStream::connect(server.admin_address).await.is_err(), "the admin port is open");
     assert!(!server.admin_token_file.exists());
 
+    let permission_service = services.permission_service.clone().unwrap();
     let origin = "http://localhost:4200";
     write(&api, origin, 403).await;
     permission_service.update(&AppUpdate { origin: origin.to_string(), write: AppState::Allowed, expires_in: Some(60) }).await.unwrap();
@@ -190,7 +191,7 @@ async fn embedded_server_has_the_same_calls_as_functions() {
     // an AntTP that can't have the port leaves the token of the one that has it
     let running = start_server(options("admin-running"));
     let before = token(&running);
-    let result = anttp::admin::start(running.admin_address.port(), &running.admin_token_file.to_string_lossy(), permission_service);
+    let result = anttp::admin::start(running.admin_address.port(), &running.admin_token_file.to_string_lossy(), services);
     assert!(result.err().unwrap().to_string().contains("cannot listen on"));
     assert_eq!(token(&running), before);
 }

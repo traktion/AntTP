@@ -1,24 +1,28 @@
 # Admin API
 
-The admin API chooses which apps may write, with [app permissions](rest.md#app-permissions). It is for your own programs, such as your browser. It is private, as an app must not be able to allow itself.
+The admin API is for your own programs, such as your browser. It chooses which apps may write, with [app permissions](rest.md#app-permissions), and keeps your [contacts](#contacts). It is private, as an app must not be able to allow itself, or see who you know.
 
-It is on its own port, `127.0.0.1:18886` (see `--admin-port`), and only open when AntTP is started with `--app-permissions`. It can't be reached from other computers, whatever AntTP itself listens on, nor through AntTP's proxy.
+It is on its own port, `127.0.0.1:18886` (see `--admin-port`). It can't be reached from other computers, whatever AntTP itself listens on, nor through AntTP's proxy.
 
-The easiest way to use it is the command line, e.g. `anttp apps allow anttp://my-app`. If you set `--admin-port` or `--admin-token-file` for AntTP, set them for the command too.
+If another program has the port, such as a second AntTP, AntTP logs an error and runs without the admin API. With `--app-permissions` it doesn't start, as you couldn't allow any apps. Give each AntTP its own `--admin-port`, `--admin-token-file` and `--contacts-file`. **Two that share a contacts file overwrite each other's changes**, so a contact you blocked could be unblocked.
+
+The easiest way to use it is the command line, e.g. `anttp apps allow anttp://my-app` or `anttp contacts list`. If you set `--admin-port` or `--admin-token-file` for AntTP, set them for the command too.
 
 ## Token
 
 Every request needs a token, as `Authorization: Bearer <token>`. AntTP writes a new one to a file each time it starts, so read it again if a request gets a `401`. See `--admin-token-file` for where it is. On Linux and macOS, only your account can read the file. On Windows, it has the permissions of the folder it is in, which is private to your account by default.
 
 ```bash
-curl -H "Authorization: Bearer $(cat ~/.local/share/anttp/admin-token)" http://127.0.0.1:18886/apps
+curl -H "Authorization: Bearer $(cat ~/.local/share/anttp/admin-token)" http://127.0.0.1:18886/contacts
 ```
 
 Requests with an `Origin` header get a `403`, as web pages send them, as do those with a `Host` that isn't `localhost` or a loopback address. **Never give the token to a web page or an app.**
 
 This doesn't protect against programs running under your account, which can read the token.
 
-## Calls
+## Apps
+
+These need AntTP to be started with `--app-permissions`, and get a `404` if it wasn't.
 
 | Call | What it does |
 |---|---|
@@ -47,9 +51,72 @@ All but the list return the app as it is now:
 
 A change applies to the app's next request. Errors are returned as `{ "error": "..." }`: `400` if the request is invalid, `401` or `403` if it is refused, and `404` if the app's name leads nowhere or can't be looked up. An app that can't be found can still be blocked.
 
+## Contacts
+
+A valid signature shows which [identity](data_types/identity.md) signed some data, not who they are: anyone can claim any nickname. Once you have checked whose an identity is, e.g. in person, add it as a contact, so that your browser can tell you when data was signed by them, or by someone else using their name. You can also block an identity.
+
+A contact is only a note for yourself. It doesn't let an identity, or any app, do anything.
+
+| Call | What it does |
+|---|---|
+| `GET /contacts` | Lists your contacts, as `{ "revision": ..., "contacts": [...] }` |
+| `GET /contacts?identity=...` | One contact |
+| `GET /contacts?after=<revision>` | Waits until the list has another revision, for up to 25 seconds, and then lists your contacts. Call it again with the new revision to follow changes |
+| `POST /contacts` | Adds a contact |
+| `PUT /contacts` | Changes its `nickname`, `state` or `notes`. What isn't given stays as it is |
+| `DELETE /contacts?identity=...` | Removes a contact, and returns it as it was. Its identity is then unknown |
+| `POST /contacts/refresh?identity=...` | Looks up its latest details |
+| `POST /contacts/refresh` | Does so for every contact. Those that fail are also listed in `failed`, with an `error` |
+
+`POST` takes the address of any document of the identity:
+
+```json
+{ "address": "<address>", "nickname": "Alice", "state": "known", "notes": "Read their address to me over the phone" }
+```
+
+`PUT` takes the `identity` of the contact instead, e.g. `{ "identity": "<address>", "state": "blocked" }`.
+
+*   `state` is `known` or `blocked`. An identity that isn't in the list is unknown.
+*   `nickname` is your own name for the contact. It is only optional for one that is blocked.
+*   `notes` are optional. Set them to `""` to remove them.
+
+A contact is returned as:
+
+```json
+{
+  "identity": "<address>",
+  "nickname": "Alice",
+  "state": "known",
+  "notes": "Read their address to me over the phone",
+  "created": "2026-12-30T15:00:00Z",
+  "updated": "2026-12-30T15:00:00Z",
+  "public_key": "<public key>",
+  "head": "<address>",
+  "key_status": "current",
+  "claims": { "nickname": "alice" },
+  "resolved": "2026-12-30T15:00:00Z"
+}
+```
+
+`identity` is the address of the first document of the identity. It stays the same when the key is rotated, so a contact keeps matching. The fields from `public_key` on are what was found on the network at the time in `resolved`. Listing contacts doesn't look them up again, so it works offline. `claims` are what the identity says about itself. **Treat them as untrusted text**, and don't show a claimed nickname as if it were yours.
+
+Errors are returned as `{ "error": "..." }`: `400` if the request is invalid or the address isn't an identity document, `404` if there is no such contact or document, `409` if it is a contact already (whose address is in `identity`) or its chain is broken, and `502` or `503` if it can't be looked up now.
+
+The same can be done from the command line:
+
+```bash
+anttp contacts add <address> Alice --notes "Read their address to me over the phone"
+anttp contacts block <address>
+anttp contacts update <identity> --state known --nickname Bob
+anttp contacts list
+anttp contacts refresh
+```
+
+Contacts are kept in a file that only your account can read (see `--contacts-file`), on this computer only. The public APIs never return them.
+
 ## AntTP Inside Another App
 
-An app that has AntTP inside it can use the same calls as functions, without a port or a token. Start AntTP with `anttp::run_embedded_server`, which sends back a `PermissionService`.
+An app that has AntTP inside it can use the same calls as functions, without a port or a token. Start AntTP with `anttp::run_embedded_server`, which sends back `AdminServices`: a `ContactService`, and a `PermissionService` if `app_permissions` is set.
 
 ---
 [<< Previous](mcp.md) | [Up](../README.md) | [Next >>](roadmap.md)

@@ -686,6 +686,10 @@ fn killed_server_process() {
         "--map-cache-directory".to_string(), format!("{}/cache", directory),
         "--immutable-disk-cache-size".to_string(), "0".to_string(),
         "--queue-directory".to_string(), format!("{}/queue", directory),
+        // not those of the user's own AntTP
+        "--admin-port".to_string(), "0".to_string(),
+        "--admin-token-file".to_string(), format!("{}/admin-token", directory),
+        "--contacts-file".to_string(), format!("{}/contacts.json", directory),
     ];
     args.extend(network_args());
     let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
@@ -712,7 +716,7 @@ impl ServerProcess {
         let server = Self { process, log };
         for _ in 0..300 {
             if std::net::TcpStream::connect(&address).is_ok() {
-                // it has no admin API
+                // its admin API isn't used
                 return (server, TestServer {
                     base_url: format!("http://{}", address), grpc_url: String::new(),
                     admin_address: ([127, 0, 0, 1], 0).into(), admin_token_file: Default::default(),

@@ -10,6 +10,8 @@ Access the Swagger UI at `anttp://swagger.anttp/` in a browser that uses AntTP (
 
 The Swagger UI has its own host, so it is a cross-origin app like any other (see [CORS](#cross-origin-requests-cors)). Requests that it sends with "Try it out" need its origin in `--cors-allowed-origins`: `anttp://swagger.anttp` in chromium-anttp, or `http://swagger.anttp` in other browsers using AntTP as their proxy.
 
+With `--app-permissions`, that option doesn't apply to the REST API. chromium-anttp asks you instead when the Swagger UI first tries to write. In other browsers, run `anttp apps allow anttp://swagger.anttp`. The Swagger UI calls the API with the scheme of its own page, but the curl commands it shows always use `http://`, as curl doesn't support `anttp://`.
+
 ## Where the API is served
 
 The REST API is served only on its own host, `v1.rest.api`, with all paths from its root, e.g. `GET http://v1.rest.api/chunk/{address}`. The OpenAPI document is at `http://v1.rest.api/api-docs/openapi.json`.

@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use actix_web::web::Data;
 use ant_core::data::XorName;
 use bytes::Bytes;
-use foyer::{HybridCache, Load};
+use foyer::HybridCache;
 use crate::client::hybrid_cache_ext::HybridCacheExt;
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt};
@@ -159,17 +159,8 @@ impl ContentHashService {
         hybrid_cache.insert_on_disk_unverified(key, hash.to_vec());
     }
 
-    /// A `get` would put the hash in the memory cache too, so the disk cache is read directly.
-    async fn load(hybrid_cache: &HybridCache<String, Vec<u8>>, key: &String) -> Option<[u8; 32]> {
-        let value = if hybrid_cache.is_hybrid() {
-            match hybrid_cache.storage().load(key).await {
-                Ok(Load::Entry { value, .. }) => Some(value),
-                Ok(Load::Piece { piece, .. }) => Some(piece.value().clone()),
-                _ => None,
-            }
-        } else {
-            hybrid_cache.memory().get(key).map(|entry| entry.value().clone())
-        };
+    async fn load(hybrid_cache: &HybridCache<String, Vec<u8>>, key: &str) -> Option<[u8; 32]> {
+        let value = hybrid_cache.get_from_disk(key).await;
         value.and_then(|value| <[u8; 32]>::try_from(value.as_slice()).ok())
     }
 }

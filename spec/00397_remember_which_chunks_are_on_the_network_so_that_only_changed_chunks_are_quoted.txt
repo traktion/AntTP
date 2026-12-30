@@ -1,0 +1,65 @@
+As an AntTP user
+I want AntTP to remember which chunks are already on the network
+So that uploading a new version of an archive only checks, quotes and pays for the chunks that changed
+
+## Background
+
+ant-core skips chunks that are already stored, but it finds out by collecting quotes for each of them. Every chunk of an upload costs a DHT lookup and 7 quote requests, even if only a few are new.
+
+Measured on a devnet with 25 nodes, by adding a 2 KB file to a 200 MB archive (52 chunks) that was already on the network:
+
+| | Quoted | Paid for | Quoting | Paying | Storing |
+|---|---|---|---|---|---|
+| New archive | 52 | 52 | 4.3s | 2.2s | 10.3s |
+| Add a 2 KB file | 52 | 7 | 4.7s | 2.1s | 1.1s |
+
+Most of the time spent quoting is the lookup, not the quotes, so asking the network in another way first would not save much. ant-core's `chunk_exists` is slower, as it downloads the chunk.
+
+Once, 5 chunks that had just been stored were also paid for again, as too few of the closest nodes said they had them. The machine was busy at the time, and it did not happen again.
+
+## Proposal
+
+Keep a small marker in the disk cache for each chunk that is known to be on the network, with the time that was confirmed. Chunks with a marker are taken as stored, without joining a batch.
+
+| Event | Marker |
+|---|---|
+| A chunk was stored, or the network said that it already was | Added |
+| A chunk was fetched from the network | Added |
+| A chunk was read from the write queue | None |
+| A chunk was stored with `x-store-type: disk` | None, but one that is there is kept |
+| A write to the network was accepted | None until it is stored |
+
+- Chunks on the network are marked, rather than those that are only staged on disk. Cache entries can be evicted or dropped, and a missing marker must cost no more than a quote. If staged chunks were marked instead, losing a marker would leave a chunk out of an upload that is reported as complete.
+- Markers are only kept on disk, as each would take the place of a chunk in the memory cache. Without a disk cache there are none.
+- Each EVM network has its own markers. Devnets already have their own cache.
+- Markers expire after 30 days, so a chunk that the network lost is found to be missing in the end. An option sets this, and turns markers off, to check every chunk.
+- A chunk that may be paid for in an unfinished batch is still finished there first.
+
+## What changes when an archive is appended to
+
+For an archive over about 12 MB, only these chunks are new:
+
+- the last content chunk, with the new file and the index (more if they span several chunks)
+- the first two content chunks, as self-encryption derives their keys from the last ones
+- the child data map chunks (3) and the root data map
+
+All of a smaller archive changes, as it only has 3 content chunks. Deleting a file moves everything after it, so most of those chunks change too.
+
+## Risks
+
+- If the network loses a chunk, an upload can be reported as complete without it until its marker expires.
+- A fetched chunk is only known to be on one node, but ant-core takes a chunk as stored when 4 of the closest 7 have it.
+
+## Acceptance criteria
+
+- Uploading an archive again after adding a small file only quotes the chunks that changed.
+- An archive that was staged with `x-store-type: disk` is uploaded in full.
+- A chunk is quoted again once its marker has expired, or if markers are turned off.
+
+## Amendments
+
+- Given a chunk has a marker, when it is read and the network does not have it, then the marker is removed, so that uploading it again stores it
+- Given a marker is removed, when AntTP is restarted, then it does not come back
+- Given two networks are paid for on the same EVM network, when they have different bootstrap peers, then each has its own markers
+- Given `--stored-chunk-expiry 0`, when a chunk is uploaded, then its older marker is removed before it is checked. If the upload fails, the chunk is still checked once the option is no longer set
+- Given a chunk was fetched from the network, then it still gets a marker, although only one node is known to have it. This risk is accepted, as the marker is removed if the chunk disappears

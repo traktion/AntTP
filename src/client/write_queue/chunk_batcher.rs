@@ -6,6 +6,7 @@ use ant_core::data::{Client, DataChunk, Error, XorName};
 use log::{info, warn};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at, Instant};
+use crate::client::stored_chunks::StoredChunks;
 use crate::client::write_queue::chunk_upload::ChunkUpload;
 use crate::client::command::{ChunkTracker, CommandContext};
 use crate::client::command::command_details::Stage;
@@ -50,22 +51,41 @@ pub struct ChunkBatcher {
     sender: mpsc::UnboundedSender<ChunkRequest>,
     store: Arc<QueueStore>,
     in_flight: Arc<Semaphore>,
+    stored_chunks: StoredChunks,
 }
 
 impl ChunkBatcher {
     /// Starts gathering batches of up to `max_batch_size` chunks (capped at
     /// [`MAX_CHUNK_BATCH_SIZE`]). Must be called within a tokio runtime.
-    pub fn start(max_batch_size: usize, store: Arc<QueueStore>) -> Self {
+    pub fn start(max_batch_size: usize, store: Arc<QueueStore>, stored_chunks: StoredChunks) -> Self {
         let max_batch_size = max_batch_size.clamp(1, MAX_CHUNK_BATCH_SIZE);
         let (sender, receiver) = mpsc::unbounded_channel();
         let in_flight = Arc::new(Semaphore::new(MAX_BATCHES_IN_FLIGHT));
         tokio::spawn(Self::run(receiver, max_batch_size, store.clone(), in_flight.clone()));
-        Self { sender, store, in_flight }
+        Self { sender, store, in_flight, stored_chunks }
+    }
+
+    /// Those of `addresses` that have to be uploaded, in the same order: the others are known to be on
+    /// the network. A chunk that may be paid for in an unfinished batch is always finished there.
+    pub async fn to_upload(&self, addresses: Vec<XorName>) -> Vec<XorName> {
+        let missing: HashSet<XorName> = self.stored_chunks.missing(addresses.clone()).await.into_iter().collect();
+        addresses.into_iter()
+            .filter(|address| missing.contains(address) || self.store.unfinished.get(address).is_some())
+            .collect()
     }
 
     /// Uploads `chunk` in the next batch and waits for the batch's outcome for this chunk, showing
     /// `ctx` what stage it is at and which batches it is paid for in.
     pub async fn put(&self, ctx: &CommandContext, client: Data<Client>, chunk: DataChunk) -> Result<(), CommandError> {
+        let address = chunk.address;
+        let outcome = self.upload_chunk(ctx, client, chunk).await;
+        if outcome.is_ok() {
+            self.stored_chunks.add(&address);
+        }
+        outcome
+    }
+
+    async fn upload_chunk(&self, ctx: &CommandContext, client: Data<Client>, chunk: DataChunk) -> Result<(), CommandError> {
         if let Some(batch) = self.store.unfinished.get(&chunk.address) {
             // only the chunk that finishes the batch is shown each stage: others that wait for it
             // stay at STORING, so a command can show that while the payment is still being checked

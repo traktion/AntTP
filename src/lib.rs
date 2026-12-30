@@ -43,6 +43,7 @@ use tokio::sync::Mutex;
 #[cfg(not(grpc_disabled))]
 use tonic::transport::Server;
 use utoipa::OpenApi;
+use crate::client::stored_chunks::StoredChunks;
 use crate::reserved_host::{AnyReservedGuard, HostGuard, ReservedHost};
 #[double]
 use crate::client::CachingClient;
@@ -303,7 +304,10 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
             ant_tp_config.queue_directory, e);
     }
-    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone())));
+    let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
+    let stored_chunks = StoredChunks::new(hybrid_cache_data.clone(), target_network.id(), ant_tp_config.stored_chunk_expiry);
+    let client_harness_data = Data::new(Mutex::new(
+        ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone()).with_stored_chunks(stored_chunks)));
 
     let evm_wallet_data = if !wallet_private_key.is_empty() {
         Data::new(Wallet::new_from_private_key(evm_network, wallet_private_key.as_str())
@@ -316,8 +320,6 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         info!("Connected to the devnet");
     }
     
-    let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
-
     let command_registry = Arc::new(CommandRegistry::new(ant_tp_config.command_buffer_size.saturating_mul(COMMAND_HISTORY_PER_SLOT)));
     let mut saved_commands = saved_commands(&client_harness_data, &queue_store);
     if !saved_commands.is_empty() && wallet_private_key.is_empty() {

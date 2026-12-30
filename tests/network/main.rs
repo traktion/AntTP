@@ -268,6 +268,29 @@ async fn update_pointer_created_by_another_instance() {
     wait_for_commands(&api).await;
 }
 
+/// An archive that is on the network is changed on disk only, then published. The staged chunks must
+/// be uploaded, although AntTP has them cached just as it does those that are on the network.
+#[tokio::test]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn publish_staged_changes_to_archive() {
+    let (api, local_api) = (api(), Api::new(server(), "disk"));
+    let form = Form::new().part("files", Part::bytes(random_bytes(20_000_000)).file_name("large.bin"));
+    let first = send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
+    wait_for_commands(&api).await;
+
+    let form = Form::new().part("files", Part::bytes(b"staged".to_vec()).file_name("staged.txt"));
+    let staged = send_json(local_api.put(&format!("http://v1.rest.api/multipart/archive/{}", str_field(&first, "address"))).multipart(form), 200).await;
+    let address = str_field(&staged, "address");
+    let pushed = send_json(api.post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    assert_eq!(str_field(&pushed, "address"), address);
+    wait_for_commands(&api).await;
+
+    // read without AntTP's cache, so every chunk has to be on the network
+    let archive = download_from_network(address).await;
+    assert!(archive.len() > 20_000_000);
+    assert!(archive.windows(6).any(|bytes| bytes == b"staged"));
+}
+
 #[tokio::test]
 #[ignore = "needs a devnet: run devnet/test.sh"]
 async fn publish_archive_from_disk() {

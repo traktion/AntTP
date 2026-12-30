@@ -66,6 +66,27 @@ impl TargetNetwork {
             .any(|address| address.ip().is_loopback());
         Ok(Self { evm_network, devnet: Some(Devnet { bootstrap_peers, allow_loopback }) })
     }
+
+    /// Tells this network apart from others that are paid for on the same EVM network, by its bootstrap
+    /// peers. It changes if the list of peers does, even if they are on the same network.
+    pub fn id(&self) -> String {
+        match &self.devnet {
+            Some(devnet) => network_id(&self.evm_network, devnet.bootstrap_peers.iter().map(ToString::to_string)),
+            None => {
+                // if they can't be loaded, there is no network to connect to
+                let peers = ant_core::config::load_bootstrap_peers().ok().flatten().unwrap_or_default();
+                network_id(&self.evm_network, peers.iter().map(ToString::to_string))
+            }
+        }
+    }
+}
+
+/// An ID for the network with these peers. They can be listed in any order.
+fn network_id(evm_network: &Network, peers: impl Iterator<Item = String>) -> String {
+    let mut peers: Vec<String> = peers.collect();
+    peers.sort();
+    let hash = blake3::hash(peers.join("\n").as_bytes()).to_hex();
+    format!("{}-{}", evm_network.identifier(), &hash[..16])
 }
 
 /// Arbitrum One is only used if no network is named, so a typo cannot spend real tokens.
@@ -119,6 +140,15 @@ mod tests {
         let path = directory.path().join("manifest.json");
         std::fs::write(&path, manifest.to_string()).unwrap();
         select(&[&["--devnet-manifest", path.to_str().unwrap()], args].concat())
+    }
+
+    #[test]
+    fn test_network_id_depends_on_the_peers_and_the_evm_network() {
+        let id = |evm_network: Network, peers: &[&str]| network_id(&evm_network, peers.iter().map(ToString::to_string));
+        let first = id(Network::ArbitrumSepoliaTest, &["1.1.1.1:1", "2.2.2.2:2"]);
+        assert_eq!(first, id(Network::ArbitrumSepoliaTest, &["2.2.2.2:2", "1.1.1.1:1"]));
+        assert_ne!(first, id(Network::ArbitrumSepoliaTest, &["3.3.3.3:3"]));
+        assert_ne!(first, id(Network::ArbitrumOne, &["1.1.1.1:1", "2.2.2.2:2"]));
     }
 
     #[test]

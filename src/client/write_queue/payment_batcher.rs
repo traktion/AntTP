@@ -124,7 +124,7 @@ fn join(store: &Arc<QueueStore>, request: Request) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let _ = sender.send(request);
     *gathering = Some(sender);
-    tokio::spawn(gather(store.clone(), receiver));
+    store.tasks.spawn(gather(store.clone(), receiver));
 }
 
 /// Gathers writes until no more arrive, then pays for them.

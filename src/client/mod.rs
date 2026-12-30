@@ -16,6 +16,7 @@ pub mod streaming_client;
 pub mod limited_stream;
 pub mod hybrid_cache_ext;
 pub mod disk_cache_generation;
+pub mod task_group;
 
 pub use caching_client::{CachingClient, MockCachingClient};
 

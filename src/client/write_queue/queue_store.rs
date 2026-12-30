@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ant_core::data::client::batch::ChunkPaymentPlan;
 use ant_core::data::client::upload_state::UploadState;
@@ -14,6 +14,7 @@ use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use crate::client::command::error::CommandError;
+use crate::client::task_group::TaskGroup;
 use crate::client::write_queue::payment_batcher::{Gathering, SharedPayment};
 use crate::client::write_queue::payment_journal::PaymentError;
 use crate::client::write_queue::unfinished_batches::UnfinishedBatches;
@@ -161,9 +162,12 @@ struct HeldChunks {
 pub struct QueueStore {
     directory: PathBuf,
     /// Why the store cannot be used.
-    closed: Option<String>,
+    closed: OnceLock<String>,
     /// Held for as long as the store is open. The operating system releases it if AntTP is killed.
-    _lock: Option<File>,
+    /// Files are only changed while this is locked for reading, so that closing the store waits for them.
+    lock: RwLock<Option<File>>,
+    /// The tasks that gather, pay for and store writes. They must have ended before the store is closed.
+    pub tasks: TaskGroup,
     /// The most space chunks may take. Records are not counted, as they are small.
     max_size: u64,
     chunks: Mutex<HeldChunks>,
@@ -194,8 +198,8 @@ impl QueueStore {
         // if what was left cannot be listed, nothing may be deleted or paid for, so stay closed
         match store.claim().and_then(|lock| store.load().map(|()| lock)) {
             Ok(lock) => {
-                store.closed = None;
-                store._lock = Some(lock);
+                store.closed = OnceLock::new();
+                store.lock = RwLock::new(Some(lock));
                 store
             }
             Err(e) => Self::closed(&e.to_string()),
@@ -206,8 +210,9 @@ impl QueueStore {
     pub fn closed(reason: &str) -> Self {
         Self {
             directory: PathBuf::new(),
-            closed: Some(reason.to_string()),
-            _lock: None,
+            closed: OnceLock::from(reason.to_string()),
+            lock: Default::default(),
+            tasks: Default::default(),
             max_size: 0,
             chunks: Default::default(),
             pointers: Default::default(),
@@ -229,12 +234,38 @@ impl QueueStore {
 
     /// Why the store refuses writes, if it does.
     pub fn closed_reason(&self) -> Option<&str> {
-        self.closed.as_deref()
+        self.closed.get().map(String::as_str)
+    }
+
+    /// Stops the tasks that pay for and store writes, then closes the store, so that the directory
+    /// can be opened again. Writes that have not finished stay on disk, as they do after a crash.
+    ///
+    /// The commands must have been stopped first, or they would take the stopped tasks for failures.
+    pub async fn stop(self: &Arc<Self>) {
+        self.tasks.stop().await;
+        self.run(|store| store.close("AntTP has stopped")).await;
+    }
+
+    /// Refuses any more changes, waits for those being made, and releases the lock on the directory.
+    fn close(&self, reason: &str) {
+        let _ = self.closed.set(reason.to_string());
+        *self.lock.write().unwrap() = None;
+    }
+
+    /// Keeps the store open while files are changed. Fails if it is closed. Must not be nested, as
+    /// that can deadlock with [`Self::close`].
+    fn keep_open(&self) -> io::Result<RwLockReadGuard<'_, Option<File>>> {
+        let guard = self.lock.read().unwrap();
+        match self.closed_reason() {
+            Some(reason) => Err(io::Error::other(reason.to_string())),
+            None => Ok(guard),
+        }
     }
 
     /// Checks that writes can be saved. If not, they are refused until they can, e.g. once there is
     /// space on the disk again.
     pub fn check_writable(&self) -> io::Result<()> {
+        let _open = self.keep_open()?;
         for kind in KINDS {
             temporary_file(&self.create_directory(kind)?)?.write_all(b"check")?;
         }
@@ -410,7 +441,7 @@ impl QueueStore {
 
     /// The saved commands, oldest first. Unreadable ones are left on disk and skipped.
     pub fn commands(&self) -> Vec<SavedCommand> {
-        if self.closed.is_some() {
+        if self.closed_reason().is_some() {
             return vec![];
         }
         let mut commands: Vec<SavedCommand> = self.records(COMMANDS).0.into_iter().map(|(_, command)| command).collect();
@@ -562,9 +593,7 @@ impl QueueStore {
     }
 
     fn hold_chunks(&self, chunks: &[DataChunk]) -> io::Result<()> {
-        if let Some(reason) = &self.closed {
-            return Err(io::Error::other(reason.clone()));
-        }
+        drop(self.keep_open()?);
         {
             let mut held = self.chunks.lock().unwrap();
             self.check_room(&held, chunks)?;
@@ -620,6 +649,7 @@ impl QueueStore {
         if chunks.is_empty() {
             return Ok(());
         }
+        let _open = self.keep_open()?;
         let directory = self.create_directory(CHUNKS)?;
         for chunk in chunks {
             replace_file(&directory, &self.chunk_path(&chunk.address), &chunk.content)?;
@@ -637,7 +667,9 @@ impl QueueStore {
                 held.by_address.remove(address);
                 held.size -= size;
                 // under the lock, so this cannot delete the file of a command added meanwhile
-                remove_file(&self.chunk_path(address));
+                if let Ok(_open) = self.keep_open() {
+                    remove_file(&self.chunk_path(address));
+                }
             }
         }
     }
@@ -651,9 +683,7 @@ impl QueueStore {
     }
 
     fn save_record(&self, kind: &str, id: &str, record: &impl Serialize) -> io::Result<()> {
-        if let Some(reason) = &self.closed {
-            return Err(io::Error::other(reason.clone()));
-        }
+        let _open = self.keep_open()?;
         let content = rmp_serde::to_vec_named(record).map_err(io::Error::other)?;
         let directory = self.create_directory(kind)?;
         replace_file(&directory, &self.record_path(kind, id), &content)?;
@@ -661,9 +691,7 @@ impl QueueStore {
     }
 
     fn remove_record(&self, kind: &str, id: &str) {
-        if self.closed.is_some() {
-            return;
-        }
+        let Ok(_open) = self.keep_open() else { return };
         remove_file(&self.record_path(kind, id));
     }
 
@@ -844,6 +872,30 @@ pub mod tests {
         store.remove_command(&shares_chunk);
         assert!(store.chunk_path(&chunk(1).address).exists(), "may be needed by the unreadable command");
         assert!(!store.chunk_path(&chunk(3).address).exists(), "only needed by the finished command");
+    }
+
+    #[tokio::test]
+    async fn test_stopped_store_releases_the_directory_and_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(open(&directory));
+        let command = upload(1, &[chunk(1)]);
+        store.add_command(&command, &[chunk(1)]).unwrap();
+        let uploading = store.tasks.spawn(std::future::pending::<()>());
+        // others still hold it, as parts of a stopped server can
+        let held = store.clone();
+        store.stop().await;
+        assert!(uploading.await.unwrap().is_none());
+
+        // not `open`, which waits for the lock to be released
+        let next = QueueStore::open(directory.path(), ROOM);
+        assert_eq!(next.closed_reason(), None);
+        assert_eq!(held.closed_reason(), Some("AntTP has stopped"));
+        assert!(held.add_command(&upload(2, &[chunk(2)]), &[chunk(2)]).is_err());
+        assert!(held.check_writable().is_err());
+        held.complete_command(&command);
+        assert!(next.chunk(&chunk(1).address).unwrap().is_some(), "must not delete what the next store uses");
+        assert_eq!(next.commands().len(), 1);
+        assert!(!next.chunk_path(&chunk(2).address).exists());
     }
 
     #[test]

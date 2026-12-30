@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, dead_code))]
 pub mod admin;
+#[cfg(not(test))]
+mod background;
 pub mod client;
 pub mod config;
 pub mod cors;
@@ -30,14 +32,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use actix_web::http::Method;
-use async_job::Runner;
 use evmlib::wallet::Wallet;
 use foyer::{BlockEngineConfig, Compression, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder, HybridCachePolicy, LfuConfig, PsyncIoEngineConfig, RecoverMode};
 use mockall_double::double;
 use rmcp_actix_web::transport::{StreamableHttpService};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-#[cfg(not(grpc_disabled))]
-use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 #[cfg(not(grpc_disabled))]
 use tonic::transport::Server;
@@ -56,7 +55,11 @@ use crate::client::PublicDataCachingClient;
 use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
-use crate::client::client_harness::{check_devnet, ClientHarness};
+#[cfg(not(test))]
+use crate::background::Background;
+#[cfg(not(any(test, grpc_disabled)))]
+use crate::background::GRPC_STOP_TIMEOUT;
+use crate::client::client_harness::{check_devnet, disconnect_when_idle, ClientHarness};
 use crate::client::write_queue::payment_batcher::full_payment;
 use crate::client::write_queue::queue_store::QueueStore;
 use client::command::executor::Executor;
@@ -112,12 +115,10 @@ use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::identity_handler::{IdentityHandler, IdentityServiceServer};
 
-/// Handles of the servers started in this process, for `stop_server`. A list, as a process can run
-/// more than one server, e.g. in tests.
-static ACTIX_SERVER_HANDLES: Lazy<Mutex<Vec<ServerHandle>>> = Lazy::new(|| Mutex::new(Vec::new()));
-/// Dropping a sender stops its gRPC server, so each is kept until `stop_server`.
-#[cfg(not(grpc_disabled))]
-static TONIC_SERVER_SHUTDOWN_TXS: Lazy<Mutex<Vec<oneshot::Sender<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// The servers started in this process, for `stop_server`. A list, as a process can run more than one
+/// server, e.g. in tests.
+#[cfg(not(test))]
+static SERVERS: Lazy<Mutex<Vec<(ServerHandle, Arc<Background>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
@@ -269,8 +270,17 @@ pub async fn run_embedded_server(ant_tp_config: AntTpConfig, ready: tokio::sync:
     run(ant_tp_config, Some(ready)).await
 }
 
+/// Runs a server until it is stopped or fails, then stops what it left running.
 #[cfg(not(test))]
-async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>) -> io::Result<()> {
+async fn run(ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>) -> io::Result<()> {
+    let background = Arc::new(Background::default());
+    let result = serve(ant_tp_config, admin_services_ready, &background).await;
+    background.stop().await;
+    result
+}
+
+#[cfg(not(test))]
+async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>, background: &Arc<Background>) -> io::Result<()> {
     // before anything else, as a devnet changes the wallet and directories to use
     let target_network = TargetNetwork::select(&mut ant_tp_config).map_err(startup_error)?;
     let evm_network = target_network.evm_network.clone();
@@ -295,6 +305,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         QueueStore::open(&ant_tp_config.queue_directory, ant_tp_config.queue_size.saturating_mul(1024 * 1024))
             .with_full_payment(full_payment(ant_tp_config.command_threads, ant_tp_config.chunk_batch_size))
     });
+    let _ = background.queue_store.set(queue_store.clone());
     if !ant_tp_config.uploads_disabled && let Some(reason) = queue_store.closed_reason() {
         log::error!("Cannot use the queue directory [{}], so network writes will be refused: {}. Set another one with --queue-directory",
             ant_tp_config.queue_directory, reason);
@@ -302,7 +313,10 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
             ant_tp_config.queue_directory, e);
     }
-    let client_harness_data = Data::new(Mutex::new(ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone())));
+    let client_harness = ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone());
+    let stop_connecting = client_harness.stopping();
+    let client_harness_data = Data::new(Mutex::new(client_harness));
+    let _ = background.network.set((client_harness_data.clone(), stop_connecting));
 
     let evm_wallet_data = if !wallet_private_key.is_empty() {
         Data::new(Wallet::new_from_private_key(evm_network, wallet_private_key.as_str())
@@ -316,6 +330,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
     }
     
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
+    let _ = background.hybrid_cache.set(hybrid_cache_data.clone());
 
     let command_registry = Arc::new(CommandRegistry::new(ant_tp_config.command_buffer_size.saturating_mul(COMMAND_HISTORY_PER_SLOT)));
     let mut saved_commands = saved_commands(&client_harness_data, &queue_store);
@@ -329,7 +344,8 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         queue_store.resuming.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let command_queue = Executor::start_with(ant_tp_config.command_buffer_size, ant_tp_config.command_threads, command_registry.clone(),
-        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone()));
+        saved_commands, wait_until_ready(client_harness_data.clone(), queue_store.clone()), background.commands.clone());
+    background.commands.spawn_to_end(disconnect_when_idle(client_harness_data.clone(), background.commands.clone()));
 
     let caching_client = CachingClient::new(client_harness_data, ant_tp_config.clone(), hybrid_cache_data.clone(), Data::new(command_queue), queue_store);
     let caching_client_data = Data::new(caching_client.clone());
@@ -364,9 +380,6 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         ResolverService::new(archive_caching_client.clone(), /*pointer_caching_client.clone(), access_checker_data.clone(), bookmark_resolver_data.clone(),*/ pointer_name_resolver_data.clone(), ant_tp_config.cached_mutable_ttl)
             .with_content_observer(content_observer)
     );
-
-    // schedule idle disconnects for client_harness
-    Runner::new().add(Box::new(caching_client_data.get_ref().clone())).run().await;
 
     let permission_service = permissions_data.clone().map(|permissions| PermissionService::new(permissions, resolver_service_data.get_ref().clone()));
 
@@ -422,12 +435,10 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         let crypto_handler = CryptoHandler::new(crypto_service_data.clone(), identity_service_data.clone());
         let identity_handler = IdentityHandler::new(identity_service_data.clone());
 
-        let (tx, rx) = oneshot::channel::<()>();
-        TONIC_SERVER_SHUTDOWN_TXS.lock().await.push(tx);
-
         info!("Starting Tonic (gRPC) listener on port {}", grpc_listen_address);
-        tokio::task::spawn(async move {
-            let result = Server::builder()
+        let listeners = background.listeners.clone();
+        background.listeners.spawn_to_end(async move {
+            let server = Server::builder()
                 .add_service(PointerServiceServer::new(pointer_handler))
                 .add_service(ChunkServiceServer::new(chunk_handler))
                 .add_service(CommandServiceServer::new(command_handler))
@@ -437,13 +448,17 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
                 .add_service(ResolverServiceServer::new(resolver_handler))
                 .add_service(CryptoServiceServer::new(crypto_handler))
                 .add_service(IdentityServiceServer::new(identity_handler))
-                .serve_with_shutdown(grpc_listen_address, async {
-                    rx.await.ok();
-                })
-                .await;
-
-            if let Err(e) = result {
-                log::error!("gRPC server error: {}", e);
+                .serve_with_shutdown(grpc_listen_address, listeners.stopping());
+            // a client can keep a call open for as long as it likes
+            let time_is_up = async {
+                listeners.stopping().await;
+                tokio::time::sleep(GRPC_STOP_TIMEOUT).await;
+            };
+            tokio::select! {
+                result = server => if let Err(e) = result {
+                    log::error!("gRPC server error: {}", e);
+                },
+                _ = time_is_up => log::warn!("gRPC calls did not finish within {:?}", GRPC_STOP_TIMEOUT),
             }
         });
     } else {
@@ -539,14 +554,13 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         .bind(listen_address)?
         .bind_rustls_0_23(https_listen_address, rustls_config())?;
 
-    let mut admin_handle = None;
     if let Some(ready) = admin_services_ready {
         let _ = ready.send(admin_services);
     } else {
         let has_app_permissions = admin_services.permission_service.is_some();
         match admin::start(admin_port, &admin_token_file, admin_services) {
             Ok(admin_server) => {
-                admin_handle = Some(admin_server.handle());
+                let _ = background.admin_server.set(admin_server.handle());
                 tokio::spawn(admin_server);
             }
             // without it, no app could be allowed
@@ -557,16 +571,10 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
     let actix_server = actix_server.run();
 
     // not held while the server runs, or stop_server could never take it
-    ACTIX_SERVER_HANDLES.lock().await.push(actix_server.handle());
+    SERVERS.lock().await.push((actix_server.handle(), background.clone()));
 
     info!("Starting Actix (HTTP) listener");
-    let result = actix_server.await;
-    if let Some(admin_handle) = admin_handle {
-        // changes are saved in one step, so the only requests this cuts short are lookups, and those that
-        // wait for a change to the contacts
-        admin_handle.stop(false).await;
-    }
-    result
+    actix_server.await
 }
 
 /*async fn hydrate_access_checker(ant_tp_config: &AntTpConfig,
@@ -683,23 +691,23 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     }
 }
 
-/// Stops every server started in this process.
+/// Stops every server started in this process, along with its background tasks. Requests that are being
+/// answered may take up to 30 seconds to finish.
+///
+/// Once this returns, nothing is being paid for or uploaded, and the queue and cache directories can be
+/// used again, so a server can be started again in the same process. Network writes that have not
+/// finished stay in the queue directory, and the next server that uses it resumes them.
+#[cfg(not(test))]
 pub async fn stop_server() -> Result<(), String> {
-    let actix_handles: Vec<ServerHandle> = ACTIX_SERVER_HANDLES.lock().await.drain(..).collect();
-
-    #[cfg(not(grpc_disabled))]
-    for tx in TONIC_SERVER_SHUTDOWN_TXS.lock().await.drain(..) {
-        info!("Stopping gRPC server...");
-        let _ = tx.send(());
-    }
-
-    if actix_handles.is_empty() {
+    let servers: Vec<_> = SERVERS.lock().await.drain(..).collect();
+    if servers.is_empty() {
         return Err("Actix server handle not found or already stopped".to_string());
     }
-    for handle in actix_handles {
+    for (handle, background) in servers {
         info!("Stopping Actix server gracefully...");
         handle.stop(true).await;
         info!("Actix server stopped");
+        background.stop().await;
     }
     Ok(())
 }

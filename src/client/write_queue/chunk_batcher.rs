@@ -59,7 +59,7 @@ impl ChunkBatcher {
         let max_batch_size = max_batch_size.clamp(1, MAX_CHUNK_BATCH_SIZE);
         let (sender, receiver) = mpsc::unbounded_channel();
         let in_flight = Arc::new(Semaphore::new(MAX_BATCHES_IN_FLIGHT));
-        tokio::spawn(Self::run(receiver, max_batch_size, store.clone(), in_flight.clone()));
+        store.tasks.spawn(Self::run(receiver, max_batch_size, store.clone(), in_flight.clone()));
         Self { sender, store, in_flight }
     }
 
@@ -169,7 +169,7 @@ impl ChunkBatcher {
                 }
             };
             let store = store.clone();
-            tokio::spawn(async move {
+            store.tasks.clone().spawn(async move {
                 Self::upload(batch, store, permit).await;
             });
         }

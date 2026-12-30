@@ -12,6 +12,7 @@ use crate::client::command::command_details::CommandState::{ABORTED, COMPLETED, 
 use crate::client::command::error::CommandError;
 use crate::client::command::queue::CommandQueue;
 use crate::client::command::registry::CommandRegistry;
+use crate::client::task_group::TaskGroup;
 
 /// The most commands with different keys that a lane runs at once.
 const KEYED_CONCURRENCY: usize = 16;
@@ -69,16 +70,18 @@ impl Drop for PendingKey {
 }
 
 /// Marks a command as failed if it is dropped before it is finished, e.g. because its lane's task
-/// panicked, so it is not listed as unfinished for good.
+/// panicked, so it is not listed as unfinished for good. If AntTP is stopping, it has not failed:
+/// a saved command is resumed by the next start.
 struct Unfinished {
+    tasks: TaskGroup,
     registry: Arc<CommandRegistry>,
     command_id: Option<u128>,
     lane_name: &'static str,
 }
 
 impl Unfinished {
-    fn new(registry: &Arc<CommandRegistry>, command_id: u128, lane_name: &'static str) -> Self {
-        Self { registry: registry.clone(), command_id: Some(command_id), lane_name }
+    fn new(tasks: &TaskGroup, registry: &Arc<CommandRegistry>, command_id: u128, lane_name: &'static str) -> Self {
+        Self { tasks: tasks.clone(), registry: registry.clone(), command_id: Some(command_id), lane_name }
     }
 
     /// Records the command's final state, with the error if it failed; it is no longer failed on drop.
@@ -94,7 +97,7 @@ impl Unfinished {
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        if let Some(command_id) = self.command_id.take() {
+        if let Some(command_id) = self.command_id.take() && !self.tasks.is_stopping() {
             error!("{} stopped before command [{}] finished", self.lane_name, command_id);
             self.registry.fail(command_id, &CommandError::Unrecoverable(format!("{} stopped before the command finished", self.lane_name)));
         }
@@ -102,8 +105,10 @@ impl Drop for Unfinished {
 }
 
 /// A lane's receiver. When the lane's task ends for any reason, e.g. a panic, the lane takes no
-/// more commands and those still waiting in it are marked as failed, as they will never run.
+/// more commands and those still waiting in it are marked as failed, as they will never run, unless
+/// AntTP is stopping (see [`Unfinished`]).
 struct LaneReceiver {
+    tasks: TaskGroup,
     receiver: Receiver<QueuedCommand>,
     registry: Arc<CommandRegistry>,
     lane_name: &'static str,
@@ -119,6 +124,9 @@ impl Drop for LaneReceiver {
     fn drop(&mut self) {
         // the dispatcher marks commands it can no longer send as failed
         self.receiver.close();
+        if self.tasks.is_stopping() {
+            return;
+        }
         while let Ok(QueuedCommand { command, .. }) = self.receiver.try_recv() {
             error!("{} has stopped: dropping command [{}]", self.lane_name, command.id());
             self.registry.fail(command.id(), &CommandError::Unrecoverable(format!("{} has stopped", self.lane_name)));
@@ -174,13 +182,14 @@ impl PendingKeys {
 
 impl Executor {
     pub fn start(buffer_size: usize, threads: usize, registry: Arc<CommandRegistry>) -> CommandQueue {
-        Self::start_with(buffer_size, threads, registry, vec![], async {})
+        Self::start_with(buffer_size, threads, registry, vec![], async {}, TaskGroup::default())
     }
 
     /// Starts with commands saved by an earlier run. They are listed straight away and run once
     /// `ready` completes. Commands sent meanwhile follow them, so writes to a pointer keep their order.
+    /// Everything runs in `tasks`: stopping it stops every command where it is, and accepts no more.
     pub fn start_with(buffer_size: usize, threads: usize, registry: Arc<CommandRegistry>,
-                      resumed: Vec<Box<dyn Command>>, ready: impl Future<Output = ()> + Send + 'static) -> CommandQueue {
+                      resumed: Vec<Box<dyn Command>>, ready: impl Future<Output = ()> + Send + 'static, tasks: TaskGroup) -> CommandQueue {
         let lane_count = threads.max(1);
         let pending_keys = Arc::new(PendingKeys::default());
 
@@ -189,15 +198,15 @@ impl Executor {
             let (lane_sender, lane_receiver) = channel::<QueuedCommand>(buffer_size);
             lane_senders.push(lane_sender);
             if lane_index == 0 {
-                tokio::spawn(Self::run_lane(lane_receiver, registry.clone(), pending_keys.clone()));
+                tasks.spawn(Self::run_lane(tasks.clone(), lane_receiver, registry.clone(), pending_keys.clone()));
             } else {
-                tokio::spawn(Self::run_keyed(lane_receiver, registry.clone(), pending_keys.clone()));
+                tasks.spawn(Self::run_keyed(tasks.clone(), lane_receiver, registry.clone(), pending_keys.clone()));
             }
         }
 
         let unordered_sender = if lane_count > 1 {
             let (unordered_sender, unordered_receiver) = channel::<QueuedCommand>(buffer_size);
-            tokio::spawn(Self::run_unordered(unordered_receiver, registry.clone(), buffer_size));
+            tasks.spawn(Self::run_unordered(tasks.clone(), unordered_receiver, registry.clone(), buffer_size));
             Some(unordered_sender)
         } else {
             None
@@ -210,7 +219,7 @@ impl Executor {
             registry.register(command.as_ref(), Self::queue_position(&command.lane(), lane_count), true);
         }
         let command_queue = CommandQueue::new(command_queue_sender, registry.clone(), lane_count);
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut sequence = 0u64;
             if !resumed.is_empty() {
                 ready.await;
@@ -293,13 +302,13 @@ impl Executor {
     }
 
     // execute commands and record their state in the registry
-    async fn run_lane(receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, pending_keys: Arc<PendingKeys>) {
+    async fn run_lane(tasks: TaskGroup, receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, pending_keys: Arc<PendingKeys>) {
         const LANE_NAME: &str = "command lane";
-        let mut receiver = LaneReceiver { receiver, registry: registry.clone(), lane_name: LANE_NAME };
+        let mut receiver = LaneReceiver { tasks: tasks.clone(), receiver, registry: registry.clone(), lane_name: LANE_NAME };
         let mut last_hash = vec![];
         while let Some(QueuedCommand { sequence, command, pending: _pending }) = receiver.recv().await {
             let command_id = command.id();
-            let unfinished = Unfinished::new(&registry, command_id, LANE_NAME);
+            let unfinished = Unfinished::new(&tasks, &registry, command_id, LANE_NAME);
             let command_action_hash = command.action_hash();
             if last_hash == command_action_hash {
                 Self::finish(command, Ok(())).await.ok();
@@ -325,19 +334,19 @@ impl Executor {
     }
 
     /// Runs commands with different keys concurrently, and those with the same key in order.
-    async fn run_keyed(receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, pending_keys: Arc<PendingKeys>) {
+    async fn run_keyed(tasks: TaskGroup, receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, pending_keys: Arc<PendingKeys>) {
         const LANE_NAME: &str = "keyed command lane";
-        let mut receiver = LaneReceiver { receiver, registry: registry.clone(), lane_name: LANE_NAME };
+        let mut receiver = LaneReceiver { tasks: tasks.clone(), receiver, registry: registry.clone(), lane_name: LANE_NAME };
         // commands are given permits in the order they were sent, and only wait for earlier ones, so
         // those that hold a permit while they wait cannot deadlock
         let permits = Arc::new(Semaphore::new(KEYED_CONCURRENCY));
         // the action of the last command to succeed, for the last key to finish and any still pending
         let last_hashes: Arc<std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>> = Default::default();
         while let Some(QueuedCommand { sequence, command, pending }) = receiver.recv().await {
-            let unfinished = Unfinished::new(&registry, command.id(), LANE_NAME);
+            let unfinished = Unfinished::new(&tasks, &registry, command.id(), LANE_NAME);
             let permit = permits.clone().acquire_owned().await.expect("keyed lane permits closed");
             let (registry, pending_keys, last_hashes) = (registry.clone(), pending_keys.clone(), last_hashes.clone());
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let (_permit, pending) = (permit, pending);
                 let command_id = command.id();
                 let key = pending.as_ref().map(|pending| pending.key.clone()).unwrap_or_default();
@@ -369,16 +378,16 @@ impl Executor {
 
     /// Runs unordered commands concurrently, up to `buffer_size` at once, each with its own
     /// retries, so commands that batch their work (e.g. chunk uploads) can be gathered.
-    async fn run_unordered(receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, buffer_size: usize) {
+    async fn run_unordered(tasks: TaskGroup, receiver: Receiver<QueuedCommand>, registry: Arc<CommandRegistry>, buffer_size: usize) {
         const LANE_NAME: &str = "unordered command lane";
-        let mut receiver = LaneReceiver { receiver, registry: registry.clone(), lane_name: LANE_NAME };
+        let mut receiver = LaneReceiver { tasks: tasks.clone(), receiver, registry: registry.clone(), lane_name: LANE_NAME };
         let permits = Arc::new(Semaphore::new(buffer_size.max(1)));
         while let Some(QueuedCommand { command, .. }) = receiver.recv().await {
             // taken before waiting for a permit, so the command is failed if the lane stops meanwhile
-            let unfinished = Unfinished::new(&registry, command.id(), LANE_NAME);
+            let unfinished = Unfinished::new(&tasks, &registry, command.id(), LANE_NAME);
             let permit = permits.clone().acquire_owned().await.expect("unordered lane permits closed");
             let registry = registry.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _permit = permit;
                 let ctx = CommandContext::new(registry.clone(), command.id());
                 registry.set_state(command.id(), RUNNING);
@@ -1018,7 +1027,7 @@ mod tests {
         let online = Arc::new(Semaphore::new(0));
         let resumed: Vec<Box<dyn Command>> = vec![Box::new(MockCommand::keyed(80, 1, &started)), Box::new(MockCommand::keyed(81, 1, &started))];
         let ready = online.clone();
-        let sender = Executor::start_with(10, 4, registry.clone(), resumed, async move { ready.acquire().await.unwrap().forget() });
+        let sender = Executor::start_with(10, 4, registry.clone(), resumed, async move { ready.acquire().await.unwrap().forget() }, TaskGroup::default());
 
         // listed straight away, although they cannot run yet
         let restored = registry.get(81).unwrap();
@@ -1035,6 +1044,35 @@ mod tests {
         wait_for_state(&registry, 82, COMPLETED).await;
         assert!(registry.get(80).unwrap().restored());
         assert_eq!(*started.lock().unwrap(), vec![80, 81, 82]);
+    }
+
+    #[tokio::test]
+    async fn test_stopped_commands_are_not_finished_or_failed() {
+        for lane_count in [1, 4] {
+            let registry = Arc::new(CommandRegistry::new(1000));
+            let tasks = TaskGroup::default();
+            let sender = Executor::start_with(10, lane_count, registry.clone(), vec![], async {}, tasks.clone());
+            let started = Arc::new(std::sync::Mutex::new(vec![]));
+            let gate = Arc::new(Semaphore::new(0));
+            let commands = [
+                MockCommand::keyed(90, 1, &started).gated(&gate), MockCommand::keyed(91, 1, &started),
+                MockCommand::bulk(92, &started).gated(&gate), MockCommand::bulk(93, &started),
+                MockCommand::unordered(94, &started).gated(&gate),
+            ];
+            let finished: Vec<_> = commands.iter().map(|command| command.finished.clone()).collect();
+            for command in commands {
+                sender.send(Box::new(command)).await.unwrap();
+            }
+            wait_for_state(&registry, 90, RUNNING).await;
+
+            tasks.stop().await;
+            gate.add_permits(10);
+            sleep(Duration::from_millis(100)).await;
+            // told of no outcome, so a saved command stays on disk to be resumed
+            assert!(finished.iter().all(|finished| finished.lock().unwrap().is_empty()));
+            assert!((90..=94).all(|id| registry.get(id).unwrap().state() != &FAILED));
+            assert!(sender.send(Box::new(MockCommand::keyed(95, 1, &started))).await.is_err());
+        }
     }
 
     #[tokio::test]

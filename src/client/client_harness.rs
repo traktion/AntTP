@@ -6,6 +6,8 @@ use evmlib::wallet::Wallet;
 use log::{debug, info, warn};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+use crate::client::task_group::TaskGroup;
 use crate::client::write_queue::chunk_batcher::ChunkBatcher;
 use crate::client::write_queue::queue_store::QueueStore;
 use crate::config::anttp_config::AntTpConfig;
@@ -18,12 +20,20 @@ pub struct ClientHarness {
     last_accessed_time: u64,
     chunk_batcher: Option<Arc<ChunkBatcher>>,
     queue_store: Arc<QueueStore>,
+    /// Set once AntTP stops, after which it never connects again.
+    stopping: CancellationToken,
 }
+
+/// How often to check whether the client is idle.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The longest to wait for the P2P node to shut down.
+const SHUT_DOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ClientHarness {
     pub fn new(network: impl Into<TargetNetwork>, ant_tp_config: AntTpConfig, queue_store: Arc<QueueStore>) -> Self {
         let last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        ClientHarness { network: network.into(), ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None, queue_store }
+        ClientHarness { network: network.into(), ant_tp_config, maybe_client: None, last_accessed_time, chunk_batcher: None, queue_store, stopping: CancellationToken::new() }
     }
 
     /// The batcher gathering chunk writes into batches paid for in one transaction. Started on
@@ -36,13 +46,32 @@ impl ClientHarness {
 
     pub async fn get_client(&mut self) -> Result<Data<Client>, Error> {
         self.last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        if self.stopping.is_cancelled() {
+            return Err(Self::stopped());
+        }
         if self.maybe_client.is_none() {
-            self.maybe_client = Some(Data::new(self.init_client().await?));
+            // given up when AntTP stops, as connecting can take a while
+            let client = self.stopping.run_until_cancelled(self.init_client()).await.ok_or_else(Self::stopped)??;
+            self.maybe_client = Some(Data::new(client));
         }
         match self.maybe_client.clone() {
             Some(client) => Ok(client),
             None => Err(Error::Network("Client failure".to_string()))
         }
+    }
+
+    fn stopped() -> Error {
+        Error::Network("AntTP has stopped".to_string())
+    }
+
+    /// Cancel this to stop connecting, for good. It can be done while the harness is locked.
+    pub fn stopping(&self) -> CancellationToken {
+        self.stopping.clone()
+    }
+
+    /// Detaches the client from the harness, so the caller can shut it down with [`shut_down`].
+    pub fn take_client(&mut self) -> Option<Data<Client>> {
+        self.maybe_client.take()
     }
 
     /// If the client has been idle for a period, detaches it from the harness and returns it, so
@@ -131,9 +160,29 @@ pub async fn check_devnet(client_harness: &Mutex<ClientHarness>, wallet: &Wallet
 /// tasks (keep-alives, DHT refreshes) hold it alive until it is stopped, so each reconnect after an
 /// idle disconnect would otherwise leave another node, with its connections, behind.
 pub async fn shut_down(client: Data<Client>) {
-    match client.network().node().shutdown().await {
-        Ok(()) => info!("network node shut down"),
-        Err(e) => warn!("failed to shut down network node: {}", e),
+    match tokio::time::timeout(SHUT_DOWN_TIMEOUT, client.network().node().shutdown()).await {
+        Ok(Ok(())) => info!("network node shut down"),
+        Ok(Err(e)) => warn!("failed to shut down network node: {}", e),
+        Err(_) => warn!("network node did not shut down within {:?}", SHUT_DOWN_TIMEOUT),
+    }
+}
+
+/// Disconnects from the network whenever the client has been idle for a while, until `tasks` stop.
+pub async fn disconnect_when_idle(client_harness: Data<Mutex<ClientHarness>>, tasks: TaskGroup) {
+    loop {
+        tokio::select! {
+            _ = tasks.stopping() => return,
+            _ = sleep(IDLE_CHECK_INTERVAL) => {}
+        }
+        // release the harness lock before shutting down, so requests aren't held up meanwhile
+        let idle_client = tokio::select! {
+            // the harness is locked for as long as it is connecting, which can take a while
+            _ = tasks.stopping() => return,
+            mut client_harness = client_harness.lock() => client_harness.try_sleep(),
+        };
+        if let Some(client) = idle_client {
+            shut_down(client).await;
+        }
     }
 }
 
@@ -172,6 +221,25 @@ mod tests {
         let cache = harness(&["--ant-core-chunk-cache-size", "2"]).chunk_cache();
         fill(&cache, 3);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_check_stops_while_the_harness_is_connecting() {
+        let harness = Data::new(Mutex::new(harness(&[])));
+        let _connecting = harness.lock().await;
+        let tasks = TaskGroup::default();
+        tasks.spawn_to_end(disconnect_when_idle(harness.clone(), tasks.clone()));
+        // long enough for the check to be waiting for the harness
+        sleep(IDLE_CHECK_INTERVAL * 2).await;
+        tokio::time::timeout(Duration::from_secs(1), tasks.stop()).await.expect("must not wait for the harness");
+    }
+
+    #[tokio::test]
+    async fn test_stopped_harness_does_not_connect() {
+        let mut harness = harness(&[]);
+        harness.stopping().cancel();
+        let error = harness.get_client().await.err().unwrap();
+        assert!(error.to_string().contains("AntTP has stopped"), "{}", error);
     }
 
     #[test]

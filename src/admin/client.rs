@@ -76,10 +76,21 @@ const NO_QUERY: &[(&str, &str)] = &[];
 
 /// Runs a command, and returns what to print.
 pub async fn run(config: &AntTpConfig, command: &Command) -> Result<String, String> {
-    match command {
+    let result = match command {
         Command::Apps(command) => run_apps(config, command).await,
         Command::Contacts(command) => run_contacts(config, command).await,
-    }
+    };
+    // an error can quote what someone else wrote, e.g. an invalid identity document
+    result.map_err(|e| printable(&e))
+}
+
+/// Why a request failed.
+struct Failure {
+    /// Not set if there was no response.
+    status: Option<StatusCode>,
+    message: String,
+    /// The contact that is in the way, if there is one already.
+    identity: Option<String>,
 }
 
 fn read<T: DeserializeOwned>(body: Value) -> Result<T, String> {
@@ -87,7 +98,7 @@ fn read<T: DeserializeOwned>(body: Value) -> Result<T, String> {
 }
 
 async fn run_apps(config: &AntTpConfig, command: &AppsCommand) -> Result<String, String> {
-    let send = async |method, query: &[(&str, &str)], body| send(config, method, "/apps", query, body).await.map_err(|(_, e)| e);
+    let send = async |method, query: &[(&str, &str)], body| send(config, method, "/apps", query, body).await.map_err(|e| e.message);
     let settings = match command {
         AppsCommand::List => {
             let apps: Vec<AppSettings> = read(send(Method::GET, NO_QUERY, None).await?["apps"].take())?;
@@ -110,7 +121,7 @@ async fn run_contacts(config: &AntTpConfig, command: &ContactsCommand) -> Result
     const PATH: &str = "/contacts";
     const REFRESH_PATH: &str = "/contacts/refresh";
     let send_any = async |method, path, query: &[(&str, &str)], body| send(config, method, path, query, body).await;
-    let send = async |method, path, query: &[(&str, &str)], body| send_any(method, path, query, body).await.map_err(|(_, e)| e);
+    let send = async |method, path, query: &[(&str, &str)], body| send_any(method, path, query, body).await.map_err(|e| e.message);
     let contact = match command {
         ContactsCommand::List => {
             let list: ContactList = read(send(Method::GET, PATH, NO_QUERY, None).await?)?;
@@ -136,13 +147,17 @@ async fn run_contacts(config: &AntTpConfig, command: &ContactsCommand) -> Result
             send(Method::PUT, PATH, NO_QUERY, Some(json!(update))).await?
         }
         ContactsCommand::Block { identity } => {
-            let update = ContactUpdate { identity: identity.clone(), state: Some(ContactState::Blocked), ..Default::default() };
-            match send_any(Method::PUT, PATH, NO_QUERY, Some(json!(update))).await {
-                Err((Some(StatusCode::NOT_FOUND), _)) => {
+            let update = |identity: &str| json!(ContactUpdate { identity: identity.to_string(), state: Some(ContactState::Blocked), ..Default::default() });
+            match send_any(Method::PUT, PATH, NO_QUERY, Some(update(identity))).await {
+                Err(Failure { status: Some(StatusCode::NOT_FOUND), .. }) => {
                     let new = NewContact { address: identity.clone(), nickname: None, state: ContactState::Blocked, notes: None };
-                    send(Method::POST, PATH, NO_QUERY, Some(json!(new))).await?
+                    match send_any(Method::POST, PATH, NO_QUERY, Some(json!(new))).await {
+                        // it is the address of a later document of a contact
+                        Err(Failure { identity: Some(identity), .. }) => send(Method::PUT, PATH, NO_QUERY, Some(update(&identity))).await?,
+                        result => result.map_err(|e| e.message)?,
+                    }
                 }
-                result => result.map_err(|(_, e)| e)?,
+                result => result.map_err(|e| e.message)?,
             }
         }
         ContactsCommand::Remove { identity } => {
@@ -197,10 +212,10 @@ fn describe(app: &AppSettings) -> String {
     line
 }
 
-/// Sends a request to the admin API. An error has its status, if there was a response.
-async fn send(config: &AntTpConfig, method: Method, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value, (Option<StatusCode>, String)> {
+/// Sends a request to the admin API.
+async fn send(config: &AntTpConfig, method: Method, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value, Failure> {
     let address = admin::address(config.admin_port);
-    let failed = |e: String| (None, e);
+    let failed = |message: String| Failure { status: None, message, identity: None };
     let not_running = |e: String| failed(format!("{}. Is AntTP running?", e));
     let token = std::fs::read_to_string(&config.admin_token_file)
         .map_err(|e| not_running(format!("cannot read the admin token in [{}]: {}", config.admin_token_file, e)))?;
@@ -217,7 +232,11 @@ async fn send(config: &AntTpConfig, method: Method, path: &str, query: &[(&str, 
     if status.is_success() {
         Ok(body)
     } else {
-        Err((Some(status), body["error"].as_str().map_or_else(|| format!("{}: {}", status, text), str::to_string)))
+        Err(Failure {
+            status: Some(status),
+            message: body["error"].as_str().map_or_else(|| format!("{}: {}", status, text), str::to_string),
+            identity: body["identity"].as_str().map(str::to_string),
+        })
     }
 }
 

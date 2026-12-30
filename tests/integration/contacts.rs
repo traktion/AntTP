@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use anttp::admin::contact::{ContactState, NewContact};
 use crate::admin::{admin, token};
 use crate::common::{configure, run_server, send, send_json, start_embedded_server, start_server, str_field, Api, ServerOptions};
-use crate::identity::{create_identity, identity_of_its_own};
+use crate::identity::{create_identity, identity_of_its_own, identity_rotating_to_app_key};
 
 fn options(name: &'static str) -> ServerOptions {
     ServerOptions { name, extra_args: vec![] }
@@ -98,6 +98,9 @@ async fn contacts_are_managed_from_the_command_line() {
     let created = create_identity(&api).await;
     let known = str_field(&created, "document");
     let (stranger, _) = identity_of_its_own(&api).await;
+    let content = json!({ "type": "\u{1b}[2Jfake", "public_key": "", "next_key_digest": "", "previous": null, "compromised": [], "claims": {} }).to_string();
+    let document = json!({ "content": content, "signature": "" }).to_string();
+    let malicious = send_json(api.post("http://v1.rest.api/binary/chunk").body(document), 201).await;
     let run = |args: &[&str]| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_anttp")).arg("contacts").args(args)
             .args(["--admin-port", &server.admin_address.port().to_string(), "--admin-token-file", &server.admin_token_file.to_string_lossy()])
@@ -118,6 +121,32 @@ async fn contacts_are_managed_from_the_command_line() {
     assert_eq!(run(&["remove", known]), ok(format!("{} removed", known)));
     let (is_ok, error) = run(&["get", known]);
     assert!(!is_ok && error.contains("is not a contact"), "{}", error);
+
+    // an error that quotes a stranger's document can't control the terminal
+    for args in [vec!["add", str_field(&malicious, "address"), "mallory"], vec!["block", str_field(&malicious, "address")]] {
+        let (is_ok, error) = run(&args);
+        assert!(!is_ok && error.contains("[2Jfake") && !error.contains('\u{1b}'), "{:?}", error);
+    }
+}
+
+#[tokio::test]
+async fn contact_is_blocked_by_the_address_of_a_later_document() {
+    let server = start_server(options("contacts-block-later"));
+    let api = Api::new(&server, "disk");
+    let (identity, _) = identity_rotating_to_app_key(&api).await;
+    let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", identity)).json(&json!({ "next_seed": "the next seed of the later document test" })), 200).await;
+    let later = str_field(&rotated, "document");
+    assert_ne!(later, identity);
+    send_json(admin(&server, Method::POST, "/contacts").json(&new(&identity)), 201).await;
+    let refused = send_json(admin(&server, Method::POST, "/contacts").json(&new(later)), 409).await;
+    assert_eq!(str_field(&refused, "identity"), identity);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_anttp")).args(["contacts", "block", later])
+        .args(["--admin-port", &server.admin_address.port().to_string(), "--admin-token-file", &server.admin_token_file.to_string_lossy()])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let contact = send_json(admin(&server, Method::GET, &format!("/contacts?identity={}", identity)), 200).await;
+    assert_eq!((str_field(&contact, "state"), str_field(&contact, "nickname")), ("blocked", "alice"));
 }
 
 #[tokio::test]

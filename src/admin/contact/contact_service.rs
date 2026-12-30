@@ -129,31 +129,35 @@ impl ContactService {
         Ok(contact)
     }
 
-    /// Looks up the details of a contact again. It keeps those it had if that fails.
+    /// Looks up the details of a contact again. It keeps those it had if that fails, or finds less.
     pub async fn refresh(&self, identity: &str) -> Result<Contact, ContactError> {
         let identity = self.contacts.get(identity)?.identity;
-        let details = self.head_details(&identity).await?;
-        self.contacts.set_details(vec![(identity.clone(), details)])?;
-        self.contacts.get(&identity)
+        let head = valid(self.identity_service.resolve_head(identity.clone(), StoreType::Network).await?)?;
+        if head.key_status == KeyStatus::Unresolved {
+            return Err(IdentityError::Unresolved(format!("cannot find the latest document of [{}]. Try again later", identity)).into());
+        }
+        self.contacts.set_details(&identity, &head.chain.clone(), ContactDetails::of_head(head))
     }
 
-    /// As [`Self::refresh`], for every contact.
+    /// As [`Self::refresh`], for every contact. Each is saved once it is found, so that those are kept if
+    /// the client doesn't wait for the slowest.
     pub async fn refresh_all(&self) -> Result<Refreshed, ContactError> {
         let identities = self.contacts.list().contacts.into_iter().map(|contact| contact.identity);
-        let results: Vec<_> = futures_util::stream::iter(identities)
-            .map(|identity| async move { (self.head_details(&identity).await, identity) })
-            .buffer_unordered(REFRESH_CONCURRENCY).collect().await;
-        let (mut details, mut failed) = (vec![], vec![]);
-        for (result, identity) in results {
+        let mut results = futures_util::stream::iter(identities)
+            .map(|identity| async move { (self.refresh(&identity).await, identity) })
+            .buffer_unordered(REFRESH_CONCURRENCY);
+        let mut failed = vec![];
+        while let Some((result, identity)) = results.next().await {
             match result {
-                Ok(found) => details.push((identity, found)),
+                // removed meanwhile
+                Ok(_) | Err(ContactError::NotFound(_)) => {}
+                Err(e @ ContactError::Store(_)) => return Err(e),
                 Err(e) => {
                     warn!("Cannot refresh contact [{}]: {}", identity, e);
                     failed.push(FailedRefresh { identity, error: e.to_string() });
                 }
             }
         }
-        self.contacts.set_details(details)?;
         Ok(Refreshed { list: self.contacts.list(), failed })
     }
 
@@ -171,15 +175,6 @@ impl ContactService {
             valid(self.identity_service.resolve_head(identity.clone(), StoreType::Network).await?)?
         };
         Ok((identity, ContactDetails::of_head(head)))
-    }
-
-    /// The latest details of an identity, if all of it could be looked up.
-    async fn head_details(&self, identity: &str) -> Result<ContactDetails, ContactError> {
-        let head = valid(self.identity_service.resolve_head(identity.to_string(), StoreType::Network).await?)?;
-        if head.key_status == KeyStatus::Unresolved {
-            return Err(IdentityError::Unresolved(format!("cannot find the latest document of [{}]. Try again later", identity)).into());
-        }
-        Ok(ContactDetails::of_head(head))
     }
 }
 
@@ -237,7 +232,7 @@ mod tests {
             assert_eq!((added.nickname.as_deref(), added.notes.as_deref(), added.state), (Some("alice"), Some("met"), ContactState::Known));
             for again in [&d0, &d1] {
                 let other = NewContact { nickname: Some("mallory".to_string()), ..new(again) };
-                assert_eq!(status(service.add(other).await.unwrap_err()), 409);
+                assert!(matches!(service.add(other).await, Err(ContactError::Exists(identity)) if identity == d0));
             }
             assert_eq!(service.list().contacts, [added]);
             service.remove(&d0).unwrap();
@@ -311,6 +306,38 @@ mod tests {
         assert_eq!((&added.details.head, added.details.key_status), (&d0, KeyStatus::Unresolved));
         *store.failing.lock().unwrap() = false;
         assert_eq!(service.refresh(&d0).await.unwrap().details.head, d1);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_keeps_a_newer_document_that_the_network_no_longer_finds() {
+        let (store, directory) = (Store::default(), tempfile::tempdir().unwrap());
+        let service = service(&store, &directory);
+        let d0 = create(&store).await;
+        let d1 = rotate(&store, &d0, 1, vec![]).await;
+        let added = service.add(new(&d0)).await.unwrap();
+        assert_eq!(added.details.head, d1);
+        store.pointers.lock().unwrap().clear();
+        assert_eq!(status(service.refresh(&d0).await.unwrap_err()), 503);
+        assert_eq!(service.refresh_all().await.unwrap().failed.len(), 1);
+        assert_eq!(service.get(&d0).unwrap(), added);
+    }
+
+    #[tokio::test]
+    async fn test_each_contact_is_saved_as_it_is_refreshed() {
+        let (store, directory) = (Store::default(), tempfile::tempdir().unwrap());
+        let service = service(&store, &directory);
+        let alice = create(&store).await;
+        let (bob_seed, bob_next) = ("the first seed of bob in the contact tests", "the second seed of bob in the contact tests");
+        let bob = store.service(bob_seed).create_identity(with_seed(bob_next), StoreType::Network).await.unwrap().document;
+        for address in [&alice, &bob] {
+            service.add(new(address)).await.unwrap();
+        }
+        rotate(&store, &alice, 1, vec![]).await;
+        store.service(bob_next).rotate_identity(bob, with_seed("the last seed of bob in the contact tests"), StoreType::Network).await.unwrap();
+        let before = service.list().revision;
+        let refreshed = service.refresh_all().await.unwrap();
+        // the revision changes with each save
+        assert_eq!((refreshed.failed.len(), refreshed.list.revision), (0, before + 2));
     }
 
     #[tokio::test]

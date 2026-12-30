@@ -4,7 +4,7 @@ The admin API is for your own programs, such as your browser. It chooses which a
 
 It is on its own port, `127.0.0.1:18886` (see `--admin-port`). It can't be reached from other computers, whatever AntTP itself listens on, nor through AntTP's proxy.
 
-If another program has the port, such as a second AntTP, AntTP logs an error and runs without the admin API. With `--app-permissions` it doesn't start, as you couldn't allow any apps. Give each AntTP its own `--admin-port` and `--admin-token-file`.
+If another program has the port, such as a second AntTP, AntTP logs an error and runs without the admin API. With `--app-permissions` it doesn't start, as you couldn't allow any apps. Give each AntTP its own `--admin-port`, `--admin-token-file` and `--contacts-file`. **Two that share a contacts file overwrite each other's changes**, so a contact you blocked could be unblocked.
 
 The easiest way to use it is the command line, e.g. `anttp apps allow anttp://my-app` or `anttp contacts list`. If you set `--admin-port` or `--admin-token-file` for AntTP, set them for the command too.
 
@@ -100,7 +100,7 @@ A contact is returned as:
 
 `identity` is the address of the first document of the identity. It stays the same when the key is rotated, so a contact keeps matching. The fields from `public_key` on are what was found on the network at the time in `resolved`. Listing contacts doesn't look them up again, so it works offline. `claims` are what the identity says about itself. **Treat them as untrusted text**, and don't show a claimed nickname as if it were yours.
 
-Errors are returned as `{ "error": "..." }`: `400` if the request is invalid or the address isn't an identity document, `404` if there is no such contact or document, `409` if it is a contact already or its chain is broken, and `502` or `503` if it can't be looked up now.
+Errors are returned as `{ "error": "..." }`: `400` if the request is invalid or the address isn't an identity document, `404` if there is no such contact or document, `409` if it is a contact already (whose address is in `identity`) or its chain is broken, and `502` or `503` if it can't be looked up now.
 
 The same can be done from the command line:
 

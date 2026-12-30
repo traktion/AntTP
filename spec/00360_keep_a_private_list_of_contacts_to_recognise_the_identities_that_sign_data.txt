@@ -76,5 +76,9 @@ Contacts are separate from the allow list of #302. The allow list is of origins 
 - `updated` is when the user last changed the contact, and `resolved` is when its details were last found, so that a refresh on one device never replaces a change made on another
 - Given only the latest document of an identity can't be looked up, when it is added, then it is saved with the key status `unresolved`. Given it can't be shown which identity a document belongs to, then it is refused
 - Given a contact can't be looked up, or its chain is now broken, when it is refreshed, then it keeps the details it had, and the error is returned
+- Given a refresh doesn't find the latest document that is already saved, then the contact keeps the details it had, as an identity never gets shorter
+- Given every contact is refreshed, then each is saved once it is found, so that they are kept if the client stops waiting
+- Given the address of a later document of a contact, when it is blocked from the command line, then the contact is blocked
+- Two AntTPs can't share a contacts file, as each saves the whole list. This is documented rather than prevented
 - Changes are watched with `GET /contacts?after=<revision>`, which answers once the list has another revision, or after 25 seconds
-- The command line is `anttp contacts list`, `get`, `add`, `update`, `block`, `remove` and `refresh`. It replaces characters in claims that could control the terminal
+- The command line is `anttp contacts list`, `get`, `add`, `update`, `block`, `remove` and `refresh`. It replaces characters in claims and errors that could control the terminal

@@ -872,7 +872,7 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Store {
         chunks: Chunks,
-        pointers: Pointers,
+        pub(crate) pointers: Pointers,
         /// Pointer lookups fail, as on a timeout
         pub(crate) failing: Arc<Mutex<bool>>,
     }

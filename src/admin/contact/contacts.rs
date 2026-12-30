@@ -103,7 +103,12 @@ impl actix_web::ResponseError for ContactError {
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code()).json(serde_json::json!({ "error": self.to_string() }))
+        let mut body = serde_json::json!({ "error": self.to_string() });
+        if let Self::Exists(identity) = self {
+            // it may have been added by the address of a later document
+            body["identity"] = serde_json::json!(identity);
+        }
+        HttpResponse::build(self.status_code()).json(body)
     }
 }
 
@@ -193,15 +198,21 @@ impl Contacts {
         })
     }
 
-    /// Replaces the details of contacts, and nothing else. Those that were removed meanwhile stay so.
-    pub(super) fn set_details(&self, details: Vec<(String, ContactDetails)>) -> Result<(), ContactError> {
+    /// Replaces the details of a contact, and nothing else. `chain` has the documents that were followed
+    /// to find them. An identity never gets shorter, so if the head that is saved isn't one of them, a
+    /// newer document was missed, and its details are kept.
+    pub(super) fn set_details(&self, identity: &str, chain: &[String], details: ContactDetails) -> Result<Contact, ContactError> {
         self.change(|saved| {
-            for (identity, details) in details {
-                if let Some(contact) = saved.contacts.get_mut(&identity) {
-                    contact.details = details;
-                }
+            let contact = saved.contacts.get_mut(identity).ok_or_else(|| ContactError::NotFound(identity.to_string()))?;
+            if !chain.contains(&contact.details.head) {
+                return Err(IdentityError::Unresolved(format!(
+                    "the latest document of [{}] that is known, [{}], was not found this time. Try again later", identity, contact.details.head)).into());
             }
-            Ok(())
+            // another refresh may have finished first
+            if details.resolved >= contact.details.resolved {
+                contact.details = details;
+            }
+            Ok(Contact::new(identity, contact))
         })
     }
 
@@ -305,7 +316,7 @@ mod tests {
         contacts.add(&address(1), contact(Some("alice"), ContactState::Known)).unwrap();
         contacts.remove(&address(1)).unwrap();
         assert_eq!(removed(), [address(1)]);
-        contacts.set_details(vec![(address(1), contact(None, ContactState::Known).details)]).unwrap();
+        assert!(matches!(contacts.set_details(&address(1), &[address(9)], contact(None, ContactState::Known).details), Err(ContactError::NotFound(_))));
         assert!(contacts.list().contacts.is_empty(), "a refresh doesn't bring it back");
         contacts.add(&address(1), contact(Some("alice"), ContactState::Known)).unwrap();
         assert!(removed().is_empty());
@@ -321,7 +332,7 @@ mod tests {
 
         contacts.update(&address(1), |_| {}).unwrap();
         assert_eq!(contacts.list().revision, added, "nothing changed");
-        contacts.set_details(vec![(address(1), ContactDetails { head: address(3), ..contact(None, ContactState::Known).details })]).unwrap();
+        contacts.set_details(&address(1), &[address(9), address(3)], ContactDetails { head: address(3), ..contact(None, ContactState::Known).details }).unwrap();
         let refreshed = contacts.get(&address(1)).unwrap();
         assert_eq!((refreshed.details.head, refreshed.updated), (address(3), old));
         assert!(changes.has_changed().unwrap());
@@ -329,6 +340,22 @@ mod tests {
 
         let updated = contacts.update(&address(1), |contact| contact.notes = Some("met".to_string())).unwrap();
         assert!(updated.updated > old && updated.created == old);
+    }
+
+    #[test]
+    fn test_details_never_go_back_to_older_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let contacts = open(&directory);
+        contacts.add(&address(1), contact(Some("alice"), ContactState::Known)).unwrap();
+        let details = |head, seconds| ContactDetails { head: address(head), resolved: now() + chrono::Duration::seconds(seconds), ..contact(None, ContactState::Known).details };
+        let newer = contacts.set_details(&address(1), &[address(9), address(3)], details(3, 60)).unwrap();
+        assert_eq!(newer.details.head, address(3));
+        // a slow refresh that began before the head was replaced, whenever it ends
+        for seconds in [30, 90] {
+            assert!(matches!(contacts.set_details(&address(1), &[address(9)], details(9, seconds)), Err(ContactError::Identity(IdentityError::Unresolved(_)))));
+        }
+        assert_eq!(contacts.set_details(&address(1), &[address(9), address(3)], details(3, 30)).unwrap(), newer);
+        assert_eq!(contacts.get(&address(1)).unwrap(), newer);
     }
 
     #[test]

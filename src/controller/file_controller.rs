@@ -101,31 +101,26 @@ async fn fetch_public_data(
     }
     let identity_filter = IdentityFilter::of_request(&request)?;
     let identity_filter_service = identity_filter_service_data.get_ref();
-    // the signer of what the client has must be found before saying that it wasn't modified, which the
-    // resolver would do without looking
-    let is_filtering = identity_filter_service.is_filtering(identity_filter);
+    // the signer of what the client has must be found before saying that it wasn't modified, as it decides
+    // whether the client may still use it, and for how long. The resolver would say so without looking
     let mut headers = request.headers().clone();
-    if is_filtering {
-        headers.remove(IF_NONE_MATCH);
-    }
+    headers.remove(IF_NONE_MATCH);
     match resolver_service_data.resolve(conn.host(), &path.into_inner(), &headers).await? {
         Some(resolved_address) => {
             for zone_signer in &resolved_address.zone_signers {
                 identity_filter_service.check_zone(identity_filter, zone_signer, get_store_type(&request), hash_deadline).await?;
             }
-            let is_unmodified = is_filtering && has_etag(&request, &resolved_address.xor_name);
+            let is_unmodified = has_etag(&request, &resolved_address.xor_name);
             let header_builder = HeaderBuilder::new(resolved_address.ttl).with_signed(!resolved_address.zone_signers.is_empty());
             if !resolved_address.is_allowed {
                 Err(GetError::AccessNotAllowed(format!("Access forbidden: {}", hex::encode(resolved_address.xor_name))).into())
-            } else if !resolved_address.is_modified {
-                Ok(build_not_modified_response(&resolved_address, None))
             } else if let Some(identity) = &resolved_address.identity {
                 debug!("Serving the head of the identity of a PNR ID record");
                 Ok(build_identity_response(&request, identity, &resolved_address, &identity_service, ant_tp_config.cached_mutable_ttl).await)
             } else if let Some(text) = &resolved_address.text {
                 debug!("Serving the text of a PNR record");
                 if is_unmodified {
-                    return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                    return Ok(build_not_modified_response(&resolved_address, &header_builder));
                 }
                 Ok(build_text_response(text, &resolved_address, &header_builder))
             } else if resolved_address.archive.is_some() {
@@ -148,7 +143,6 @@ async fn fetch_public_data(
                         if let Some(signer) = &signer {
                             identity_filter_service.check_data(identity_filter, signer, get_store_type(&request), hash_deadline).await?;
                         }
-                        let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), archive_info.signer_document.as_deref(), &identity_service).await;
                         let file = ArchiveFile {
                             archive_address: resolved_address.xor_name,
                             path: archive_info.path_string.clone(),
@@ -163,8 +157,9 @@ async fn fetch_public_data(
                             _ => None,
                         };
                         if is_unmodified {
-                            return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                            return Ok(build_not_modified_response(&resolved_address, &header_builder));
                         }
+                        let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), archive_info.signer_document.as_deref(), &identity_service).await;
                         let hashing = signature.check_content(&request, archive_info.content_address.as_ref(), &file, content_hash_service, hash_deadline).await?;
                         // a HEAD has no body to wait for, so hashing carries on until it is done, for a later request
                         let hashing = match (hashing, has_body) {
@@ -174,7 +169,7 @@ async fn fetch_public_data(
                         get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature, hashing).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
-                    ArchiveAction::Listing if is_unmodified => Ok(build_not_modified_response(&resolved_address, Some(&header_builder))),
+                    ArchiveAction::Listing if is_unmodified => Ok(build_not_modified_response(&resolved_address, &header_builder)),
                     ArchiveAction::Listing  => Ok(build_list_files_response(&request, &resolved_address, &header_builder, has_body)),
                     ArchiveAction::NotFound => Err(GetError::RecordNotFound(format!("File not found: {}", request.full_url())).into()),
                 }
@@ -188,7 +183,7 @@ async fn fetch_public_data(
                     identity_filter_service.check_data(identity_filter, signer, get_store_type(&request), hash_deadline).await?;
                 }
                 if is_unmodified {
-                    return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                    return Ok(build_not_modified_response(&resolved_address, &header_builder));
                 }
                 let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, None, &identity_service).await;
                 get_data_xor(&request, &resolved_address, &header_builder, file_service, signature).await
@@ -345,17 +340,11 @@ impl DataSignature {
 }
 
 
-/// Without a `header_builder`, it isn't known whether the content is signed, as it wasn't looked up. How
-/// long to cache it is then left out, so that the client keeps to what it was told with the content.
-fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builder: Option<&HeaderBuilder>) -> HttpResponse {
-    let mut builder = HttpResponse::NotModified();
-    if let Some(header_builder) = header_builder {
-        builder
-            .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
-            .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable));
-    }
-    let header_builder = HeaderBuilder::new(resolved_address.ttl);
-    builder
+/// Says how long to cache the content from now on, which may have changed since the client got it.
+fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder) -> HttpResponse {
+    HttpResponse::NotModified()
+        .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
         .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_server_header())

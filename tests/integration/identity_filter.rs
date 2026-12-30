@@ -60,7 +60,7 @@ async fn blocked_signer_is_left_out_everywhere() {
         assert!(vary.to_ascii_lowercase().contains(name), "{}", vary);
     }
     let unmodified = send(api.get(&file).header("if-none-match", &etag), 304).await;
-    assert_eq!(header(&unmodified, "cache-control"), "", "it isn't known to be signed, so what the browser was told before stays");
+    assert_eq!(header(&unmodified, "cache-control"), "no-cache");
 
     add_contact(&server, &identity, "blocked").await;
     for url in &urls {
@@ -197,5 +197,24 @@ async fn empty_signed_file_is_empty() {
         assert_eq!(file.text().await.unwrap(), "");
         let read = send_json(api.get(&format!("http://v1.rest.api/archive/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
         assert_eq!(str_field(&read, "content"), "");
+    }
+}
+
+#[tokio::test]
+async fn unmodified_content_is_cached_as_its_name_now_says() {
+    let server = server_with_own_key("filter-unmodified");
+    let api = Api::new(&server, "disk");
+    create_identity(&api).await;
+    let data = send_json(api.post("http://v1.rest.api/binary/public_data").body("the same content"), 201).await;
+    let address = str_field(&data, "address");
+    let etag = format!("\"{}\"", address);
+    // names that lead to the same content, with other TTLs, and signed
+    for (is_signed, ttl, expected) in [(false, 60, "max-age=60"), (false, 120, "max-age=120"), (true, 60, "no-cache")] {
+        let name = unique_name("filter-unmodified");
+        send_json(api.post("http://v1.rest.api/pnr/mutable").json(&json!({ "name": name, "is_signed": is_signed,
+            "records": { "": { "address": address, "record_type": "A", "ttl": ttl } } })), 201).await;
+        let unmodified = send(api.get(&format!("http://{}/", name)).header("if-none-match", &etag), 304).await;
+        assert!(header(&unmodified, "cache-control").contains(expected), "{}", header(&unmodified, "cache-control"));
+        assert!(!header(&unmodified, "expires").is_empty());
     }
 }

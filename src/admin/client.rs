@@ -1,17 +1,22 @@
-//! The command line of the admin API: `anttp apps ...`, for an AntTP that is running.
+//! The command line of the admin API: `anttp apps ...` and `anttp contacts ...`, for an AntTP that is running.
 
 use clap::Subcommand;
-use reqwest::{Client, Method};
-use serde_json::json;
+use reqwest::{Client, Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
 use crate::admin;
+use crate::admin::contact::{is_deceptive, Contact, ContactList, ContactState, ContactUpdate, NewContact, Refreshed};
 use crate::config::anttp_config::AntTpConfig;
-use crate::permission::{AppSettings, AppState};
+use crate::admin::permission::{AppSettings, AppState};
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum Command {
     /// Choose which apps may write, in an AntTP that is running with --app-permissions
     #[command(subcommand)]
     Apps(AppsCommand),
+    /// Keep a private list of the identities you know, or have blocked, in an AntTP that is running
+    #[command(subcommand)]
+    Contacts(ContactsCommand),
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -32,14 +37,60 @@ pub enum AppsCommand {
     Remove { origin: String },
 }
 
+#[derive(Subcommand, Clone, Debug)]
+pub enum ContactsCommand {
+    /// List your contacts
+    List,
+    /// Show everything about a contact
+    Get { identity: String },
+    /// Add an identity that you know, once you have checked whose it is
+    Add {
+        /// Address of any document of the identity
+        address: String,
+        /// Your own name for it
+        nickname: String,
+        /// E.g. how you checked the identity
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Change a contact. What isn't given stays as it is
+    Update {
+        identity: String,
+        #[arg(long)]
+        nickname: Option<String>,
+        #[arg(long)]
+        state: Option<ContactState>,
+        /// Empty to remove them
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Block an identity, whether or not it is a contact yet
+    Block { identity: String },
+    /// Remove a contact, so that its identity is unknown again
+    Remove { identity: String },
+    /// Look up the latest keys and claims of a contact, or of every contact
+    Refresh { identity: Option<String> },
+}
+
+const NO_QUERY: &[(&str, &str)] = &[];
+
 /// Runs a command, and returns what to print.
 pub async fn run(config: &AntTpConfig, command: &Command) -> Result<String, String> {
-    let Command::Apps(command) = command;
-    let none: &[(&str, &str)] = &[];
+    match command {
+        Command::Apps(command) => run_apps(config, command).await,
+        Command::Contacts(command) => run_contacts(config, command).await,
+    }
+}
+
+fn read<T: DeserializeOwned>(body: Value) -> Result<T, String> {
+    serde_json::from_value(body).map_err(|e| format!("unexpected response: {}", e))
+}
+
+async fn run_apps(config: &AntTpConfig, command: &AppsCommand) -> Result<String, String> {
+    let send = async |method, query: &[(&str, &str)], body| send(config, method, "/apps", query, body).await.map_err(|(_, e)| e);
     let settings = match command {
         AppsCommand::List => {
-            let mut response = send(config, Method::GET, none, None).await?;
-            let apps: Vec<AppSettings> = serde_json::from_value(response["apps"].take()).map_err(|e| format!("unexpected response: {}", e))?;
+            let apps: Vec<AppSettings> = read(send(Method::GET, NO_QUERY, None).await?["apps"].take())?;
             return Ok(if apps.is_empty() { "No apps are allowed or blocked".to_string() } else { apps.iter().map(describe).collect::<Vec<_>>().join("\n") });
         }
         AppsCommand::Allow { origin, expires_in } => {
@@ -47,12 +98,87 @@ pub async fn run(config: &AntTpConfig, command: &Command) -> Result<String, Stri
             if let Some(expires_in) = expires_in {
                 update["expires_in"] = json!(expires_in);
             }
-            send(config, Method::PUT, none, Some(update)).await?
+            send(Method::PUT, NO_QUERY, Some(update)).await?
         }
-        AppsCommand::Block { origin } => send(config, Method::PUT, none, Some(json!({ "origin": origin, "write": AppState::Blocked }))).await?,
-        AppsCommand::Remove { origin } => send(config, Method::DELETE, &[("origin", origin)], None).await?,
+        AppsCommand::Block { origin } => send(Method::PUT, NO_QUERY, Some(json!({ "origin": origin, "write": AppState::Blocked }))).await?,
+        AppsCommand::Remove { origin } => send(Method::DELETE, &[("origin", origin)], None).await?,
     };
-    serde_json::from_value(settings).map(|settings| describe(&settings)).map_err(|e| format!("unexpected response: {}", e))
+    read(settings).map(|settings| describe(&settings))
+}
+
+async fn run_contacts(config: &AntTpConfig, command: &ContactsCommand) -> Result<String, String> {
+    const PATH: &str = "/contacts";
+    const REFRESH_PATH: &str = "/contacts/refresh";
+    let send_any = async |method, path, query: &[(&str, &str)], body| send(config, method, path, query, body).await;
+    let send = async |method, path, query: &[(&str, &str)], body| send_any(method, path, query, body).await.map_err(|(_, e)| e);
+    let contact = match command {
+        ContactsCommand::List => {
+            let list: ContactList = read(send(Method::GET, PATH, NO_QUERY, None).await?)?;
+            return Ok(describe_contacts(&list));
+        }
+        ContactsCommand::Get { identity } => {
+            return read(send(Method::GET, PATH, &[("identity", identity)], None).await?).map(|contact| describe_fully(&contact));
+        }
+        ContactsCommand::Refresh { identity: None } => {
+            let refreshed: Refreshed = read(send(Method::POST, REFRESH_PATH, NO_QUERY, None).await?)?;
+            let failed = refreshed.failed.iter().map(|failed| format!("\ncannot refresh {}: {}", failed.identity, printable(&failed.error)));
+            return Ok(describe_contacts(&refreshed.list) + &failed.collect::<String>());
+        }
+        ContactsCommand::Refresh { identity: Some(identity) } => {
+            return read(send(Method::POST, REFRESH_PATH, &[("identity", identity)], None).await?).map(|contact| describe_fully(&contact));
+        }
+        ContactsCommand::Add { address, nickname, notes } => {
+            let new = NewContact { address: address.clone(), nickname: Some(nickname.clone()), state: ContactState::Known, notes: notes.clone() };
+            send(Method::POST, PATH, NO_QUERY, Some(json!(new))).await?
+        }
+        ContactsCommand::Update { identity, nickname, state, notes } => {
+            let update = ContactUpdate { identity: identity.clone(), nickname: nickname.clone(), state: *state, notes: notes.clone() };
+            send(Method::PUT, PATH, NO_QUERY, Some(json!(update))).await?
+        }
+        ContactsCommand::Block { identity } => {
+            let update = ContactUpdate { identity: identity.clone(), state: Some(ContactState::Blocked), ..Default::default() };
+            match send_any(Method::PUT, PATH, NO_QUERY, Some(json!(update))).await {
+                Err((Some(StatusCode::NOT_FOUND), _)) => {
+                    let new = NewContact { address: identity.clone(), nickname: None, state: ContactState::Blocked, notes: None };
+                    send(Method::POST, PATH, NO_QUERY, Some(json!(new))).await?
+                }
+                result => result.map_err(|(_, e)| e)?,
+            }
+        }
+        ContactsCommand::Remove { identity } => {
+            let removed: Contact = read(send(Method::DELETE, PATH, &[("identity", identity)], None).await?)?;
+            return Ok(format!("{} removed", removed.identity));
+        }
+    };
+    read(contact).map(|contact| describe_contact(&contact))
+}
+
+/// Text that is safe to show in a terminal, whoever wrote it.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if is_deceptive(c) { '\u{fffd}' } else { c }).collect()
+}
+
+fn describe_contacts(list: &ContactList) -> String {
+    if list.contacts.is_empty() { "You have no contacts".to_string() } else { list.contacts.iter().map(describe_contact).collect::<Vec<_>>().join("\n") }
+}
+
+fn describe_contact(contact: &Contact) -> String {
+    let state = match contact.state {
+        ContactState::Known => "known",
+        ContactState::Blocked => "blocked",
+    };
+    let nickname = contact.nickname.as_ref().map(|nickname| format!(" as {}", printable(nickname))).unwrap_or_default();
+    format!("{} {}{}", contact.identity, state, nickname)
+}
+
+fn describe_fully(contact: &Contact) -> String {
+    let details = &contact.details;
+    let mut lines = vec![describe_contact(contact)];
+    lines.extend(contact.notes.iter().map(|notes| format!("notes: {}", printable(notes))));
+    lines.push(format!("latest document: {}, whose key was {} at {}", details.head, details.key_status, details.resolved.to_rfc3339()));
+    // said to be a claim on every line, as an impostor can claim anything
+    lines.extend(details.claims.iter().map(|(key, value)| format!("claims {}: {}", printable(key), printable(value))));
+    lines.join("\n")
 }
 
 fn describe(app: &AppSettings) -> String {
@@ -71,24 +197,37 @@ fn describe(app: &AppSettings) -> String {
     line
 }
 
-async fn send(config: &AntTpConfig, method: Method, query: &[(&str, &str)], body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+/// Sends a request to the admin API. An error has its status, if there was a response.
+async fn send(config: &AntTpConfig, method: Method, path: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value, (Option<StatusCode>, String)> {
     let address = admin::address(config.admin_port);
-    let not_running = |e: String| format!("{}. Is AntTP running with --app-permissions?", e);
+    let failed = |e: String| (None, e);
+    let not_running = |e: String| failed(format!("{}. Is AntTP running?", e));
     let token = std::fs::read_to_string(&config.admin_token_file)
         .map_err(|e| not_running(format!("cannot read the admin token in [{}]: {}", config.admin_token_file, e)))?;
     // AntTP may be the proxy of this computer, which the token must not be sent to
-    let client = Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
-    let mut request = client.request(method, format!("http://{}/apps", address)).query(query).bearer_auth(token.trim());
+    let client = Client::builder().no_proxy().build().map_err(|e| failed(e.to_string()))?;
+    let mut request = client.request(method, format!("http://{}{}", address, path)).query(query).bearer_auth(token.trim());
     if let Some(body) = body {
         request = request.json(&body);
     }
     let response = request.send().await.map_err(|e| not_running(format!("cannot connect to the admin port [{}]: {}", address, e)))?;
     let status = response.status();
-    let text = response.text().await.map_err(|e| e.to_string())?;
-    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let text = response.text().await.map_err(|e| failed(e.to_string()))?;
+    let body: Value = serde_json::from_str(&text).unwrap_or_default();
     if status.is_success() {
         Ok(body)
     } else {
-        Err(body["error"].as_str().map_or_else(|| format!("{}: {}", status, text), str::to_string))
+        Err((Some(status), body["error"].as_str().map_or_else(|| format!("{}: {}", status, text), str::to_string)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_text_from_others_cannot_control_the_terminal() {
+        assert_eq!(printable("alice \u{e9}\u{4e2d}"), "alice \u{e9}\u{4e2d}");
+        assert_eq!(printable("a\u{1b}[2J\nb\u{202e}"), "a\u{fffd}[2J\u{fffd}b\u{fffd}");
     }
 }

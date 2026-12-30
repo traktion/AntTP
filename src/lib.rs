@@ -7,7 +7,6 @@ pub mod reserved_host;
 pub mod controller;
 pub mod service;
 pub mod model;
-pub mod permission;
 pub mod error;
 pub mod tool;
 pub mod grpc;
@@ -85,8 +84,10 @@ use crate::service::pointer_service::{Pointer, PointerService};
 use crate::service::archive_service::{ArchiveService, ArchiveForm, Upload, ArchiveResponse};
 use crate::model::resolve::Resolve;
 use crate::controller::permission_controller::AppPermission;
-use crate::permission::{AppState, Permissions};
-use crate::service::permission_service::PermissionService;
+use crate::admin::permission::{AppState, Permissions};
+use crate::admin::permission::PermissionService;
+use crate::admin::contact::{ContactFile, ContactService, Contacts};
+use crate::admin::AdminServices;
 use crate::service::public_data_service::PublicDataService;
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -205,7 +206,7 @@ pub fn rest_api_scope(is_upload_enabled: bool, has_app_permissions: bool, openap
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
     if has_app_permissions {
-        scope = scope.route(permission::middleware::PERMISSIONS_PATH, web::get().to(permission_controller::get_permissions));
+        scope = scope.route(admin::permission::middleware::PERMISSIONS_PATH, web::get().to(permission_controller::get_permissions));
     }
     if !is_upload_enabled {
         return scope;
@@ -262,17 +263,14 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
 }
 
 /// As [`run_server`], for an app that has AntTP inside it. Instead of opening the admin port, it sends
-/// `ready` the service to choose which apps may write, once AntTP listens. It needs `app_permissions`.
+/// `ready` the services to choose which apps may write and to keep contacts, once AntTP listens.
 #[cfg(not(test))]
-pub async fn run_embedded_server(ant_tp_config: AntTpConfig, ready: tokio::sync::oneshot::Sender<PermissionService>) -> io::Result<()> {
-    if !ant_tp_config.app_permissions {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "app_permissions is not set"));
-    }
+pub async fn run_embedded_server(ant_tp_config: AntTpConfig, ready: tokio::sync::oneshot::Sender<AdminServices>) -> io::Result<()> {
     run(ant_tp_config, Some(ready)).await
 }
 
 #[cfg(not(test))]
-async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<tokio::sync::oneshot::Sender<PermissionService>>) -> io::Result<()> {
+async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>) -> io::Result<()> {
     // before anything else, as a devnet changes the wallet and directories to use
     let target_network = TargetNetwork::select(&mut ant_tp_config).map_err(startup_error)?;
     let evm_network = target_network.evm_network.clone();
@@ -356,6 +354,7 @@ async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<to
     } else {
         None
     };
+    let contacts = Arc::new(Contacts::open(ContactFile::new(&ant_tp_config.contacts_file)).map_err(|e| startup_error(e.to_string()))?);
     // an app allowed by name has to be allowed again once the name leads elsewhere
     let content_observer = permissions_data.clone().map(|permissions| -> ContentObserver {
         Arc::new(move |host, address| permissions.content_served(host, address))
@@ -379,6 +378,7 @@ async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<to
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    let admin_services = AdminServices { permission_service, contact_service: ContactService::new(contacts, identity_service_data.get_ref().clone()) };
     let archive_service_data = Data::new(ArchiveService::new(
         public_data_service_data.get_ref().clone(),
         archive_caching_client.clone(),
@@ -465,7 +465,7 @@ async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<to
         let mut app = App::new()
             .wrap(middleware::Compress::default()) // enable compression
             .wrap(cors::build_cors(&actix_config))
-            .wrap(middleware::Condition::new(actix_config.app_permissions, middleware::from_fn(permission::middleware::check)))
+            .wrap(middleware::Condition::new(actix_config.app_permissions, middleware::from_fn(admin::permission::middleware::check)))
             .wrap(middleware::from_fn(reserved_host::add_nosniff))
             .wrap(Logger::default())
             .route(
@@ -540,16 +540,19 @@ async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<to
         .bind_rustls_0_23(https_listen_address, rustls_config())?;
 
     let mut admin_handle = None;
-    match (permission_service, permission_service_ready) {
-        (Some(permission_service), Some(ready)) => {
-            let _ = ready.send(permission_service);
+    if let Some(ready) = admin_services_ready {
+        let _ = ready.send(admin_services);
+    } else {
+        let has_app_permissions = admin_services.permission_service.is_some();
+        match admin::start(admin_port, &admin_token_file, admin_services) {
+            Ok(admin_server) => {
+                admin_handle = Some(admin_server.handle());
+                tokio::spawn(admin_server);
+            }
+            // without it, no app could be allowed
+            Err(e) if has_app_permissions => return Err(e),
+            Err(e) => error!("{}. AntTP runs without it, so contacts can't be managed. Set another port with --admin-port", e),
         }
-        (Some(permission_service), None) => {
-            let admin_server = admin::start(admin_port, &admin_token_file, permission_service)?;
-            admin_handle = Some(admin_server.handle());
-            tokio::spawn(admin_server);
-        }
-        (None, _) => {}
     }
     let actix_server = actix_server.run();
 
@@ -559,7 +562,9 @@ async fn run(mut ant_tp_config: AntTpConfig, permission_service_ready: Option<to
     info!("Starting Actix (HTTP) listener");
     let result = actix_server.await;
     if let Some(admin_handle) = admin_handle {
-        admin_handle.stop(true).await;
+        // changes are saved in one step, so the only requests this cuts short are lookups, and those that
+        // wait for a change to the contacts
+        admin_handle.stop(false).await;
     }
     result
 }

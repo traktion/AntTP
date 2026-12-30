@@ -10,12 +10,13 @@
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anttp::config::anttp_config::AntTpConfig;
-use anttp::service::permission_service::PermissionService;
+use anttp::admin::AdminServices;
 use clap::Parser;
 use reqwest::{Client, Method, RequestBuilder};
 use rmcp::{RoleClient, ServiceExt};
@@ -39,7 +40,7 @@ pub struct TestServer {
     pub base_url: String,
     /// Empty for a server started without gRPC.
     pub grpc_url: String,
-    /// Where the admin API is, and its token, for a server started with `--app-permissions`.
+    /// Where the admin API is, and its token.
     pub admin_address: SocketAddr,
     pub admin_token_file: PathBuf,
 }
@@ -62,24 +63,21 @@ pub fn server(options: impl FnOnce() -> ServerOptions) -> &'static TestServer {
 
 /// Starts a server of its own, which is not shared. Its name must be unique in the test binary.
 pub fn start_server(options: ServerOptions) -> TestServer {
-    let has_admin_api = options.extra_args.iter().any(|arg| arg == "--app-permissions");
     let server = start(options, run_server);
     // written last, once the admin port is open
-    if has_admin_api {
-        wait_for("the admin token", || server.admin_token_file.exists().then_some(()));
-    }
+    wait_for("the admin token", || server.admin_token_file.exists().then_some(()));
     server
 }
 
-/// As [`start_server`], but as an app that has AntTP inside it does. It needs `--app-permissions`.
-pub fn start_embedded_server(options: ServerOptions) -> (TestServer, PermissionService) {
+/// As [`start_server`], but as an app that has AntTP inside it does.
+pub fn start_embedded_server(options: ServerOptions) -> (TestServer, AdminServices) {
     let (sender, mut receiver) = tokio::sync::oneshot::channel();
     let server = start(options, |config| {
         install_crypto_provider();
         anttp::run_embedded_server(config, sender)
     });
-    let permission_service = wait_for("the permission service", || receiver.try_recv().ok());
-    (server, permission_service)
+    let services = wait_for("the admin services", || receiver.try_recv().ok());
+    (server, services)
 }
 
 /// Waits for a server that already accepts connections to finish starting.
@@ -95,6 +93,31 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
 }
 
 fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: impl FnOnce(AntTpConfig) -> F + Send + 'static) -> TestServer {
+    let name = options.name;
+    let (config, server) = configure(options);
+    let server_thread = thread::Builder::new()
+        .name(format!("anttp-{}", name))
+        .spawn(move || actix_web::rt::System::new().block_on(run(config)))
+        .expect("failed to spawn test server thread");
+
+    // gRPC is left out of the build if protoc is not installed
+    let urls = if cfg!(grpc_disabled) { vec![&server.base_url] } else { vec![&server.base_url, &server.grpc_url] };
+    let listen_addresses: Vec<SocketAddr> = urls.iter().map(|url| url.strip_prefix("http://").unwrap().parse().unwrap()).collect();
+    let started = Instant::now();
+    while listen_addresses.iter().any(|address| TcpStream::connect_timeout(address, Duration::from_millis(200)).is_err()) {
+        if server_thread.is_finished() {
+            panic!("test server exited during startup: {:?}", server_thread.join());
+        }
+        if started.elapsed() > STARTUP_TIMEOUT {
+            panic!("test server did not start listening on {:?} within {:?}", listen_addresses, STARTUP_TIMEOUT);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    server
+}
+
+/// The configuration of a server with ports and files of its own, which isn't started yet.
+pub fn configure(options: ServerOptions) -> (AntTpConfig, TestServer) {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let listen_address = free_local_address();
@@ -114,6 +137,7 @@ fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: i
         "--grpc-listen-address".into(), grpc_listen_address.to_string(),
         "--admin-port".into(), admin_address.port().to_string(),
         "--admin-token-file".into(), admin_token_file.to_string_lossy().into_owned(),
+        "--contacts-file".into(), cache_dir.join("contacts.json").to_string_lossy().into_owned(),
         "--immutable-disk-cache-size".into(), "64".into(),
         // memory-only test data is lost when evicted, so keep plenty of slots (the default is 32)
         "--immutable-memory-cache-size".into(), "4096".into(),
@@ -125,25 +149,7 @@ fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: i
     args.extend(options.extra_args);
     let config = AntTpConfig::try_parse_from(args).expect("invalid test server config");
 
-    let server_thread = thread::Builder::new()
-        .name(format!("anttp-{}", options.name))
-        .spawn(move || actix_web::rt::System::new().block_on(run(config)))
-        .expect("failed to spawn test server thread");
-
-    // gRPC is left out of the build if protoc is not installed
-    let listen_addresses = if cfg!(grpc_disabled) { vec![listen_address] } else { vec![listen_address, grpc_listen_address] };
-    let started = Instant::now();
-    while listen_addresses.iter().any(|address| TcpStream::connect_timeout(address, Duration::from_millis(200)).is_err()) {
-        if server_thread.is_finished() {
-            panic!("test server exited during startup: {:?}", server_thread.join());
-        }
-        if started.elapsed() > STARTUP_TIMEOUT {
-            panic!("test server did not start listening on {:?} within {:?}", listen_addresses, STARTUP_TIMEOUT);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    TestServer { base_url: format!("http://{}", listen_address), grpc_url: format!("http://{}", grpc_listen_address), admin_address, admin_token_file }
+    (config, TestServer { base_url: format!("http://{}", listen_address), grpc_url: format!("http://{}", grpc_listen_address), admin_address, admin_token_file })
 }
 
 /// Runs AntTP until it stops. The MCP test client adds a second cryptography provider to the build,
@@ -158,9 +164,14 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// A free port, given out once. They are below those that systems use for `:0` and for outgoing
+/// connections, or one could be taken by another test before the server listens on it.
 fn free_local_address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let offset = (std::process::id() % 25 * 400) as u16;
+    (0..10_000).map(|_| 21_000 + offset.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .find(|address| TcpListener::bind(address).is_ok())
         .expect("failed to find a free local port")
 }
 

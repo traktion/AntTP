@@ -58,6 +58,8 @@ impl TargetNetwork {
         let id = blake3::hash(&json).to_hex()[..8].to_string();
         config.queue_directory = devnet_directory(&config.queue_directory, &id);
         config.map_cache_directory = devnet_directory(&config.map_cache_directory, &id);
+        // its identities aren't on any other network
+        config.contacts_file = devnet_directory(&config.contacts_file, &id);
 
         let allow_loopback = bootstrap_peers.iter()
             .filter_map(MultiAddr::socket_addr)
@@ -77,7 +79,7 @@ fn public_network(name: Option<&str>) -> Result<Network, String> {
     }
 }
 
-/// A directory next to `directory`, for the devnet with this ID only.
+/// A directory (or file) next to `directory`, for the devnet with this ID only.
 fn devnet_directory(directory: &str, id: &str) -> String {
     let path = Path::new(directory);
     let name = path.file_name().map(|name| format!("{}-", name.to_string_lossy())).unwrap_or_default();
@@ -148,10 +150,11 @@ mod tests {
 
     #[test]
     fn test_devnet_has_its_own_directories() {
-        let args = ["--queue-directory", "/data/queue", "--map-cache-directory", "/data/cache/"];
+        let args = ["--queue-directory", "/data/queue", "--map-cache-directory", "/data/cache/", "--contacts-file", "/data/contacts.json"];
         let first = select_devnet(&manifest("/ip4/172.17.0.2/udp/20000/quic"), &args).0;
         assert!(first.queue_directory.starts_with("/data/queue-devnet-"), "{}", first.queue_directory);
         assert!(first.map_cache_directory.starts_with("/data/cache-devnet-"), "{}", first.map_cache_directory);
+        assert!(first.contacts_file.starts_with("/data/contacts.json-devnet-"), "{}", first.contacts_file);
         let second = select_devnet(&manifest("/ip4/172.17.0.2/udp/20001/quic"), &args).0;
         assert_ne!(first.queue_directory, second.queue_directory);
         // another network's directories are left as they are

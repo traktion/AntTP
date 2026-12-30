@@ -843,7 +843,7 @@ fn checked_claims(claims: Claims) -> Result<Claims, IdentityError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use ant_core::data::{ml_dsa_65, pointer_address, Pointer as PointerRecord, PointerTarget, PointerTargetKind, FINAL_COUNTER};
@@ -870,11 +870,11 @@ mod tests {
 
     /// A store of chunks and pointers, as the network would hold them.
     #[derive(Clone, Default)]
-    struct Store {
+    pub(crate) struct Store {
         chunks: Chunks,
         pointers: Pointers,
         /// Pointer lookups fail, as on a timeout
-        failing: Arc<Mutex<bool>>,
+        pub(crate) failing: Arc<Mutex<bool>>,
     }
 
     impl Store {
@@ -915,7 +915,7 @@ mod tests {
             client
         }
 
-        fn service(&self, app_seed: &str) -> IdentityService {
+        pub(crate) fn service(&self, app_seed: &str) -> IdentityService {
             let config = AntTpConfig::parse_from(["anttp", "--app-private-seed", app_seed]);
             let pointer_service = PointerService::new(self.pointer_client(), config.clone(), MockResolverService::default());
             IdentityService::new(self.chunk_client(), Data::new(pointer_service), CryptoService::new(config.clone()), config)
@@ -938,7 +938,7 @@ mod tests {
         ml_dsa_65().generate_keypair_from_seed(&AntTpConfig::derive_app_seed(seed))
     }
 
-    fn with_seed(seed: &str) -> IdentityRequest {
+    pub(crate) fn with_seed(seed: &str) -> IdentityRequest {
         IdentityRequest { next_seed: Some(seed.to_string()), ..Default::default() }
     }
 

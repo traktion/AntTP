@@ -3,8 +3,8 @@ use actix_web::web::Data;
 use actix_web::{HttpRequest, HttpResponse};
 use serde::Serialize;
 use utoipa::ToSchema;
-use crate::permission::middleware::app_of;
-use crate::permission::{Permissions, AppState};
+use crate::admin::permission::middleware::app_of;
+use crate::admin::permission::{Permissions, AppState};
 
 /// The caller's own permission.
 #[derive(Serialize, ToSchema)]

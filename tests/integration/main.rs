@@ -7,6 +7,7 @@ mod admin;
 mod archive;
 mod chunk;
 mod command;
+mod contacts;
 mod cors;
 mod crypto;
 mod file;

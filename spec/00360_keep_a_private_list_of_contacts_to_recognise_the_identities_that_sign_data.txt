@@ -1,0 +1,80 @@
+As an AntTP user
+I want to keep a private list of the identities I know
+So that my browser can show me whether data was signed by someone I know, or by someone else using their name
+
+## Background
+
+A valid signature shows which identity signed some data (#349, #333), not who they are. An impostor's data verifies with the impostor's own identity, and anyone can claim any nickname. Saving an identity once, after checking it, lets every later signature be compared with it.
+
+The address of the first document of an identity (D0) never changes when its key is rotated, so a contact keeps matching.
+
+## Contacts
+
+| Field | What it is |
+|---|---|
+| `identity` | The D0 address, which is the key of the list |
+| `nickname` | The user's own name for the contact, which may differ from the one it claims |
+| `state` | `known` or `blocked`. An identity that isn't in the list is unknown |
+| `notes` | Optional, e.g. how the identity was checked |
+| `created`, `updated` | When it was added and last changed |
+| Cached details | Public key, head document, key status and claims, as last resolved |
+
+Given the address of any document in an identity's chain
+When it is added as a contact
+Then it is resolved, and its D0 is saved
+
+Given an address that isn't an identity document, or whose chain is invalid
+When it is added
+Then it is refused
+
+Given the identity is already a contact
+When it is added again
+Then it is refused, and the contact is not changed
+
+Given a contact, or an identity that isn't one yet
+When it is blocked
+Then it is saved with the state `blocked`, and can be changed to `known` later
+
+Given a contact's identity is rotated, or its key is marked as compromised
+When the contact is refreshed
+Then its cached details are updated, and its D0, nickname and notes are not
+
+Given the network can't be reached
+When contacts are listed
+Then they are returned with their cached details, and when those were last resolved
+
+## Private API
+
+Serve this from the private admin API (#303) only: list, get, add, update, remove, refresh, and watch for changes. An app must not be able to add itself as a contact.
+
+**The public API never returns the list, nicknames or notes.** It keeps returning `verified`, `identity` and `key_status`, and the browser compares them with the contacts. #363 uses the state of a contact to filter signed content, which lets an app find out whether an identity is known or blocked; see there for why that is acceptable.
+
+Contacts are separate from the allow list of #302. The allow list is of origins that may write; a contact is an identity the user recognises, and gets no permissions.
+
+## Storage
+
+- A local file in AntTP's data directory, not in the cache, that only the user's account can read. Replace it atomically, so a crash can't corrupt it.
+- Include a format version, `updated` times, and markers for removed contacts, so that lists from several devices can be merged later.
+- Keep the storage behind an interface, so that it can be replaced.
+
+## Notes
+
+- Depends on the port, token and service of #303, but not on the write approvals of #302.
+- Make the same calls available as library functions, for when AntTP is embedded, and in the command-line client of #303.
+- Claims are untrusted text.
+- For a personal AntTP. Everyone with access to the admin API shares one list.
+- Include tests, docs, the spec file for this issue, and bump the patch version.
+
+## Amendments
+
+- The admin port is open with or without `--app-permissions`. Without it, `/apps` gets a `404` that says so
+- Given another program has the admin port, when AntTP starts without `--app-permissions`, then it logs an error and runs without the admin API. With `--app-permissions` it doesn't start, as before, as no app could be allowed
+- `run_embedded_server` sends back `AdminServices`, which has the contacts, and the permissions if `app_permissions` is set. It no longer needs `app_permissions`
+- What is only for the user's own programs is in `src/admin`: `permission` and `contact`, with their services, and `controller`. `src/controller` and `src/service` are for the public APIs, or shared
+- The list is in `contacts.json` in AntTP's data directory, set with `--contacts-file`. A devnet has a list of its own. AntTP doesn't start if it can't be read, rather than forget who is blocked
+- A contact that is `known` needs a nickname, and one that is `blocked` doesn't. A nickname can't have characters that are invisible or change how it is shown
+- `updated` is when the user last changed the contact, and `resolved` is when its details were last found, so that a refresh on one device never replaces a change made on another
+- Given only the latest document of an identity can't be looked up, when it is added, then it is saved with the key status `unresolved`. Given it can't be shown which identity a document belongs to, then it is refused
+- Given a contact can't be looked up, or its chain is now broken, when it is refreshed, then it keeps the details it had, and the error is returned
+- Changes are watched with `GET /contacts?after=<revision>`, which answers once the list has another revision, or after 25 seconds
+- The command line is `anttp contacts list`, `get`, `add`, `update`, `block`, `remove` and `refresh`. It replaces characters in claims that could control the terminal

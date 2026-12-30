@@ -52,6 +52,9 @@ Tools that write return `command_ids`, the IDs of the commands queued to send th
 
 For more information on the Model Context Protocol, visit [modelcontextprotocol.io](https://modelcontextprotocol.io/).
 
+### Identity Filter
+`get_archive`, `list_archive`, `get_pnr_zone` and `get_pnr_record` take an optional `identity_filter`: `known`, `not-blocked` (the default) or `all`. Signed content that it leaves out is refused with an error that says why (see [Identity Filter](rest.md#identity-filter)).
+
 ### Archive Tools
 - `create_archive`: Creates a new archive.
 - `update_archive`: Adds files to an existing archive.

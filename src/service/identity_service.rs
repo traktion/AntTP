@@ -367,6 +367,14 @@ impl IdentityService {
         Ok((resolution.to_identity(), chunk.content))
     }
 
+    /// The address of the first document of the identity that the document at `address` says it is of,
+    /// or `None` if that can't be found. Only the documents before it are looked up, which never change.
+    /// Each is linked by its key, but whether the document is still the one linked isn't checked.
+    pub async fn find_first_document(&self, address: &str) -> Option<String> {
+        let Fetched::Found(Ok(document)) = self.fetch_document(parse_address(address).ok()?).await else { return None };
+        self.follow_back(document).await.ok().map(|back| hex::encode(back[0].address))
+    }
+
     /// Checks that the document at `address` is the first document of an identity, so that a name
     /// leading to it leads to the whole chain.
     pub async fn check_first_document(&self, address: &str) -> Result<(), IdentityError> {

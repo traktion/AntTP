@@ -13,6 +13,7 @@ mod crypto;
 mod file;
 mod grpc;
 mod identity;
+mod identity_filter;
 mod mcp;
 mod permissions;
 mod pnr;

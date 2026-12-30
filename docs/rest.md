@@ -10,6 +10,8 @@ Access the Swagger UI at `anttp://swagger.anttp/` in a browser that uses AntTP (
 
 The Swagger UI has its own host, so it is a cross-origin app like any other (see [CORS](#cross-origin-requests-cors)). Requests that it sends with "Try it out" need its origin in `--cors-allowed-origins`: `anttp://swagger.anttp` in chromium-anttp, or `http://swagger.anttp` in other browsers using AntTP as their proxy.
 
+With `--app-permissions`, that option doesn't apply to the REST API. chromium-anttp asks you instead when the Swagger UI first tries to write. In other browsers, run `anttp apps allow anttp://swagger.anttp`. The Swagger UI calls the API with the scheme of its own page, but the curl commands it shows always use `http://`, as curl doesn't support `anttp://`.
+
 ## Where the API is served
 
 The REST API is served only on its own host, `v1.rest.api`, with all paths from its root, e.g. `GET http://v1.rest.api/chunk/{address}`. The OpenAPI document is at `http://v1.rest.api/api-docs/openapi.json`.
@@ -198,6 +200,38 @@ The `xorname` is the hash of the file's content, so AntTP hashes the content to 
 *   This does not prove the path: a signed file could still be given another name in another archive.
 
 Other public data needs no hashing, as its address is the hash of its content.
+
+### Identity Filter
+
+Signed content can be left out by whether you know the identity that signed it, or have blocked it, in your [contacts](admin.md#contacts). A request chooses with `x-identity-filter`:
+
+| `x-identity-filter` | Known | Unknown | Blocked |
+|---|---|---|---|
+| `known` | Returned | `403` | `403` |
+| `not-blocked` (default) | Returned | Returned | `403` |
+| `all` | Returned | Returned | Returned |
+
+An identity is unknown if it isn't in your contacts. Your own identity is known. Content that isn't signed is always returned. Any other value gets a `400`.
+
+It applies to websites and files, and to reading archives and PNR zones through the API. If a file is signed, and so is the [PNR zone](data_types/pnr.md#signed-zones) that leads to it, it is refused if either signer is. Chunks, public data and pointers read through the API aren't filtered.
+
+A `403` from the filter has an `x-identity-filter-reason` header, which other `403`s don't:
+
+| `x-identity-filter-reason` | Meaning |
+|---|---|
+| `blocked` | A signer is blocked |
+| `unknown` | A signer isn't one of your contacts, or signed without an identity (only with `known`) |
+| `unverified` | The signature isn't valid, or the content isn't what was signed (only with `known`) |
+| `unresolved` | It couldn't be checked, or not in time. Try again later (only with `known`) |
+
+To show refused content anyway, send the request again with `all`. An app that shows a list, e.g. of comments, should skip those that are refused.
+
+*   `not-blocked` goes by who the content says signed it, and verifies nothing. It costs nothing while you haven't blocked anyone. Otherwise, each signer is looked up once. If they can't be found within 5 seconds, the content is returned, and later requests don't wait for them again while the lookup carries on.
+*   `known` verifies the signature, even without `x-signer-public-key`. A file in an archive is hashed before any of it is sent, even for a range request, so a large file or video may be refused as `unresolved` until it has been downloaded. All the checks of a request together wait for up to `--signature-hash-timeout` seconds.
+*   Neither changes what `x-signer-public-key` does, which is to say whether the signature is [verified](#signatures) and who is expected.
+*   Signed content is sent with `Cache-Control: no-cache`, so that browsers ask AntTP each time before they show it, and a block works straight away.
+
+**It is a preference, not a security barrier.** An app can ask for `all`, and someone you blocked can create a new identity. An app can also find out whether an identity is known or blocked, by comparing the responses. In chromium-anttp all traffic goes through AntTP, so an app has no ordinary way to send that elsewhere, other than writing to the network, which `--app-permissions` controls. Other browsers may allow more. Your list, nicknames and notes are never returned.
 
 ### Cross-Origin Requests (CORS)
 Browsers limit what a page can do with data from another origin (scheme, host and port):

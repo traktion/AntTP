@@ -91,6 +91,7 @@ mock! {
     pub FileService {
         pub fn new(chunk_caching_client: ChunkCachingClient, download_threads: usize) -> Self;
         pub async fn get_data(&self, request: &HttpRequest, resolved_address: &ResolvedAddress) -> Result<(DataStream, RangeProps), ChunkError>;
+        pub fn get_range<'a>(&self, request: Option<&'a HttpRequest>, offset_modifier: u64, size_modifier: u64) -> Result<(u64, u64, u64, bool), GetStreamError>;
         pub async fn download_data_request(&self, request: &HttpRequest, path_str: String, xor_name: XorName, offset_modifier: u64, size_modifier: u64) -> Result<(DataStream, RangeProps), ChunkError>;
         pub async fn download_data_bytes(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<BytesMut, ChunkError>;
         pub async fn download_data_stream(&self, xor_name: XorName, range_from: u64, size_modifier: u64) -> Result<DataStream, ChunkError>;
@@ -464,6 +465,7 @@ mod tests {
             ttl: 0,
             text: None,
             identity: None,
+            zone_signers: vec![],
         };
 
         let result = service.get_data(&req, &resolved_address).await;

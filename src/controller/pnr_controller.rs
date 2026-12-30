@@ -5,6 +5,7 @@ use crate::controller::{get_store_type, pnr_data_seed};
 use crate::error::CreateError;
 use crate::error::pointer_error::PointerError;
 use crate::model::pnr::{PnrZone, PnrRecord, PnrZoneRecord};
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::service::pnr_service::PnrService;
 
 #[utoipa::path(
@@ -159,11 +160,13 @@ pub async fn patch_pnr(
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
+        ("x-identity-filter", Header, description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all", example = "not-blocked"),
         ("x-store-type", Header, description = "disk only looks up the pointers of the signer's identity in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "PNR zone retrieved successfully. A signed zone has its signer in `signature`, with the verification result if x-signer-public-key was sent", body = PnrZone),
-        (status = BAD_REQUEST, description = "PNR name, x-data-seed or x-signer-public-key was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, x-data-seed, x-signer-public-key or x-identity-filter was invalid"),
+        (status = FORBIDDEN, description = "Refused by x-identity-filter, because of the signer of the zone. x-identity-filter-reason is blocked, unknown, unverified or unresolved"),
         (status = NOT_FOUND, description = "PNR zone or record not found, or the name is reserved"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
@@ -177,7 +180,7 @@ pub async fn get_pnr(
 
     debug!("Getting PNR zone");
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr(name, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
+        pnr_service.get_pnr(name, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?, IdentityFilter::of_request(&request).map_err(PointerError::from)?).await?
     ))
 }
 
@@ -229,11 +232,13 @@ pub async fn put_pnr_record(
         ("x-data-seed", Header, description = "Namespace of the name: resolver (default), personal, or a custom seed in the format of a name, e.g. my-recipes. Anyone who knows a custom seed can claim names that are not taken",
         example = "resolver"),
         ("x-signer-public-key", Header, description = "Verifies a signed zone. `declared` uses the identity document that the zone says signed it, which shows who signed it, but not that they are who you expect. A public key, or the address of an identity document, must also be that of the signer: an address matches zones signed by any document of the same identity. Without it, nothing is verified"),
+        ("x-identity-filter", Header, description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all", example = "not-blocked"),
         ("x-store-type", Header, description = "disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
         (status = OK, description = "PNR record retrieved successfully, with the version and signature of its zone. An ID record has its identity too, resolved to the head of its chain, unless it could not be resolved", body = PnrZoneRecord),
-        (status = BAD_REQUEST, description = "PNR name, x-data-seed or x-signer-public-key was invalid"),
+        (status = BAD_REQUEST, description = "PNR name, x-data-seed, x-signer-public-key or x-identity-filter was invalid"),
+        (status = FORBIDDEN, description = "Refused by x-identity-filter, because of the signer of the zone. x-identity-filter-reason is blocked, unknown, unverified or unresolved"),
         (status = NOT_FOUND, description = "PNR zone or record not found"),
         (status = BAD_GATEWAY, description = "PNR zone could not be read from the network")
     ),
@@ -247,7 +252,7 @@ pub async fn get_pnr_record(
 
     debug!("Getting PNR record {} in zone {}", record_key, name);
     Ok(HttpResponse::Ok().json(
-        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?).await?
+        pnr_service.get_pnr_record(name, record_key, pnr_data_seed(&request)?, get_store_type(&request), signer_header(&request)?, IdentityFilter::of_request(&request).map_err(PointerError::from)?).await?
     ))
 }
 

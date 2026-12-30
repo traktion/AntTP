@@ -6,9 +6,12 @@ use ant_core::data::XorName;
 use chrono::DateTime;
 use hex::ToHex;
 use mime::Mime;
+use crate::service::identity_filter_service::IDENTITY_FILTER_HEADER;
 
+#[derive(Clone)]
 pub struct HeaderBuilder {
-    cached_mutable_ttl: u32
+    cached_mutable_ttl: u32,
+    is_signed: bool,
 }
 
 impl HeaderBuilder {
@@ -17,11 +20,19 @@ impl HeaderBuilder {
     /// immutable content. TTLs come from published records, so may be arbitrarily large, and
     /// an `Expires` date beyond year 9999 cannot be represented (httpdate panics).
     pub fn new(cached_mutable_ttl: u64) -> Self {
-        Self { cached_mutable_ttl: u32::try_from(cached_mutable_ttl).unwrap_or(u32::MAX) }
+        Self { cached_mutable_ttl: u32::try_from(cached_mutable_ttl).unwrap_or(u32::MAX), is_signed: false }
+    }
+
+    /// Whether the content is signed. If so, browsers must ask whether they may still show it each time
+    /// they use it, as the user could block the signer, or stop blocking them.
+    pub fn with_signed(&self, is_signed: bool) -> Self {
+        Self { is_signed, ..self.clone() }
     }
     
     pub fn build_cache_control_header(&self, is_resolved_from_mutable: bool) -> CacheControl {
-        if !is_resolved_from_mutable {
+        if self.is_signed {
+            CacheControl(vec![CacheDirective::NoCache])
+        } else if !is_resolved_from_mutable {
             CacheControl(vec![CacheDirective::MaxAge(u32::MAX), CacheDirective::Public]) // immutable
         } else {
             CacheControl(vec![CacheDirective::MaxAge(self.cached_mutable_ttl), CacheDirective::Public]) // mutable
@@ -29,11 +40,19 @@ impl HeaderBuilder {
     }
 
     pub fn build_expires_header(&self, is_resolved_from_mutable: bool) -> Expires {
-        if !is_resolved_from_mutable {
+        if self.is_signed {
+            Expires(SystemTime::now().into())
+        } else if !is_resolved_from_mutable {
             Expires((SystemTime::now() + Duration::from_secs(u64::from(u32::MAX))).into()) // immutable
         } else {
             Expires((SystemTime::now() + Duration::from_secs(u64::from(self.cached_mutable_ttl))).into()) // mutable
         }
+    }
+
+    /// The identity filter of a request decides whether it gets the content. The signature of the data and
+    /// its signer may be in the request too.
+    pub fn build_vary_header(&self) -> (HeaderName, String) {
+        (header::VARY, format!("{}, x-data-signature, x-signer-public-key", IDENTITY_FILTER_HEADER))
     }
 
     pub fn build_content_type_header(&self, extension: &str) -> ContentType {
@@ -96,6 +115,14 @@ mod tests {
         let header_builder = HeaderBuilder::new(u64::MAX);
         let cache_control = header_builder.build_cache_control_header(true);
         assert_eq!(cache_control, CacheControl(vec![CacheDirective::MaxAge(u32::MAX), CacheDirective::Public]));
+    }
+
+    #[test]
+    fn test_signed_content_is_always_revalidated() {
+        let header_builder = HeaderBuilder::new(60).with_signed(true);
+        for is_mutable in [true, false] {
+            assert_eq!(header_builder.build_cache_control_header(is_mutable), CacheControl(vec![CacheDirective::NoCache]));
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::client::hybrid_cache_ext::HybridCacheExt;
 use crate::client::StreamingClient;
 use crate::client::{ARCHIVE_CACHE_KEY, ARCHIVE_INDEX_CACHE_KEY};
 use crate::error::archive_error::ArchiveError;
+use crate::error::chunk_error::ChunkError;
 use crate::error::GetError;
 use crate::model::archive::Archive;
 use crate::model::tar_index_scanner::{ScanResult, TarIndexScanner};
@@ -46,8 +47,9 @@ impl ArchiveCachingClient {
 
     /// Gets the archive at `addr`, parsed from its archive.tar.idx.
     ///
-    /// Fails with `GetError::ArchiveIndexUnreadable` if the data is a tar, but its end can't be read,
-    /// so it isn't known whether it has an index. Any other error means that it is not an archive.
+    /// Fails with `GetError::ArchiveIndexUnreadable` if it can't be read enough to know whether it has an
+    /// index: its data map, or the end of what is, or may be, a tar. If there is no data at the address,
+    /// it fails with `GetError::DataNotFound`. Any other error means that it is not an archive.
     pub async fn archive_get(&self, addr: XorName) -> Result<Archive, ArchiveError> {
         let local_self = self.clone();
         let cache_key = format!("{}{}", ARCHIVE_CACHE_KEY, hex::encode(addr));
@@ -59,7 +61,7 @@ impl ArchiveCachingClient {
                     rmp_serde::to_vec(&Archive::build_from_tar(&addr, bytes))
                         .map_err(|e| anyhow::anyhow!("Failed to serialize archive for [{}]: {}", hex::encode(addr), e))
                 },
-                Err(err @ GetError::ArchiveIndexUnreadable(_)) => {
+                Err(err @ (GetError::ArchiveIndexUnreadable(_) | GetError::DataNotFound(_))) => {
                     error!("Failed to retrieve archive at [{}]: {}", hex::encode(addr), err);
                     Err(anyhow::Error::new(err))
                 },
@@ -101,7 +103,10 @@ impl ArchiveCachingClient {
     async fn find_tar_index(streaming_client: &StreamingClient, addr: &XorName) -> anyhow::Result<Vec<u8>> {
         let addr_hex = hex::encode(addr);
         let chunk_ranges = streaming_client.get_chunk_ranges(addr).await
-            .map_err(|e| anyhow::anyhow!("Failed to get chunk ranges for [{}]: {:?}", addr_hex, e))?;
+            .map_err(|e| match e {
+                ChunkError::GetError(GetError::RecordNotFound(reason)) => GetError::DataNotFound(reason),
+                e => GetError::ArchiveIndexUnreadable(e.to_string()),
+            })?;
         let file_size = chunk_ranges.last().map_or(0, |range| range.end);
         let mut scanner = TarIndexScanner::new(file_size)
             .map_err(|reason| anyhow::anyhow!("No archive.tar.idx found for [{}]: {}", addr_hex, reason))?;
@@ -122,7 +127,7 @@ impl ArchiveCachingClient {
                         .ok_or_else(|| anyhow::anyhow!("No archive.tar.idx found for [{}]: no more data to read", addr_hex))?;
                     match Self::read_range(streaming_client, addr, &read_range).await {
                         Ok(bytes) => scanner.push_front(&bytes),
-                        Err(err) if Self::is_tar(streaming_client, addr).await =>
+                        Err(err) if Self::may_be_tar(streaming_client, addr).await =>
                             return Err(anyhow::Error::new(GetError::ArchiveIndexUnreadable(err.to_string()))),
                         Err(err) => return Err(err),
                     }
@@ -131,9 +136,9 @@ impl ArchiveCachingClient {
         }
     }
 
-    /// Whether the data starts with a tar header. `false` if its start can't be read.
-    async fn is_tar(streaming_client: &StreamingClient, addr: &XorName) -> bool {
-        Self::read_range(streaming_client, addr, &TAR_MAGIC_RANGE).await.is_ok_and(|bytes| bytes == TAR_MAGIC)
+    /// Whether the data starts with a tar header, or its start can't be read.
+    async fn may_be_tar(streaming_client: &StreamingClient, addr: &XorName) -> bool {
+        Self::read_range(streaming_client, addr, &TAR_MAGIC_RANGE).await.map_or(true, |bytes| bytes == TAR_MAGIC)
     }
 
     /// Returns the range of whole chunks to read next, ending at `buf_start`.
@@ -407,10 +412,24 @@ mod tests {
         for (case, data, missing_from) in [
             ("complete tar without an index", plain_tar, plain_len),
             ("data that is not a tar, with a missing end", vec![7u8; len], len - 10),
-            ("tar whose start is missing too", tar, 0),
         ] {
             let result = create_test_client(mock_missing_chunks(data, missing_from, never.clone())).await.archive_get(XorName::default()).await;
             assert!(result.is_err() && !is_unreadable(&result), "{}", case);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_archive_get_data_that_cannot_be_read_is_not_taken_for_a_plain_file() {
+        let (tar, _) = build_archive(3);
+        let never = Arc::new(AtomicBool::new(false));
+        assert!(is_unreadable(&create_test_client(mock_missing_chunks(tar, 0, never)).await.archive_get(XorName::default()).await));
+
+        for (error, is_missing) in [(GetError::NetworkOffline("connection reset".to_string()), false), (GetError::RecordNotFound("no data map".to_string()), true)] {
+            let mut streaming_client = StreamingClient::default();
+            streaming_client.expect_get_chunk_ranges().returning(move |_| Err(error.clone().into()));
+            let result = create_test_client(streaming_client).await.archive_get(XorName::default()).await;
+            assert_eq!(is_unreadable(&result), !is_missing);
+            assert_eq!(matches!(result, Err(ArchiveError::GetError(GetError::DataNotFound(_)))), is_missing);
         }
     }
 

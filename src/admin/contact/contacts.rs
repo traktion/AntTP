@@ -163,6 +163,10 @@ impl Contacts {
         self.saved.lock().unwrap().contacts.get(identity).map(|contact| contact.state)
     }
 
+    pub fn has_blocked(&self) -> bool {
+        self.saved.lock().unwrap().contacts.values().any(|contact| contact.state == ContactState::Blocked)
+    }
+
     pub(super) fn add(&self, identity: &str, contact: SavedContact) -> Result<Contact, ContactError> {
         check(contact.nickname.as_deref(), contact.state, contact.notes.as_deref())?;
         self.change(|saved| {

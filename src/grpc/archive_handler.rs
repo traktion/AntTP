@@ -5,6 +5,8 @@ use actix_multipart::form::MultipartForm;
 use std::io::Write;
 use crate::service::archive_service::{ArchiveForm, ArchiveService, ArchiveRaw as ServiceArchiveRaw, Upload as ServiceUpload};
 use crate::controller::StoreType;
+use crate::error::GetError;
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::error::archive_error::ArchiveError;
 
 pub mod archive_proto {
@@ -87,6 +89,7 @@ impl From<ArchiveError> for Status {
         match error {
             // signing was refused, as the app key's identity isn't current
             ArchiveError::IdentityError(identity_error) => Status::from(*identity_error),
+            ArchiveError::GetError(GetError::InvalidIdentityFilter(_)) => Status::invalid_argument(error.to_string()),
             error => super::status_of(&error),
         }
     }
@@ -148,7 +151,8 @@ impl ArchiveServiceTrait for ArchiveHandler {
     ) -> Result<Response<ArchiveResponse>, Status> {
         let req = request.into_inner();
 
-        let result = self.archive_service.get_archive_binary(req.address, req.path).await?;
+        let identity_filter = IdentityFilter::parse(req.identity_filter.as_deref()).map_err(ArchiveError::from)?;
+        let result = self.archive_service.get_archive_binary(req.address, req.path, identity_filter, StoreType::from(req.store_type.unwrap_or_default())).await?;
 
         Ok(Response::new(ArchiveResponse::from(result)))
     }
@@ -159,7 +163,8 @@ impl ArchiveServiceTrait for ArchiveHandler {
     ) -> Result<Response<ListArchiveResponse>, Status> {
         let req = request.into_inner();
 
-        let result = self.archive_service.get_archive_binary(req.address, req.path).await?;
+        let identity_filter = IdentityFilter::parse(req.identity_filter.as_deref()).map_err(ArchiveError::from)?;
+        let result = self.archive_service.get_archive_binary(req.address, req.path, identity_filter, StoreType::Network).await?;
 
         Ok(Response::new(ListArchiveResponse {
             address: result.address,

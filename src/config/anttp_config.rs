@@ -123,6 +123,11 @@ pub struct AntTpConfig {
     #[arg(long, default_value_t = 64)]
     pub chunk_batch_size: usize,
 
+    /// Days to remember that a chunk is on the network, so that uploading it again does not check or
+    /// quote it. 0 checks every chunk of each upload. Needs the disk cache
+    #[arg(long, default_value_t = 30)]
+    pub stored_chunk_expiry: u64,
+
     #[arg(long, default_value = "")]
     pub access_list_address: String,
 
@@ -191,6 +196,7 @@ impl AntTpConfig {
         info!("Command buffer size (slots): {:?}", ant_tp_config.command_buffer_size);
         info!("Command threads: [{}]", ant_tp_config.command_threads);
         info!("Chunk batch size: [{}]", ant_tp_config.chunk_batch_size);
+        info!("Stored chunk expiry (days): {:?}", ant_tp_config.stored_chunk_expiry);
         info!("Access list archive: {:?}", ant_tp_config.access_list_address);
         info!("Resolver seed: {:?}", ant_tp_config.resolver_seed);
         info!("CORS allowed origins: {:?}", ant_tp_config.cors_allowed_origins);

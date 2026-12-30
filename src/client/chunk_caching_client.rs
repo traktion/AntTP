@@ -84,13 +84,19 @@ impl ChunkCachingClient {
                     Ok(None) => {}
                     Err(e) => warn!("cannot read queued chunk [{}]: {}", hex::encode(local_address), e),
                 }
-                let client = client_harness.get_ref().lock().await.get_client().await?;
+                let (client, stored_chunks) = {
+                    let mut client_harness = client_harness.get_ref().lock().await;
+                    (client_harness.get_client().await?, client_harness.stored_chunks().clone())
+                };
                 match client.chunk_get(&local_address).await {
                     Ok(Some(chunk)) => {
                         info!("retrieved chunk for [{}] from network - storing in hybrid cache", hex::encode(local_address));
+                        stored_chunks.add(&local_address);
                         Ok(Vec::from(chunk.content))
                     }
                     Ok(None) => {
+                        // so that it is stored again if it is uploaded again
+                        stored_chunks.remove(&local_address);
                         error!("Failed to retrieve chunk for [{}] from network", hex::encode(local_address));
                         Err(anyhow::Error::new(ChunkNotFound(format!("Chunk [{}] not found on the network", hex::encode(local_address)))))
                     }

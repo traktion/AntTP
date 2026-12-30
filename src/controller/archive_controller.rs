@@ -3,6 +3,7 @@ use actix_web::{web, web::Data, HttpRequest, HttpResponse};
 use crate::controller::get_store_type;
 use crate::error::archive_error::ArchiveError;
 use log::debug;
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::service::archive_service::{ArchiveForm, ArchiveResponse, ArchiveService, Upload};
 
 /// GET /archive/{address}
@@ -11,18 +12,22 @@ use crate::service::archive_service::{ArchiveForm, ArchiveResponse, ArchiveServi
     path = "/archive/{address}",
     responses(
         (status = OK, description = "Archive retrieved successfully", body = ArchiveResponse),
+        (status = BAD_REQUEST, description = "Address or x-identity-filter was invalid"),
+        (status = FORBIDDEN, description = "Refused by x-identity-filter, because of the signer of the zone of the name. x-identity-filter-reason is blocked, unknown, unverified or unresolved"),
         (status = NOT_FOUND, description = "Archive not found")
     ),
     params(
-        ("address" = String, Path, description = "Archive address")
+        ("address" = String, Path, description = "Archive address"),
+        ("x-identity-filter" = Option<String>, Header, description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")
     )
 )]
 pub async fn get_archive_root(
     path_params: web::Path<String>,
     archive_service: Data<ArchiveService>,
+    request: HttpRequest,
 ) -> Result<HttpResponse, ArchiveError> {
     let address = path_params.into_inner();
-    let res = archive_service.get_archive(address, None).await?;
+    let res = archive_service.get_archive(address, None, IdentityFilter::of_request(&request)?, get_store_type(&request)).await?;
     Ok(HttpResponse::Ok().json(res))
 }
 
@@ -32,19 +37,23 @@ pub async fn get_archive_root(
     path = "/archive/{address}/{path}",
     responses(
         (status = OK, description = "Archive content retrieved successfully", body = ArchiveResponse),
+        (status = BAD_REQUEST, description = "Address or x-identity-filter was invalid"),
+        (status = FORBIDDEN, description = "Refused by x-identity-filter, because of the signer of the file, or of the zone of the name. x-identity-filter-reason is blocked, unknown, unverified or unresolved"),
         (status = NOT_FOUND, description = "Archive or path not found")
     ),
     params(
         ("address" = String, Path, description = "Archive address"),
-        ("path" = String, Path, description = "Path within the archive")
+        ("path" = String, Path, description = "Path within the archive"),
+        ("x-identity-filter" = Option<String>, Header, description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")
     )
 )]
 pub async fn get_archive(
     path_params: web::Path<(String, String)>,
     archive_service: Data<ArchiveService>,
+    request: HttpRequest,
 ) -> Result<HttpResponse, ArchiveError> {
     let (address, path) = path_params.into_inner();
-    let res = archive_service.get_archive(address, Some(path)).await?;
+    let res = archive_service.get_archive(address, Some(path), IdentityFilter::of_request(&request)?, get_store_type(&request)).await?;
     Ok(HttpResponse::Ok().json(res))
 }
 

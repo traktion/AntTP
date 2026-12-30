@@ -21,6 +21,7 @@ use actix_web::web::Data;
 /*#[double]
 use crate::service::bookmark_resolver::BookmarkResolver;*/
 use mockall_double::double;
+use crate::service::identity_filter_service::ZoneSigner;
 use crate::service::pointer_name_resolver::{ResolvedContent, ResolvedRecord};
 
 #[derive(Clone)]
@@ -39,6 +40,8 @@ pub struct ResolvedAddress {
     /// First document of the identity of a PNR `ID` record, whose head is served instead of data at
     /// an address. `xor_name` is then its address, until the head is known.
     pub identity: Option<String>,
+    /// Who signed the PNR zones that led here, as they say. It isn't checked.
+    pub zone_signers: Vec<ZoneSigner>,
 }
 
 /// BLAKE3 derive-key context for the ETag of a text. It differs from the address of a chunk with the same
@@ -47,7 +50,7 @@ const TEXT_ETAG_CONTEXT: &str = "anttp.pnr.text.etag.v1";
 
 impl ResolvedAddress {
     pub fn new(is_found: bool, archive: Option<Archive>, xor_name: XorName, file_path: String, is_resolved_from_mutable: bool, is_modified: bool, is_allowed: bool, ttl: u64) -> Self {
-        ResolvedAddress { is_found, archive, xor_name, file_path, is_resolved_from_mutable, is_modified, is_allowed, ttl, text: None, identity: None }
+        ResolvedAddress { is_found, archive, xor_name, file_path, is_resolved_from_mutable, is_modified, is_allowed, ttl, text: None, identity: None, zone_signers: vec![] }
     }
 
     fn from_text(text: String, is_allowed: bool, ttl: u64, is_modified: impl FnOnce(&String) -> bool) -> Self {
@@ -113,6 +116,7 @@ mock! {
         pub fn is_mutable_address(&self, hex_address: &String) -> bool;
         pub async fn resolve_bookmark(&self, name: &String) -> Option<String>;
         pub async fn resolve_name(&self, name: &String) -> Option<String>;
+        pub async fn resolve_name_with_signer(&self, name: &String) -> Option<(String, Option<ZoneSigner>)>;
     }
     impl Clone for ResolverService {
         fn clone(&self) -> Self;
@@ -122,8 +126,9 @@ mock! {
 impl ResolverService {
     /// Resolves a host and path to what they lead to, or `None` if there is nothing there.
     ///
-    /// Fails with `GetError::ArchiveIndexUnreadable` for a tar whose end can't be read, which must not be
-    /// served as a plain file: it may be an archive, and its download would be cut short.
+    /// Fails with `GetError::ArchiveIndexUnreadable` for data that can't be read enough to know whether it is
+    /// an archive, or `GetError::DataNotFound` if there is none. It must not be taken for a plain file: its
+    /// download could be cut short, and the signer of what the client has cached would be missed.
     pub async fn resolve(&self,
                          hostname: &str,
                          path: &str,
@@ -189,7 +194,7 @@ impl ResolverService {
                         debug!("Found archive at [{}]", archive_directory_xor_name_hex);
                         Ok(Some(ResolvedAddress::new(true, Some(archive), archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
                     }
-                    Err(ArchiveError::GetError(err @ GetError::ArchiveIndexUnreadable(_))) => Err(err),
+                    Err(ArchiveError::GetError(err @ (GetError::ArchiveIndexUnreadable(_) | GetError::DataNotFound(_)))) => Err(err),
                     Err(_) => {
                         info!("Found XOR address at [{}]", archive_directory_xor_name_hex);
                         Ok(Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
@@ -200,18 +205,23 @@ impl ResolverService {
             debug!("found PNR record for [{}]", archive_directory);
 
             let is_allowed = is_allowed || self.is_allowed(archive_directory).await;
-            match resolved_address.content {
+            let signer = resolved_address.signer;
+            let resolved = match resolved_address.content {
                 ResolvedContent::Address(address) => Box::pin(self.resolve_archive_or_file(
-                    &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await,
-                ResolvedContent::Text(text) if archive_file_path.is_empty() => Ok(Some(ResolvedAddress::from_text(
-                    text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag)))),
+                    &address, archive_file_path, true, is_allowed, headers, iteration + 1, resolved_address.ttl)).await?,
+                ResolvedContent::Text(text) if archive_file_path.is_empty() => Some(ResolvedAddress::from_text(
+                    text, is_allowed, resolved_address.ttl, |e_tag| self.is_modified(headers, e_tag))),
                 // a text has no files in it
-                ResolvedContent::Text(_) => Ok(None),
-                ResolvedContent::Identity(address) if archive_file_path.is_empty() => Ok(XorName::from_hex(&address).ok()
-                    .map(|address| ResolvedAddress::from_identity(address, is_allowed, resolved_address.ttl))),
+                ResolvedContent::Text(_) => None,
+                ResolvedContent::Identity(address) if archive_file_path.is_empty() => XorName::from_hex(&address).ok()
+                    .map(|address| ResolvedAddress::from_identity(address, is_allowed, resolved_address.ttl)),
                 // an identity document has no files in it
-                ResolvedContent::Identity(_) => Ok(None),
-            }
+                ResolvedContent::Identity(_) => None,
+            };
+            Ok(resolved.map(|mut resolved| {
+                resolved.zone_signers.extend(signer);
+                resolved
+            }))
         } else {
             debug!("Nothing found for [{}]", archive_directory);
             Ok(None)
@@ -268,10 +278,15 @@ impl ResolverService {
 
     /// The address that the name leads to. A name with a text has none.
     pub async fn resolve_name(&self, name: &String) -> Option<String> {
+        self.resolve_name_with_signer(name).await.map(|(address, _)| address)
+    }
+
+    /// As [`Self::resolve_name`], with who signed the zone of the name, as it says. It isn't checked.
+    pub async fn resolve_name_with_signer(&self, name: &String) -> Option<(String, Option<ZoneSigner>)> {
         match self.resolve_bookmark(name).await {
-            Some(resolved_address) => Some(resolved_address.to_string()),
+            Some(resolved_address) => Some((resolved_address.to_string(), None)),
             None => match self.pointer_name_resolver.resolve(name).await {
-                Some(ResolvedRecord { content: ResolvedContent::Address(address), .. }) => Some(address),
+                Some(ResolvedRecord { content: ResolvedContent::Address(address), signer, .. }) => Some((address, signer)),
                 Some(ResolvedRecord { content: ResolvedContent::Text(_) | ResolvedContent::Identity(_), .. }) | None => None
             }
         }

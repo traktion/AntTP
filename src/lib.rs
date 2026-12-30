@@ -8,6 +8,7 @@ pub mod cors;
 pub mod reserved_host;
 pub mod controller;
 pub mod service;
+pub mod swagger_ui;
 pub mod model;
 pub mod error;
 pub mod tool;
@@ -41,7 +42,7 @@ use tokio::sync::Mutex;
 #[cfg(not(grpc_disabled))]
 use tonic::transport::Server;
 use utoipa::OpenApi;
-use utoipa_swagger_ui::{Config as SwaggerConfig, SwaggerUi};
+use crate::client::stored_chunks::StoredChunks;
 use crate::reserved_host::{AnyReservedGuard, HostGuard, ReservedHost};
 #[double]
 use crate::client::CachingClient;
@@ -80,6 +81,7 @@ use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
+use crate::service::identity_filter_service::IdentityFilterService;
 use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
@@ -319,7 +321,10 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
         log::error!("Cannot write to the queue directory [{}], so network writes will be refused until it can be: {}",
             ant_tp_config.queue_directory, e);
     }
-    let client_harness = ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone());
+    let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
+    let _ = background.hybrid_cache.set(hybrid_cache_data.clone());
+    let stored_chunks = StoredChunks::new(hybrid_cache_data.clone(), target_network.id(), ant_tp_config.stored_chunk_expiry);
+    let client_harness = ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone()).with_stored_chunks(stored_chunks);
     let stop_connecting = client_harness.stopping();
     let client_harness_data = Data::new(Mutex::new(client_harness));
     let _ = background.network.set((client_harness_data.clone(), stop_connecting));
@@ -335,9 +340,6 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
         info!("Connected to the devnet");
     }
     
-    let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
-    let _ = background.hybrid_cache.set(hybrid_cache_data.clone());
-
     let command_registry = Arc::new(CommandRegistry::new(ant_tp_config.command_buffer_size.saturating_mul(COMMAND_HISTORY_PER_SLOT)));
     let mut saved_commands = saved_commands(&client_harness_data, &queue_store);
     if !saved_commands.is_empty() && wallet_private_key.is_empty() {
@@ -397,6 +399,7 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    let identity_filter_service_data = Data::new(IdentityFilterService::new(contacts.clone(), identity_service_data.clone(), Duration::from_secs(ant_tp_config.signature_hash_timeout)));
     let admin_services = AdminServices { permission_service, contact_service: ContactService::new(contacts, identity_service_data.get_ref().clone()) };
     let archive_service_data = Data::new(ArchiveService::new(
         public_data_service_data.get_ref().clone(),
@@ -404,10 +407,11 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
         file_service.clone(),
         resolver_service_data.get_ref().clone(),
         identity_service_data.clone(),
+        identity_filter_service_data.clone(),
         ant_tp_config.clone()
     ));
     let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
-    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone()));
+    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone(), identity_filter_service_data.clone()));
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -516,10 +520,7 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
             .service(
                 web::scope("")
                     .guard(HostGuard(ReservedHost::Swagger))
-                    .service(SwaggerUi::new("/{_:.*}").config(
-                        // the online validator would send the document's URL to swagger.io
-                        SwaggerConfig::new([reserved_host::OPENAPI_URL]).validator_url("none")
-                    ))
+                    .configure(swagger_ui::configure)
                     .default_service(web::to(reserved_host::not_found))
             )
             // any other reserved host, including the MCP host while MCP is disabled
@@ -545,6 +546,7 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
             .app_data(identity_service_data.clone())
+            .app_data(identity_filter_service_data.clone())
             .app_data(content_hash_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())

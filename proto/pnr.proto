@@ -104,6 +104,9 @@ message GetPnrRequest {
   optional string signer_public_key = 3;
   // memory or disk only looks up the pointers of the signer's identity in the local cache (default: network).
   optional string store_type = 4; // disk or network (default: network). memory is deprecated, and is the same as disk
+  // Signed content to return: known (only that of your contacts marked as known, and your own),
+  // not-blocked (default) or all. Anything else is PERMISSION_DENIED.
+  optional string identity_filter = 5;
 }
 
 message GetPnrRecordRequest {
@@ -119,6 +122,9 @@ message GetPnrRecordRequest {
   // memory or disk only looks up the pointers of the signer's identity, or of the identity of an ID
   // record, in the local cache (default: network).
   optional string store_type = 5; // disk or network (default: network). memory is deprecated, and is the same as disk
+  // Signed content to return: known (only that of your contacts marked as known, and your own),
+  // not-blocked (default) or all. Anything else is PERMISSION_DENIED.
+  optional string identity_filter = 6;
 }
 
 message PnrRecordResponse {

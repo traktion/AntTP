@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use crate::client::stored_chunks::StoredChunks;
 use crate::client::task_group::TaskGroup;
 use crate::client::write_queue::chunk_batcher::ChunkBatcher;
 use crate::client::write_queue::queue_store::QueueStore;
@@ -27,6 +28,7 @@ pub struct ClientHarness {
     queue_store: Arc<QueueStore>,
     /// Set once AntTP stops, after which it never connects again.
     stopping: CancellationToken,
+    stored_chunks: StoredChunks,
 }
 
 /// How often to check whether the client is idle.
@@ -38,7 +40,20 @@ const SHUT_DOWN_TIMEOUT: Duration = Duration::from_secs(10);
 impl ClientHarness {
     pub fn new(network: impl Into<TargetNetwork>, ant_tp_config: AntTpConfig, queue_store: Arc<QueueStore>) -> Self {
         let last_accessed_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        ClientHarness { network: network.into(), ant_tp_config, maybe_client: None, connecting: None, last_accessed_time, chunk_batcher: None, queue_store, stopping: CancellationToken::new() }
+        ClientHarness {
+            network: network.into(), ant_tp_config, maybe_client: None, connecting: None, last_accessed_time, chunk_batcher: None, queue_store,
+            stopping: CancellationToken::new(), stored_chunks: StoredChunks::disabled(),
+        }
+    }
+
+    /// Remembers in `stored_chunks` which chunks are on the network, so they are not quoted again.
+    pub fn with_stored_chunks(mut self, stored_chunks: StoredChunks) -> Self {
+        self.stored_chunks = stored_chunks;
+        self
+    }
+
+    pub fn stored_chunks(&self) -> &StoredChunks {
+        &self.stored_chunks
     }
 
     /// The batcher gathering chunk writes into batches paid for in one transaction. Started on
@@ -46,7 +61,8 @@ impl ClientHarness {
     pub fn chunk_batcher(&mut self) -> Arc<ChunkBatcher> {
         let batch_size = self.ant_tp_config.chunk_batch_size;
         let queue_store = self.queue_store.clone();
-        self.chunk_batcher.get_or_insert_with(|| Arc::new(ChunkBatcher::start(batch_size, queue_store))).clone()
+        let stored_chunks = self.stored_chunks.clone();
+        self.chunk_batcher.get_or_insert_with(|| Arc::new(ChunkBatcher::start(batch_size, queue_store, stored_chunks))).clone()
     }
 
     pub async fn get_client(&mut self) -> Result<Data<Client>, Error> {

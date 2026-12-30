@@ -69,7 +69,9 @@ async fn swagger_ui_is_on_its_own_host_and_loads_the_api_document() {
     let initializer = send(api.get("http://swagger.anttp/swagger-initializer.js"), 200).await.text().await.unwrap();
     // http://, even on anttp:// pages, or Swagger UI does not resolve $refs (chromium-anttp#6)
     assert!(initializer.contains(r#""http://v1.rest.api/api-docs/openapi.json""#), "{}", initializer);
-    assert!(initializer.contains(r#""validatorUrl": "none""#) || initializer.contains(r#""validatorUrl":"none""#), "{}", initializer);
+    assert!(initializer.contains(r#"validatorUrl: "none""#), "{}", initializer);
+    // sends API requests with the scheme of the page
+    assert!(initializer.contains("requestInterceptor"), "{}", initializer);
 
     // the Swagger UI is another origin, and can read the document
     let response = send(api.get("http://v1.rest.api/api-docs/openapi.json").header("origin", "http://swagger.anttp"), 200).await;

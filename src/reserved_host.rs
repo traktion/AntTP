@@ -23,10 +23,6 @@ pub const REST_API_HOST: &str = "v1.rest.api";
 pub const MCP_API_HOST: &str = "v1.mcp.api";
 /// Host of the Swagger UI. It is an HTML app, so it must not share an origin with the API.
 pub const SWAGGER_HOST: &str = "swagger.anttp";
-/// Where the Swagger UI loads the OpenAPI document from. It must be `http://`, even when the page is
-/// `anttp://`: Swagger UI only resolves the `$ref`s of an OpenAPI 3.1 document loaded over http(s),
-/// and shows every referenced schema as `"string"` otherwise (see chromium-anttp#6).
-pub const OPENAPI_URL: &str = "http://v1.rest.api/api-docs/openapi.json";
 /// Path of the OpenAPI document on the REST API host.
 pub const OPENAPI_PATH: &str = "/api-docs/openapi.json";
 /// Top level domains that belong to AntTP.

@@ -44,12 +44,14 @@ const STRUCT_NAME: &'static str = "CreateChunkCommand";
 impl Command for CreateChunkCommand {
     async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         ctx.progress(0, 1);
+        let batcher = self.client_harness.get_ref().lock().await.chunk_batcher();
+        if batcher.to_upload(vec![self.address]).await.is_empty() {
+            ctx.progress(1, 1);
+            info!("chunk at address [{}] is already on the network", hex::encode(self.address));
+            return Ok(());
+        }
         let chunk = self.queue_store.load_chunk(self.address).await?;
-        let (client, batcher) = {
-            let mut client_harness = self.client_harness.get_ref().lock().await;
-            let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
-            (client, client_harness.chunk_batcher())
-        };
+        let client = self.client_harness.get_ref().lock().await.get_client().await.map_err(CommandError::before_payment)?;
         let chunk_address_hex = hex::encode(self.address);
         debug!("creating chunk with address [{}] on network", chunk_address_hex);
         // the chunk joins the next batch, paid for in one transaction; only a chunk that nothing

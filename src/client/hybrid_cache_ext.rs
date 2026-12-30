@@ -69,6 +69,10 @@ pub trait HybridCacheExt {
     /// Writes to disk only, unless foyer drops it, or to memory if there is no disk cache. Doesn't
     /// wait for the disk.
     fn insert_on_disk_unverified(&self, key: String, value: Vec<u8>);
+
+    /// Gets what [`Self::insert_on_disk_unverified`] wrote, if it is still there. A `get` would put it in
+    /// the memory cache too, where it would take the place of a chunk.
+    fn get_from_disk(&self, key: &str) -> impl Future<Output = Option<Vec<u8>>> + Send;
 }
 
 impl HybridCacheExt for HybridCache<String, Vec<u8>> {
@@ -121,6 +125,17 @@ impl HybridCacheExt for HybridCache<String, Vec<u8>> {
             insert_in_memory(self, key, value);
         } else if self.storage_writer(key.clone()).insert(value).is_none() {
             debug!("[{}] was not written to the disk cache", key);
+        }
+    }
+
+    async fn get_from_disk(&self, key: &str) -> Option<Vec<u8>> {
+        if !self.is_hybrid() {
+            return self.memory().get(key).map(|entry| entry.value().clone());
+        }
+        match self.storage().load(key).await {
+            Ok(Load::Entry { value, .. }) => Some(value),
+            Ok(Load::Piece { piece, .. }) => Some(piece.value().clone()),
+            _ => None,
         }
     }
 }

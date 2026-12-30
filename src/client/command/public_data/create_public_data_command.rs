@@ -127,20 +127,25 @@ const STRUCT_NAME: &'static str = "CreatePublicDataCommand";
 impl Command for CreatePublicDataCommand {
     async fn execute(&self, ctx: &CommandContext) -> Result<(), CommandError> {
         let data_address_hex = hex::encode(self.data_address);
-        let (addresses, stored_before) = {
-            let progress = self.progress.lock().unwrap();
-            (progress.pending.clone(), progress.stored(self.chunk_count))
+        let batcher = self.client_harness.get_ref().lock().await.chunk_batcher();
+        let pending = self.progress.lock().unwrap().pending.clone();
+        let addresses = batcher.to_upload(pending).await;
+        let stored_before = {
+            let mut progress = self.progress.lock().unwrap();
+            progress.pending = addresses.clone();
+            progress.stored(self.chunk_count)
         };
         ctx.progress(stored_before, self.chunk_count);
+        info!("public data at [{}] has [{}] of [{}] chunks to upload: the rest are on the network", data_address_hex, addresses.len(), self.chunk_count);
+        if addresses.is_empty() {
+            // nothing to connect for, but a chunk that failed in an earlier attempt still has to be reported
+            return self.progress.lock().unwrap().settle(vec![]);
+        }
         // all read before any is sent, so that they are gathered into full batches, and nothing is
         // paid for if one cannot be read, as the data would be of no use without it
         let chunks = join_all(addresses.into_iter().map(|address| self.queue_store.load_chunk(address))).await
             .into_iter().collect::<Result<Vec<_>, _>>()?;
-        let (client, batcher) = {
-            let mut client_harness = self.client_harness.get_ref().lock().await;
-            let client = client_harness.get_client().await.map_err(CommandError::before_payment)?;
-            (client, client_harness.chunk_batcher())
-        };
+        let client = self.client_harness.get_ref().lock().await.get_client().await.map_err(CommandError::before_payment)?;
         debug!("creating public data at [{}] with [{}] of [{}] chunks to store", data_address_hex, chunks.len(), self.chunk_count);
         let puts = chunks.into_iter().map(|chunk| batcher.put(ctx, client.clone(), chunk));
         let outcomes = count_stored(ctx, stored_before, self.chunk_count, puts).await;
@@ -209,6 +214,8 @@ mod tests {
     use bytes::Bytes;
     use clap::Parser;
     use evmlib::Network;
+    use crate::client::hybrid_cache_ext::test_utils::disk_cache;
+    use crate::client::stored_chunks::StoredChunks;
     use crate::config::anttp_config::AntTpConfig;
 
     fn chunk(byte: u8) -> DataChunk {
@@ -231,9 +238,13 @@ mod tests {
     }
 
     fn saved_command(directory: &tempfile::TempDir, chunks: Vec<DataChunk>) -> CreatePublicDataCommand {
+        saved_command_with(directory, chunks, StoredChunks::disabled())
+    }
+
+    fn saved_command_with(directory: &tempfile::TempDir, chunks: Vec<DataChunk>, stored_chunks: StoredChunks) -> CreatePublicDataCommand {
         let store = Arc::new(QueueStore::open(directory.path(), 1024));
         let config = AntTpConfig::try_parse_from(&["anttp"]).unwrap();
-        let harness = Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone())));
+        let harness = Data::new(Mutex::new(ClientHarness::new(Network::ArbitrumOne, config, store.clone()).with_stored_chunks(stored_chunks)));
         CreatePublicDataCommand::new(harness, chunks[0].address, chunks, store)
     }
 
@@ -248,6 +259,36 @@ mod tests {
         let error = command.execute(&CommandContext::detached()).await.unwrap_err();
         assert!(matches!(&error, CommandError::Unrecoverable(message) if message.contains("damaged")));
         assert_eq!(command.progress.lock().unwrap().pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_chunks_known_to_be_on_the_network_are_not_uploaded() {
+        let (directory, cache_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cache = Data::new(disk_cache(cache_directory.path(), 64, false).await);
+        let stored_chunks = StoredChunks::new(cache, &Network::ArbitrumOne, 30);
+        let command = saved_command_with(&directory, vec![chunk(1), chunk(2)], stored_chunks.clone());
+        command.save().unwrap();
+        // it could only be read if it had to be uploaded, and the command then fails before it connects
+        std::fs::write(directory.path().join("chunks").join(hex::encode(chunk(2).address)), b"damaged").unwrap();
+
+        stored_chunks.add(&chunk(1).address);
+        assert!(command.execute(&CommandContext::detached()).await.is_err());
+        assert_eq!(command.progress.lock().unwrap().pending, vec![chunk(2).address]);
+
+        stored_chunks.add(&chunk(2).address);
+        command.execute(&CommandContext::detached()).await.unwrap();
+        assert_eq!(command.progress.lock().unwrap().stored(2), 2);
+    }
+
+    #[tokio::test]
+    async fn test_known_chunks_do_not_hide_an_earlier_failure() {
+        let (directory, cache_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cache = Data::new(disk_cache(cache_directory.path(), 64, false).await);
+        let stored_chunks = StoredChunks::new(cache, &Network::ArbitrumOne, 30);
+        let command = saved_command_with(&directory, vec![chunk(1), chunk(2)], stored_chunks.clone());
+        let _ = command.progress.lock().unwrap().settle(vec![unrecoverable(), recoverable()]);
+        stored_chunks.add(&chunk(2).address);
+        assert!(matches!(command.execute(&CommandContext::detached()).await, Err(CommandError::Unrecoverable(_))));
     }
 
     #[test]

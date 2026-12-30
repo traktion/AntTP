@@ -112,6 +112,16 @@ If the check or the wipe fails, for example because AntTP can't delete files in 
 
 A wipe also deletes data stored with `x-store-type: disk`, which has no copy on the network. Keep your own copy of anything you can't recreate.
 
+## Uploading Changes
+
+AntTP remembers which chunks are on the network, because it stored them or read them from there. Uploading them again skips them, without looking them up or getting quotes. So when a file is added to a large archive, only the chunks that changed are uploaded: usually 7, however large the archive is, plus those of the new file.
+
+*   **Small archives:** all of an archive under about 12 MB changes, as it only has 3 chunks of content.
+*   **Deleting a file:** everything after it in the archive moves, so most of those chunks change.
+*   **Staged data:** data stored with `x-store-type: disk` isn't taken to be on the network, so publishing it uploads every chunk that isn't already there.
+
+This is kept in the disk cache for `--stored-chunk-expiry` days (30 by default). If it has been evicted or wiped, or there is no disk cache, AntTP asks the network about each chunk again. If you think that the network has lost a chunk, restart with `--stored-chunk-expiry 0` and upload the data again: every chunk is then checked, and any that are missing are stored and paid for.
+
 ## Tuning
 
 *   **Memory cache size (`--immutable-memory-cache-size`):** each slot holds up to one 4 MB chunk. Allow for slots × 4 MB of memory, plus the streaming buffers (see peak memory below). If you often re-read media, size it to hold the files you re-read most. The hybrid cache evicts the least frequently used entries (LFU), which held up well under seeking in the benchmarks.

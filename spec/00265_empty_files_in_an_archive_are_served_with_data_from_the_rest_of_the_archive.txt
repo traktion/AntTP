@@ -1,0 +1,43 @@
+As an AntTP user
+I want an empty (0-byte) file in an archive to be served as an empty file
+So that I don't get data from other files in the archive instead
+
+Background:
+`FileService::download_data_request` and `download_data` take a `size_modifier`, where `0` means "standalone file, so get the size from the data map". `get_content_length` uses this:
+
+```rust
+if size_modifier > 0 {
+    // file is in an archive (so, we already have the size)
+    Ok(size_modifier)
+} else {
+    // file is standalone (so, need to calculate the size)
+    ...chunk_streamer.get_stream_size()...
+}
+```
+
+A file in an archive that is genuinely 0 bytes also has a size of `0`, so it is mistaken for a standalone file. Its content length is then taken as the size of the whole archive. Requests are served starting at the empty file's offset, so they return data that belongs to other files in the archive.
+
+Given an archive containing an empty file `empty.txt`
+When it is requested with a plain `GET`
+Then a 200 response is returned with an empty body and `Content-Length: 0`
+
+Given an archive containing an empty file `empty.txt`
+When it is requested with `Range: bytes=0-0`
+Then a 416 response is returned with `Content-Range: bytes */0`
+
+Given an archive containing an empty file `empty.txt`
+When it is requested with `HEAD`
+Then a 200 response is returned with `Content-Length: 0`
+
+Notes:
+- Make the archive size explicit, e.g. `size_modifier: Option<u64>` (or an archive/standalone flag), instead of using `0` as a sentinel. Callers in `file_controller` and `archive_service` pass the archive entry size.
+- For a 0-byte file, skip `chunk_streamer.open` and return an empty stream. Opening `offset..=offset` would read 1 byte, as `LimitedStream::for_range` treats the range as inclusive.
+- The range handling added in #255 already returns 416 for any range on a 0-byte file, once the size is known to be 0.
+
+
+## Amendments
+
+- Done with #363, in the same pull request
+- A size of `0` still means all of the data in `FileService`. A file in an archive that is empty is answered before then, without downloading anything
+- A range that isn't valid is ignored for an empty file too, so it gets a `200`
+- The archive API returns an empty file as empty too

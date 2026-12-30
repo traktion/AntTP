@@ -89,4 +89,4 @@ Then it is refused with a `400`
 - With `known`, every signer and the hashing share one time limit, counted from when the request arrived. Reading a file through the archive API downloads it after that
 - `Vary` also has `x-data-signature` and `x-signer-public-key`, as the signature of data on its own is in the request
 - Given data can't be read enough to know whether it is an archive, when it is requested, then an error is returned (`502`, or `404` if there is no data). It was taken for unsigned data before, so a browser could be told to keep showing a blocked file
-- An empty file in an archive is returned as empty, by the site and the archive API. The rest of the archive was returned before
+- An empty file in an archive is returned as empty, by the site and the archive API. The rest of the archive was returned before. A range request for one is a `416`, as #265 asks

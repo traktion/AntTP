@@ -113,6 +113,28 @@ async fn get_file_invalid_range_from_archive_returns_full_file() {
 }
 
 #[tokio::test]
+async fn empty_file_from_archive() {
+    let api = api();
+    let address = create_archive(&api, &[("before.txt", CONTENT), ("empty.txt", ""), ("data.txt", CONTENT)]).await;
+    let url = format!("/{}/empty.txt", address);
+
+    // an invalid range is ignored
+    for request in [api.get(&url), api.head(&url), api.get(&url).header("range", "bytes=20-10")] {
+        let response = send(request, 200).await;
+        assert_eq!(response.headers()["content-length"], "0");
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+
+    for range in ["bytes=0-0", "bytes=0-", "bytes=-1"] {
+        for request in [api.get(&url), api.head(&url)] {
+            let response = send(request.header("range", range), 416).await;
+            assert_eq!(response.headers()["content-range"], "bytes */0", "{}", range);
+            assert_eq!(response.headers()["accept-ranges"], "bytes", "{}", range);
+        }
+    }
+}
+
+#[tokio::test]
 async fn get_public_data_directly() {
     let api = api();
     let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(CONTENT), 201).await;

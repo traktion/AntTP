@@ -463,7 +463,9 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
 async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo,
                           signature: DataSignature, hashing: Option<HashWaiter>) -> Result<HttpResponse, ChunkError> {
     if archive_info.size == 0 {
-        // a size of 0 would be taken as the size of all the data, so an empty file is not downloaded. It has no ranges
+        // a size of 0 would be taken as the size of all the data, so an empty file is not downloaded.
+        // No range of it can be satisfied, but one that isn't valid is ignored
+        file_service.get_range(Some(request), archive_info.offset, 0)?;
         let extension = Path::new(&archive_info.path_string).extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_string();
         let empty = futures_util::stream::empty::<Result<Bytes, chunk_streamer::Error>>();
         return Ok(build_data_response(HashingBody::new(empty, hashing), &RangeProps::new(None, None, 0, extension), resolved_address, header_builder, Some(archive_info.modified_time), signature));

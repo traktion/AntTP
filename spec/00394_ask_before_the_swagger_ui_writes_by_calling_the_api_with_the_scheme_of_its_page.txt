@@ -1,0 +1,26 @@
+As a user of the Swagger UI
+I want my browser to ask me whether it may write
+So that I can use it with `--app-permissions`, rather than only seeing "Failed to fetch"
+
+## Background
+
+With `--app-permissions` (#302), a write from `anttp://swagger.anttp` is refused until the user allows it. chromium-anttp asks the user when it sees a refusal, but only for `anttp://` requests. The Swagger UI sends its requests to `http://v1.rest.api`, so there is no prompt.
+
+The server in the OpenAPI document is `//v1.rest.api`. The Swagger UI takes the scheme from the URL of the document, not from the page. That URL has to be `http://`, or the `$ref`s of the document aren't resolved (traktion/chromium-anttp#6).
+
+## Acceptance criteria
+
+- Given the Swagger UI is opened at `anttp://swagger.anttp`, when it calls the API, then the request is sent to `anttp://v1.rest.api`, so the browser can ask the user
+- Given the Swagger UI is opened at `http://swagger.anttp`, when it calls the API, then the request is sent to `http://v1.rest.api`, as now
+- Given either page, then the OpenAPI document is still loaded from `http://v1.rest.api`, and its schemas are shown in full
+- Given either page, then the curl command it shows uses `http://`, as curl doesn't support `anttp://`
+
+## Proposal
+
+Add a request interceptor to the Swagger UI, which sends API requests with the scheme of the page. `utoipa-swagger-ui` can't configure one, so AntTP has to serve its own `swagger-initializer.js`.
+
+## Notes
+
+- Other apps that call `http://v1.rest.api` from an `anttp://` page still get no prompt. They should use `//v1.rest.api`.
+- Include tests, docs, the spec file for this issue, and bump the patch version.
+

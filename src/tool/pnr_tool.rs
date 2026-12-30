@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::pointer_error::PointerError;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrZone, PnrZoneRecord};
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::tool::McpTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -101,6 +102,8 @@ struct GetPnrRequest {
     signer_public_key: Option<String>,
     #[schemars(description = "disk only looks up the pointers of the signer's identity in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
+    #[schemars(description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")]
+    identity_filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -115,6 +118,8 @@ struct GetPnrRecordRequest {
     signer_public_key: Option<String>,
     #[schemars(description = "disk only looks up the pointers of the signer's identity, or of the identity of an ID record, in the local cache (default: network). memory is deprecated, and is the same as disk")]
     store_type: Option<String>,
+    #[schemars(description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")]
+    identity_filter: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -216,19 +221,19 @@ impl McpTool {
     #[tool(description = "Get PNR zone by name. A signed zone has its signer in `signature`, with the verification result if signer_public_key is given: a valid signature shows who holds the key, not who they are")]
     async fn get_pnr_zone(
         &self,
-        Parameters(GetPnrRequest { name, data_seed, signer_public_key, store_type }): Parameters<GetPnrRequest>,
+        Parameters(GetPnrRequest { name, data_seed, signer_public_key, store_type, identity_filter }): Parameters<GetPnrRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let data_seed = DataSeed::for_pnr(data_seed).map_err(PointerError::from)?;
-        Ok(self.pnr_service.get_pnr(name, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key).await?.into())
+        Ok(self.pnr_service.get_pnr(name, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key, IdentityFilter::parse(identity_filter.as_deref()).map_err(PointerError::from)?).await?.into())
     }
 
     #[tool(description = "Get one record of a PNR zone, with the version and signature of the zone. An ID record has its identity too, resolved to the head of its chain")]
     async fn get_pnr_record(
         &self,
-        Parameters(GetPnrRecordRequest { name, record, data_seed, signer_public_key, store_type }): Parameters<GetPnrRecordRequest>,
+        Parameters(GetPnrRecordRequest { name, record, data_seed, signer_public_key, store_type, identity_filter }): Parameters<GetPnrRecordRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let data_seed = DataSeed::for_pnr(data_seed).map_err(PointerError::from)?;
-        Ok(self.pnr_service.get_pnr_record(name, record, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key).await?.into())
+        Ok(self.pnr_service.get_pnr_record(name, record, data_seed, StoreType::from(store_type.unwrap_or_default()), signer_public_key, IdentityFilter::parse(identity_filter.as_deref()).map_err(PointerError::from)?).await?.into())
     }
 }
 

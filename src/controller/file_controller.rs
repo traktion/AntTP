@@ -34,6 +34,7 @@ use crate::service::resolver_service::ResolvedAddress;
 use crate::controller::get_store_type;
 use crate::service::crypto_service::{Crypto, Verified};
 use crate::service::identity_service::{is_address, IdentityService, SignerCheck};
+use crate::service::identity_filter_service::{DataSigner, IdentityFilter, IdentityFilterService, Refusal};
 use crate::service::content_hash_service::{ArchiveFile, ContentHashService, HashWaiter, HashingBody};
 #[double]
 use crate::service::public_data_service::PublicDataService;
@@ -48,9 +49,10 @@ pub async fn get_public_data(
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
     content_hash_service_data: Data<ContentHashService>,
+    identity_filter_service_data: Data<IdentityFilterService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, true).await
+                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, identity_filter_service_data, true).await
 }
 
 pub async fn head_public_data(
@@ -63,9 +65,10 @@ pub async fn head_public_data(
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
     content_hash_service_data: Data<ContentHashService>,
+    identity_filter_service_data: Data<IdentityFilterService>,
 ) -> Result<HttpResponse, ChunkError> {
     fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
-                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, false).await
+                      conn, ant_tp_config_data, identity_service_data, content_hash_service_data, identity_filter_service_data, false).await
 }
 
 async fn fetch_public_data(
@@ -78,6 +81,7 @@ async fn fetch_public_data(
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
     content_hash_service_data: Data<ContentHashService>,
+    identity_filter_service_data: Data<IdentityFilterService>,
     has_body: bool,
 ) -> Result<HttpResponse, ChunkError> {
     // resolving a name takes time too, so the time limit for hashing starts now
@@ -92,18 +96,34 @@ async fn fetch_public_data(
     if reserved_host::of_request(request.head()).is_some() {
         return Ok(reserved_host::not_found().await);
     }
-    match resolver_service_data.resolve(conn.host(), &path.into_inner(), &request.headers()).await? {
+    let identity_filter = IdentityFilter::of_request(&request)?;
+    let identity_filter_service = identity_filter_service_data.get_ref();
+    // the signer of what the client has must be found before saying that it wasn't modified, which the
+    // resolver would do without looking
+    let is_filtering = identity_filter_service.is_filtering(identity_filter);
+    let mut headers = request.headers().clone();
+    if is_filtering {
+        headers.remove(IF_NONE_MATCH);
+    }
+    match resolver_service_data.resolve(conn.host(), &path.into_inner(), &headers).await? {
         Some(resolved_address) => {
-            let header_builder = HeaderBuilder::new(resolved_address.ttl);
+            for zone_signer in &resolved_address.zone_signers {
+                identity_filter_service.check_zone(identity_filter, zone_signer, get_store_type(&request)).await?;
+            }
+            let is_unmodified = is_filtering && has_etag(&request, &resolved_address.xor_name);
+            let header_builder = HeaderBuilder::new(resolved_address.ttl).with_signed(!resolved_address.zone_signers.is_empty());
             if !resolved_address.is_allowed {
                 Err(GetError::AccessNotAllowed(format!("Access forbidden: {}", hex::encode(resolved_address.xor_name))).into())
             } else if !resolved_address.is_modified {
-                Ok(build_not_modified_response(&resolved_address, &header_builder))
+                Ok(build_not_modified_response(&resolved_address, None))
             } else if let Some(identity) = &resolved_address.identity {
                 debug!("Serving the head of the identity of a PNR ID record");
                 Ok(build_identity_response(&request, identity, &resolved_address, &identity_service, ant_tp_config.cached_mutable_ttl).await)
             } else if let Some(text) = &resolved_address.text {
                 debug!("Serving the text of a PNR record");
+                if is_unmodified {
+                    return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                }
                 Ok(build_text_response(text, &resolved_address, &header_builder))
             } else if resolved_address.archive.is_some() {
                 debug!("Retrieving file from archive [{}]", hex::encode(resolved_address.xor_name));
@@ -113,13 +133,18 @@ async fn fetch_public_data(
                 
                 let public_data_service = PublicDataService::new(public_data_caching_client, resolver_service.clone());
                 let archive_caching_client = ArchiveCachingClient::new(caching_client, streaming_client);
-                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), identity_service_data.clone(), ant_tp_config);
+                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), identity_service_data.clone(), identity_filter_service_data.clone(), ant_tp_config);
                 let content_hash_service = content_hash_service_data.get_ref();
 
                 let archive_info = archive_service.get_archive_info(&resolved_address, &request).await;
 
                 match archive_info.action {
                     ArchiveAction::Data => {
+                        let signer = data_signer(&request, archive_info.content_address.as_ref(), archive_info.signature.as_deref(), archive_info.signer_document.as_deref());
+                        let header_builder = header_builder.with_signed(!resolved_address.zone_signers.is_empty() || signer.is_some());
+                        if let Some(signer) = &signer {
+                            identity_filter_service.check_data(identity_filter, signer, get_store_type(&request)).await?;
+                        }
                         let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), archive_info.signer_document.as_deref(), &identity_service).await;
                         let file = ArchiveFile {
                             archive_address: resolved_address.xor_name,
@@ -128,6 +153,15 @@ async fn fetch_public_data(
                             offset: archive_info.offset,
                             size: archive_info.size,
                         };
+                        // kept until the content is checked below, which uses the same hash
+                        let _known_content = match &archive_info.content_address {
+                            Some(signed_address) if identity_filter == IdentityFilter::Known && signer.is_some() =>
+                                Some(check_known_content(signed_address, &file, content_hash_service, hash_deadline).await?),
+                            _ => None,
+                        };
+                        if is_unmodified {
+                            return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                        }
                         let hashing = signature.check_content(&request, archive_info.content_address.as_ref(), &file, content_hash_service, hash_deadline).await?;
                         // a HEAD has no body to wait for, so hashing carries on until it is done, for a later request
                         let hashing = match (hashing, has_body) {
@@ -137,6 +171,7 @@ async fn fetch_public_data(
                         get_data_archive(&request, &resolved_address, &header_builder, file_service, archive_info, signature, hashing).await
                     },
                     ArchiveAction::Redirect => Ok(build_moved_permanently_response(&request.path(), &header_builder)),
+                    ArchiveAction::Listing if is_unmodified => Ok(build_not_modified_response(&resolved_address, Some(&header_builder))),
                     ArchiveAction::Listing  => Ok(build_list_files_response(&request, &resolved_address, &header_builder, has_body)),
                     ArchiveAction::NotFound => Err(GetError::RecordNotFound(format!("File not found: {}", request.full_url())).into()),
                 }
@@ -144,12 +179,61 @@ async fn fetch_public_data(
                 debug!("Retrieving file from XOR [{}]", hex::encode(resolved_address.xor_name));
                 let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
+                let signer = data_signer(&request, Some(&resolved_address.xor_name), None, None);
+                let header_builder = header_builder.with_signed(!resolved_address.zone_signers.is_empty() || signer.is_some());
+                if let Some(signer) = &signer {
+                    identity_filter_service.check_data(identity_filter, signer, get_store_type(&request)).await?;
+                }
+                if is_unmodified {
+                    return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
+                }
                 let signature = DataSignature::verify(&request, Some(&resolved_address.xor_name), None, None, &identity_service).await;
                 get_data_xor(&request, &resolved_address, &header_builder, file_service, signature).await
             }
         },
         None => Err(GetError::RecordNotFound(format!("File not found: {}", request.full_url())).into())
     }
+}
+
+/// Who signed the data, as the index of its archive says. If that has no signature, it is as the
+/// request says, if it has one. `None` if the data isn't signed.
+fn data_signer(request: &HttpRequest, signed_address: Option<&XorName>, indexed: Option<&str>, document: Option<&str>) -> Option<DataSigner> {
+    let signed_address = signed_address.map(hex::encode);
+    if let Some(signature) = indexed {
+        return Some(DataSigner { document: document.map(str::to_string), signature: signature.to_string(), signed_address });
+    }
+    let header = |name: &str| request.headers().get(name).and_then(|header| header.to_str().ok());
+    match (header("x-data-signature"), header("x-signer-public-key").and_then(SignerCheck::parse)) {
+        (Some(signature), Some(SignerCheck::Expected(signer))) =>
+            Some(DataSigner { document: is_address(signer).then(|| signer.to_string()), signature: signature.to_string(), signed_address }),
+        _ => None,
+    }
+}
+
+/// Checks that a file has the content that was signed, before any of it is sent, for the `known`
+/// filter. A range request waits too. If the time limit is reached the file is refused, but hashing
+/// carries on until it is done, for a later request.
+async fn check_known_content(signed_address: &XorName, file: &ArchiveFile, content_hash_service: &ContentHashService, deadline: tokio::time::Instant) -> Result<Option<HashWaiter>, ChunkError> {
+    let (hash, hashing) = match content_hash_service.known_hash(file).await {
+        Some(hash) => (hash, None),
+        None => {
+            let hashing = content_hash_service.hash(file);
+            match tokio::time::timeout_at(deadline, hashing.hash()).await {
+                Ok(hash) => (hash?, Some(hashing)),
+                Err(_) => {
+                    hashing.finish_in_background();
+                    return Err(GetError::IdentityRefused(Refusal::Unresolved).into());
+                }
+            }
+        }
+    };
+    if &hash == signed_address { Ok(hashing) } else { Err(GetError::IdentityRefused(Refusal::Unverified).into()) }
+}
+
+/// Whether the client already has what is at the address.
+fn has_etag(request: &HttpRequest, address: &XorName) -> bool {
+    request.headers().get(IF_NONE_MATCH).and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_matches('"') == hex::encode(address))
 }
 
 /// Signature of the data served, for the response headers.
@@ -258,11 +342,19 @@ impl DataSignature {
 }
 
 
-fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder) -> HttpResponse {
-    HttpResponse::NotModified()
-        .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
-        .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
+/// Without a `header_builder`, it isn't known whether the content is signed, as it wasn't looked up. How
+/// long to cache it is then left out, so that the client keeps to what it was told with the content.
+fn build_not_modified_response(resolved_address: &ResolvedAddress, header_builder: Option<&HeaderBuilder>) -> HttpResponse {
+    let mut builder = HttpResponse::NotModified();
+    if let Some(header_builder) = header_builder {
+        builder
+            .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
+            .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable));
+    }
+    let header_builder = HeaderBuilder::new(resolved_address.ttl);
+    builder
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
+        .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_server_header())
         .finish()
 }
@@ -272,6 +364,7 @@ fn build_text_response(text: &str, resolved_address: &ResolvedAddress, header_bu
     HttpResponse::Ok()
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
         .insert_header(header_builder.build_server_header())
         .insert_header(header_builder.build_content_type_header_from_mime(&TEXT_PLAIN_UTF_8))
@@ -287,7 +380,7 @@ async fn build_identity_response(request: &HttpRequest, identity: &str, resolved
         Ok(resolved) => resolved,
         Err(e) => return actix_web::ResponseError::error_response(&e),
     };
-    let header_builder = HeaderBuilder::new(resolved_address.ttl.min(cached_mutable_ttl.saturating_mul(10)));
+    let header_builder = HeaderBuilder::new(resolved_address.ttl.min(cached_mutable_ttl.saturating_mul(10))).with_signed(!resolved_address.zone_signers.is_empty());
     let head_address = XorName::from_hex(&head.document).unwrap_or(resolved_address.xor_name);
     let is_modified = request.headers().get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -296,6 +389,7 @@ async fn build_identity_response(request: &HttpRequest, identity: &str, resolved
     builder
         .insert_header(header_builder.build_cache_control_header(true))
         .insert_header(header_builder.build_expires_header(true))
+        .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_etag_header(&head_address))
         .insert_header(header_builder.build_server_header())
         .insert_header(("x-identity", head.identity.clone().unwrap_or_else(|| identity.to_string())))
@@ -329,12 +423,14 @@ fn build_list_files_response(request: &HttpRequest, resolved_address: &ResolvedA
     if mime == APPLICATION_JSON {
         HttpResponse::Ok()
             .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
+            .insert_header(header_builder.build_vary_header())
             .insert_header(header_builder.build_server_header())
             .insert_header(header_builder.build_content_type_header_from_mime(&mime))
             .body(body)
     } else {
         HttpResponse::Ok()
             // can only use etag for one content-type currently. JSON can have priority as could cause app issues.
+            .insert_header(header_builder.build_vary_header())
             .insert_header(header_builder.build_server_header())
             .insert_header(header_builder.build_content_type_header_from_mime(&mime))
             .body(body)
@@ -347,6 +443,7 @@ fn update_partial_content_response(builder: &mut HttpResponseBuilder, resolved_a
         .insert_header(header_builder.build_accept_ranges_header())
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
         .insert_header(header_builder.build_server_header())
         .insert_header(header_builder.build_content_type_header(range_props.extension()));
@@ -360,6 +457,7 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
         .insert_header(header_builder.build_content_length_header(range_props.content_length()))
         .insert_header(header_builder.build_cache_control_header(resolved_address.is_resolved_from_mutable))
         .insert_header(header_builder.build_expires_header(resolved_address.is_resolved_from_mutable))
+        .insert_header(header_builder.build_vary_header())
         .insert_header(header_builder.build_etag_header(&resolved_address.xor_name))
         .insert_header(header_builder.build_server_header())
         .insert_header(header_builder.build_content_type_header(range_props.extension()));

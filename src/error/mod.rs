@@ -1,13 +1,14 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use crate::client::command::Command;
 use actix_http::StatusCode;
-use actix_web::http::header::ContentType;
-use actix_web::{error, HttpResponse};
+use actix_web::http::header::{CacheControl, CacheDirective, ContentType};
+use actix_web::{error, HttpResponse, HttpResponseBuilder};
 use hex::FromHexError;
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use thiserror::Error;
+use crate::service::identity_filter_service::{Refusal, REFUSED_HEADER};
 use tokio::sync::mpsc::error::SendError;
 
 pub mod chunk_error;
@@ -149,6 +150,23 @@ pub enum GetError {
     NetworkOffline(String),
     #[error("archive index can't be read: {0}")]
     ArchiveIndexUnreadable(String),
+    /// By the identity filter of the request, so not an error of AntTP or the network
+    #[error("refused by the identity filter: {0}")]
+    IdentityRefused(Refusal),
+    #[error("invalid identity filter: {0}")]
+    InvalidIdentityFilter(String),
+}
+
+impl GetError {
+    /// Says why content was refused in a header, and that the refusal must not be cached, as the user
+    /// may stop blocking the signer.
+    pub(crate) fn add_headers(&self, builder: &mut HttpResponseBuilder) {
+        if let GetError::IdentityRefused(refusal) = self {
+            builder
+                .insert_header((REFUSED_HEADER, refusal.as_str()))
+                .insert_header(CacheControl(vec![CacheDirective::NoStore]));
+        }
+    }
 }
 
 impl error::ResponseError for GetError {
@@ -165,13 +183,16 @@ impl error::ResponseError for GetError {
             GetError::AccessNotAllowed(_) => StatusCode::FORBIDDEN,
             GetError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             GetError::ArchiveIndexUnreadable(_) => StatusCode::BAD_GATEWAY,
+            GetError::IdentityRefused(_) => StatusCode::FORBIDDEN,
+            GetError::InvalidIdentityFilter(_) => StatusCode::BAD_REQUEST,
         }
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code())
-            .insert_header(ContentType::json())
-            .json(self)
+        let mut builder = HttpResponse::build(self.status_code());
+        builder.insert_header(ContentType::json());
+        self.add_headers(&mut builder);
+        builder.json(self)
     }
 }
 

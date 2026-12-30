@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use crate::controller::StoreType;
 use crate::error::archive_error::ArchiveError;
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::service::archive_service::{ArchiveForm, ArchiveResponse, Upload, ArchiveRaw};
 use crate::tool::McpTool;
 
@@ -54,6 +55,8 @@ struct GetArchiveRequest {
     address: String,
     #[schemars(description = "Path within the archive to a specific file to retrieve")]
     path: String,
+    #[schemars(description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")]
+    identity_filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -62,6 +65,8 @@ struct ListArchiveRequest {
     address: String,
     #[schemars(description = "Optional path within the archive to list (e.g. 'folder/')")]
     path: Option<String>,
+    #[schemars(description = "Signed content to return: known (only that of your contacts marked as known, and your own), not-blocked (default) or all")]
+    identity_filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -145,17 +150,19 @@ impl McpTool {
     #[tool(description = "Get a file from an archive")]
     async fn get_archive(
         &self,
-        Parameters(GetArchiveRequest { address, path }): Parameters<GetArchiveRequest>,
+        Parameters(GetArchiveRequest { address, path, identity_filter }): Parameters<GetArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.archive_service.get_archive_binary(address, Some(path)).await?.into())
+        let identity_filter = IdentityFilter::parse(identity_filter.as_deref()).map_err(ArchiveError::from)?;
+        Ok(self.archive_service.get_archive_binary(address, Some(path), identity_filter, StoreType::Network).await?.into())
     }
 
     #[tool(description = "List files and directories in an archive")]
     async fn list_archive(
         &self,
-        Parameters(ListArchiveRequest { address, path }): Parameters<ListArchiveRequest>,
+        Parameters(ListArchiveRequest { address, path, identity_filter }): Parameters<ListArchiveRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.archive_service.get_archive(address, path).await?.into())
+        let identity_filter = IdentityFilter::parse(identity_filter.as_deref()).map_err(ArchiveError::from)?;
+        Ok(self.archive_service.get_archive(address, path, identity_filter, StoreType::Network).await?.into())
     }
 
     #[tool(description = "Push a staged archive from cache to a target store type (default: network)")]
@@ -258,6 +265,7 @@ mod tests {
         let request = ListArchiveRequest {
             address: "0x123".to_string(),
             path: Some("folder/".to_string()),
+            identity_filter: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let deserialized: ListArchiveRequest = serde_json::from_str(&json).unwrap();
@@ -270,6 +278,7 @@ mod tests {
         let request = GetArchiveRequest {
             address: "0x123".to_string(),
             path: "file.txt".to_string(),
+            identity_filter: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let deserialized: GetArchiveRequest = serde_json::from_str(&json).unwrap();

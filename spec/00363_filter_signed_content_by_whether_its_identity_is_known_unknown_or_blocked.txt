@@ -1,0 +1,87 @@
+As an AntTP user
+I want signed content from identities I have blocked to be left out
+So that a block works in every app and site, without each of them having its own list
+
+## Background
+
+Contacts are marked as known or blocked (#360). AntTP already finds the identity behind a signature when it is asked to verify one, so it can compare it with the contacts and refuse the content.
+
+## Filters
+
+A request can choose a filter with a header, e.g. `x-identity-filter`:
+
+| Filter | Known | Unknown | Blocked |
+|---|---|---|---|
+| `known` | returned | `403` | `403` |
+| `not-blocked` (default) | returned | returned | `403` |
+| `all` | returned | returned | returned |
+
+An identity is unknown if it isn't in the contacts, so nothing is stored for it.
+
+Given a request without the header
+When signed content is returned
+Then the user's default filter is used, which is `not-blocked` unless they change it
+
+Given content is refused by the filter
+When the response is returned
+Then it is a `403` without the content, with a reason that clients can tell apart from other `403`s
+
+Given the user chooses to show refused content anyway
+When the request is sent again with `all`
+Then the content is returned, with the usual signature headers
+
+Given an identity is blocked
+When content signed with any key in its chain is requested
+Then it is refused, including after its key is rotated
+
+Given content that isn't signed
+When it is requested with any filter
+Then it is returned as now, as it has no identity to compare. Apps can leave it out themselves
+
+Given content whose signature isn't valid
+When it is requested
+Then its signer is never treated as known, and it is refused with `known`
+
+Given content signed by the user's own identity
+When it is requested with `known`
+Then it is returned
+
+Given an unknown value in the header
+When a request is sent
+Then it is refused with a `400`
+
+## Design notes
+
+- **Finding the signer:** AntTP only checks signatures if `x-signer-public-key` is sent (#351), so the default filter can't rely on a check that is already made. Decide between having the filter look up the declared signer itself when there are blocked contacts, which slows down requests for signed content, and only filtering requests that send `x-signer-public-key`, e.g. `declared` from chromium-anttp.
+- **`403`, not `404`:** a client that reads a list until an item isn't found, e.g. comments, must be able to skip a refused one.
+- **Not `x-signer-public-key`:** that header says whether to check the signature, and which signer is expected.
+- **Caching:** responses vary by the header and by the contacts. Use `Vary`, and make sure that browser caches don't show content after its signer is blocked, or keep a `403` after a block is removed.
+- **Time limits:** decide what to do when the identity can't be found in time. With `known`, don't return content that hasn't been checked.
+- **Two signers:** a site can have a signed zone and a signed file. Refuse it if either signer is blocked.
+- Send nothing before the check is done. Skip it if there are no contacts and the filter isn't `known`.
+- Support it over REST, gRPC and MCP.
+
+## What it doesn't do
+
+- It is a preference, not a security barrier. An app can ask for `all`, or read the raw chunks, and someone who is blocked can create a new identity.
+- An app can find out whether an identity is known or blocked, by comparing responses. In chromium-anttp all traffic goes through AntTP, so an app has no ordinary way to send that elsewhere, other than network writes, which #302 holds for approval. Other browsers may allow more. Document this.
+- Nicknames, notes and the list itself are never returned by the public API.
+
+## Notes
+
+- Depends on #360. Signed zones can be filtered first; signed files need #351.
+- Setting the default for each app is in #364.
+- Include tests, docs, the spec file for this issue, and bump the patch version.
+
+
+## Amendments
+
+- **Finding the signer:** `not-blocked` follows the document that the content says signed it back to the first document of its identity, without verifying anything, whether or not `x-signer-public-key` is sent. A false claim only hides the content of whoever makes it. Those documents never change, so each signer is looked up once. Nothing is looked up while nobody is blocked
+- `known` verifies the signature, the chain and the content, whether or not `x-signer-public-key` is sent
+- **Time limits:** given the identity of a signer can't be found, or not within 5 seconds, when content is requested with `not-blocked`, then it is returned. With `known` it is refused as `unresolved`, and so is a file that isn't hashed within `--signature-hash-timeout`. Hashing carries on, so that a later request can get it. A range request waits for the whole file to be hashed too
+- The default is fixed at `not-blocked`. #364 makes it changeable
+- The reason is in the `x-identity-filter-reason` header and the body: `blocked`, `unknown`, `unverified` or `unresolved`. A refusal is `no-store`
+- With `known`, every signer has to be known: that of the file, and those of the signed zones that led to it
+- Files signed by a key that has no identity are returned with `not-blocked`, and refused with `known` as `unknown`
+- **Caching:** signed content is sent with `Cache-Control: no-cache`, whichever filter is used, so browsers ask AntTP each time they use it. A `304` is only sent once the filter lets the content through. If AntTP doesn't know whether the content is signed, the `304` leaves out `Cache-Control`, so what the browser was told before stays. Signed content that a browser cached from an earlier version of AntTP may still be shown until its cache is cleared
+- It applies to hosts and files, archives and PNR zones, over REST, gRPC and MCP. Reading chunks, public data and pointers through the API, and `/resolve`, isn't filtered, even through a name in a signed zone. An identity document is not filtered by the identity it is of

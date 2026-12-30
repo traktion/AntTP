@@ -464,6 +464,7 @@ mod tests {
             ttl: 0,
             text: None,
             identity: None,
+            zone_signers: vec![],
         };
 
         let result = service.get_data(&req, &resolved_address).await;

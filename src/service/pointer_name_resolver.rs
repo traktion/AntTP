@@ -1,12 +1,14 @@
 use ant_core::data::{MlDsaSecretKey, PointerTargetKind, XorName};
 use log::{debug, error, warn};
 use std::collections::HashSet;
+use std::sync::Arc;
 #[double]
 use crate::client::ChunkCachingClient;
 #[double]
 use crate::client::PointerCachingClient;
-use crate::model::pnr::{PnrRecordContent, ZoneChunk};
+use crate::model::pnr::{PnrRecordContent, ZoneChunk, ZoneSignature};
 use crate::model::pnr_name::PnrName;
+use crate::service::identity_filter_service::ZoneSigner;
 use crate::service::{pointer_key_from_name, validate_immutable_address};
 use mockall::mock;
 use mockall_double::double;
@@ -29,19 +31,21 @@ pub enum ResolvedContent {
 pub struct ResolvedRecord {
     pub content: ResolvedContent,
     pub ttl: u64,
+    /// Who the zone says signed it, which isn't checked. `None` if it isn't signed.
+    pub signer: Option<ZoneSigner>,
 }
 
 impl ResolvedRecord {
     pub fn address(address: String, ttl: u64) -> Self {
-        Self { content: ResolvedContent::Address(address), ttl }
+        Self { content: ResolvedContent::Address(address), ttl, signer: None }
     }
 
     pub fn text(text: String, ttl: u64) -> Self {
-        Self { content: ResolvedContent::Text(text), ttl }
+        Self { content: ResolvedContent::Text(text), ttl, signer: None }
     }
 
     pub fn identity(address: String, ttl: u64) -> Self {
-        Self { content: ResolvedContent::Identity(address), ttl }
+        Self { content: ResolvedContent::Identity(address), ttl, signer: None }
     }
 }
 
@@ -92,7 +96,8 @@ impl PointerNameResolver {
         debug!("resolve: name={}, zone_name={}, sub_name={}, resolver_address={}", name, zone_name, sub_name, hex::encode(resolver_address));
 
         let chain = self.resolve_chain(resolver_address).await?;
-        let resolved_record = match self.resolve_map(&chain.zone_address, &sub_name).await {
+        let (record, signature) = self.resolve_map(&chain.zone_address, &sub_name).await;
+        let resolved_record = match record {
             Some(Ok(resolved_record)) => {
                 // use resolved record TTL to update TTLs for cache
                 for pointer_address in &chain.pointer_addresses {
@@ -118,7 +123,8 @@ impl PointerNameResolver {
             warn!("Ignoring ID record of [{}]: ID records are only allowed in immutable PNR zones", name);
             return None;
         }
-        Some(resolved_record)
+        let signer = signature.map(|signature| ZoneSigner { signature: Arc::new(signature), resolver_address: hex::encode(resolver_address) });
+        Some(ResolvedRecord { signer, ..resolved_record })
     }
 
     /// Follows the pointer chain from the public resolver pointer to the zone chunk.
@@ -161,13 +167,13 @@ impl PointerNameResolver {
 
     /// The record of the sub-name, or why it can't be used. `None` if there is no such record or zone.
     /// A chunk that can't be fetched may be a zone, so its address must not be taken for the content.
-    async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> Option<Result<ResolvedRecord, &'static str>> {
+    /// The signature of the zone is given too, without checking it.
+    async fn resolve_map(&self, zone_address: &XorName, sub_name: &String) -> (Option<Result<ResolvedRecord, &'static str>>, Option<ZoneSignature>) {
         match self.chunk_caching_client.chunk_get_internal(zone_address).await {
-            // a signed zone is read the same way, without checking its signature
             Ok(chunk) => match ZoneChunk::parse(&chunk.content) {
                 Ok(pnr_zone) => {
                     debug!("deserialized {} PNR records", pnr_zone.records.len());
-                    match pnr_zone.records.get(sub_name) {
+                    let record = match pnr_zone.records.get(sub_name) {
                         Some(pnr_record) => {
                             debug!("found PNR record for sub_name: '{}'", sub_name);
                             Some(pnr_record.content().map(|content| match content {
@@ -180,16 +186,17 @@ impl PointerNameResolver {
                             debug!("no PNR record found for sub_name: '{}'", sub_name);
                             None
                         }
-                    }
+                    };
+                    (record, pnr_zone.signature)
                 }
                 Err(e) => {
                     warn!("failed to deserialize chunk as PNR records: {}", e);
-                    None
+                    (None, None)
                 }
             },
             Err(e) => {
                 warn!("failed to get chunk content: {:?}", e);
-                Some(Err("its zone can't be fetched"))
+                (Some(Err("its zone can't be fetched")), None)
             }
         }
     }

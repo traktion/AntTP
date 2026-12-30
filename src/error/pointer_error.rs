@@ -94,8 +94,11 @@ impl actix_web::ResponseError for PointerError {
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code())
-            .insert_header(ContentType::json())
-            .json(self)
+        let mut builder = HttpResponse::build(self.status_code());
+        builder.insert_header(ContentType::json());
+        if let PointerError::GetError(e) = self {
+            e.add_headers(&mut builder);
+        }
+        builder.json(self)
     }
 }

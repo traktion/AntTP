@@ -73,6 +73,7 @@ use crate::service::pointer_name_resolver::PointerNameResolver;
 use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
+use crate::service::identity_filter_service::IdentityFilterService;
 use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
@@ -378,6 +379,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
     let public_data_service_data = Data::new(PublicDataService::new(public_data_caching_client.clone(), resolver_service_data.get_ref().clone()));
     let crypto_service_data = Data::new(CryptoService::new(ant_tp_config.clone()));
     let identity_service_data = Data::new(IdentityService::new(chunk_caching_client.clone(), pointer_service_data.clone(), crypto_service_data.get_ref().clone(), ant_tp_config.clone()));
+    let identity_filter_service_data = Data::new(IdentityFilterService::new(contacts.clone(), identity_service_data.clone(), Duration::from_secs(ant_tp_config.signature_hash_timeout)));
     let admin_services = AdminServices { permission_service, contact_service: ContactService::new(contacts, identity_service_data.get_ref().clone()) };
     let archive_service_data = Data::new(ArchiveService::new(
         public_data_service_data.get_ref().clone(),
@@ -385,10 +387,11 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
         file_service.clone(),
         resolver_service_data.get_ref().clone(),
         identity_service_data.clone(),
+        identity_filter_service_data.clone(),
         ant_tp_config.clone()
     ));
     let content_hash_service_data = Data::new(ContentHashService::from_file_service(hybrid_cache_data.clone(), file_service.clone()));
-    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone()));
+    let pnr_service_data = Data::new(PnrService::new(chunk_caching_client.clone(), pointer_service_data.clone(), identity_service_data.clone(), identity_filter_service_data.clone()));
 
     // MCP
     let mcp_tool = McpTool::new(
@@ -518,6 +521,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
             .app_data(pointer_service_data.clone())
             .app_data(crypto_service_data.clone())
             .app_data(identity_service_data.clone())
+            .app_data(identity_filter_service_data.clone())
             .app_data(content_hash_service_data.clone())
             .app_data(archive_service_data.clone())
             .app_data(public_data_service_data.clone())

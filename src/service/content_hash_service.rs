@@ -48,6 +48,15 @@ impl ArchiveFile {
     }
 }
 
+/// SHA3-256 of content that is already in memory.
+pub fn content_hash(content: &[u8]) -> [u8; 32] {
+    let mut sha3 = Sha3::v256();
+    sha3.update(content);
+    let mut hash = [0u8; 32];
+    sha3.finalize(&mut hash);
+    hash
+}
+
 /// Hashes the content of files in archives, so that it can be checked against their `xorname`.
 ///
 /// Requests for the same file share one hashing task, which stops once no request is waiting for it.

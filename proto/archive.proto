@@ -40,11 +40,17 @@ message GetArchiveRequest {
   string address = 1;
   optional string path = 2;
   optional string store_type = 3; // disk or network (default: network). memory is deprecated, and is the same as disk
+  // Signed content to return: known (only that of your contacts marked as known, and your own),
+  // not-blocked (default) or all. Anything else is PERMISSION_DENIED.
+  optional string identity_filter = 4;
 }
 
 message ListArchiveRequest {
   string address = 1;
   optional string path = 2;
+  // Signed content to return: known (only that of your contacts marked as known, and your own),
+  // not-blocked (default) or all. Anything else is PERMISSION_DENIED.
+  optional string identity_filter = 3;
 }
 
 message ListArchiveResponse {

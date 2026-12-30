@@ -167,7 +167,7 @@ The version of a zone is not signed: it is the counter of the pointer that leads
 
 To verify that a zone is from a signer you expect, send them in `x-signer-public-key` instead: a public key, which must be the key that signed the zone, or the address of an identity document, which matches a zone signed by any document of the same identity. The zone is not verified if it was signed by anyone else, and is `pending` if a failed lookup means that can't be told yet. `x-store-type: disk` only looks up the pointers of the signer's identity in the local cache. Use `signer_public_key` and `store_type` in gRPC and MCP requests.
 
-Hosts are resolved from signed zones as from any other, without checking the signature: whether to refuse a host whose zone isn't verified is left for later.
+Hosts are resolved from signed zones as from any other, without checking the signature: whether to refuse a host whose zone isn't verified is left for later. A zone whose signer you have blocked is refused, and so is what it leads to (see [Identity Filter](../rest.md#identity-filter)).
 
 ### What a signature doesn't prove
 

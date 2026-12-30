@@ -28,7 +28,7 @@ use crate::config::app_config::AppConfig;
 use crate::controller::StoreType;
 use crate::error::archive_error::ArchiveError;
 use crate::error::identity_error::IdentityError;
-use crate::error::UpdateError;
+use crate::error::{GetError, UpdateError};
 use crate::model::archive::{Archive, DataAddressOffset, FileSigner, KeptSignature};
 use crate::model::path_detail::PathDetail;
 use crate::service::archive_helper::{ArchiveHelper, ArchiveInfo};
@@ -40,6 +40,8 @@ use crate::service::public_data_service::PublicDataService;
 use crate::service::resolver_service::ResolverService;
 use crate::service::resolver_service::ResolvedAddress;
 use crate::service::chunk_service::Chunk;
+use crate::service::content_hash_service::content_hash;
+use crate::service::identity_filter_service::{DataSigner, IdentityFilter, IdentityFilterService, Refusal};
 use crate::service::identity_service::IdentityService;
 
 #[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
@@ -106,25 +108,32 @@ pub struct ArchiveService {
     file_service: FileService,
     resolver_service: ResolverService,
     identity_service: Data<IdentityService>,
+    identity_filter_service: Data<IdentityFilterService>,
     ant_tp_config: AntTpConfig,
     // Per-address async mutexes to serialize updates to the same archive address
     address_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
 }
 
 impl ArchiveService {
-    pub fn new(public_data_service: PublicDataService, archive_caching_client: ArchiveCachingClient, file_service: FileService, resolver_service: ResolverService, identity_service: Data<IdentityService>, ant_tp_config: AntTpConfig) -> Self {
-        ArchiveService { public_data_service, archive_caching_client, file_service, resolver_service, identity_service, ant_tp_config, address_locks: Arc::new(TokioMutex::new(HashMap::new())) }
+    pub fn new(public_data_service: PublicDataService, archive_caching_client: ArchiveCachingClient, file_service: FileService, resolver_service: ResolverService, identity_service: Data<IdentityService>,
+               identity_filter_service: Data<IdentityFilterService>, ant_tp_config: AntTpConfig) -> Self {
+        ArchiveService { public_data_service, archive_caching_client, file_service, resolver_service, identity_service, identity_filter_service, ant_tp_config, address_locks: Arc::new(TokioMutex::new(HashMap::new())) }
     }
 
     /// Gets a file (content base64 encoded) or a directory listing (items) from an archive.
-    pub async fn get_archive(&self, address: String, path: Option<String>) -> Result<ArchiveResponse, ArchiveError> {
-        let res = self.get_archive_binary(address, path).await?;
+    pub async fn get_archive(&self, address: String, path: Option<String>, identity_filter: IdentityFilter, store_type: StoreType) -> Result<ArchiveResponse, ArchiveError> {
+        let res = self.get_archive_binary(address, path, identity_filter, store_type).await?;
         Ok(ArchiveResponse::new(res.items, BASE64_STANDARD.encode(res.content), res.address))
     }
 
-    /// Gets a file (raw content) or a directory listing (items) from an archive.
-    pub async fn get_archive_binary(&self, address: String, path: Option<String>) -> Result<ArchiveRaw, ArchiveError> {
-        let resolved_address = self.resolver_service.resolve_name(&address).await.unwrap_or(address);
+    /// Gets a file (raw content) or a directory listing (items) from an archive. It is refused unless
+    /// the filter lets the signer of the file through, and that of the zone of a name. `store_type`
+    /// is how the identities of signers are looked up.
+    pub async fn get_archive_binary(&self, address: String, path: Option<String>, identity_filter: IdentityFilter, store_type: StoreType) -> Result<ArchiveRaw, ArchiveError> {
+        let (resolved_address, zone_signer) = self.resolver_service.resolve_name_with_signer(&address).await.unwrap_or((address, None));
+        if let Some(zone_signer) = &zone_signer {
+            self.identity_filter_service.check_zone(identity_filter, zone_signer, store_type.clone()).await?;
+        }
         let data_address = XorName::from_hex(resolved_address)?;
         let archive = self.archive_caching_client.archive_get(data_address).await?;
         let path = path.unwrap_or_default();
@@ -132,7 +141,18 @@ impl ArchiveService {
         match archive.find_file(&path) {
             Some(data_address_offset) => {
                 debug!("download file from archive at [{}]", path);
+                if let Some(signature) = &data_address_offset.signature {
+                    let signer = DataSigner {
+                        document: data_address_offset.signer_document.clone(), signature: signature.clone(),
+                        signed_address: data_address_offset.content_address.map(hex::encode),
+                    };
+                    self.identity_filter_service.check_data(identity_filter, &signer, store_type).await?;
+                }
                 let bytes = self.file_service.download_data_bytes(data_address_offset.data_address, data_address_offset.offset, data_address_offset.size).await?;
+                if identity_filter == IdentityFilter::Known && data_address_offset.signature.is_some()
+                    && data_address_offset.content_address != Some(content_hash(&bytes)) {
+                    return Err(GetError::IdentityRefused(Refusal::Unverified).into());
+                }
                 Ok(ArchiveRaw::new(vec![], bytes.into(), data_address.encode_hex()))
             }
             None => {
@@ -501,6 +521,7 @@ mod tests {
     fn resolver() -> MockResolverService {
         let mut resolver_service = MockResolverService::default();
         resolver_service.expect_resolve_name().returning(|address| Some(address.clone()));
+        resolver_service.expect_resolve_name_with_signer().returning(|address| Some((address.clone(), None)));
         resolver_service
     }
 
@@ -522,7 +543,7 @@ mod tests {
     }
 
     fn service(public_data_service: MockPublicDataService, archive_caching_client: MockArchiveCachingClient, file_service: MockFileService) -> ArchiveService {
-        ArchiveService::new(public_data_service, archive_caching_client, file_service, resolver(), identity_service(), config())
+        ArchiveService::new(public_data_service, archive_caching_client, file_service, resolver(), identity_service(), Data::new(IdentityFilterService::without_contacts(identity_service())), config())
     }
 
     fn tar_of(files: &[(&str, &[u8])]) -> Bytes {
@@ -614,7 +635,7 @@ mod tests {
     async fn test_get_archive_directory_listing() {
         let service = service(MockPublicDataService::default(), archive_client("file1.txt 512 11\n"), MockFileService::default());
 
-        let result = service.get_archive(XorName::default().encode_hex(), None).await.unwrap();
+        let result = service.get_archive(XorName::default().encode_hex(), None, IdentityFilter::default(), StoreType::Disk).await.unwrap();
 
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].display, "file1.txt");
@@ -629,7 +650,7 @@ mod tests {
             .returning(|_, _, _| Ok(bytes::BytesMut::from(b"content1".as_slice())));
         let service = service(MockPublicDataService::default(), archive_client("file1.txt 512 8\n"), file_service);
 
-        let result = service.get_archive(XorName::default().encode_hex(), Some("file1.txt".to_string())).await.unwrap();
+        let result = service.get_archive(XorName::default().encode_hex(), Some("file1.txt".to_string()), IdentityFilter::default(), StoreType::Disk).await.unwrap();
 
         assert!(result.items.is_empty());
         assert_eq!(BASE64_STANDARD.decode(result.content).unwrap(), b"content1");

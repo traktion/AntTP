@@ -18,10 +18,12 @@ pub mod crypto_handler;
 #[cfg(not(grpc_disabled))]
 pub mod identity_handler;
 
-/// A write refused for lack of room in the queue, or else an internal error.
+/// Content refused by the identity filter, a write refused for lack of room in the queue, or else an
+/// internal error.
 #[cfg(not(grpc_disabled))]
 fn status_of(error: &(impl actix_web::ResponseError + std::fmt::Display)) -> tonic::Status {
     match error.status_code().as_u16() {
+        403 => tonic::Status::permission_denied(error.to_string()),
         413 => tonic::Status::resource_exhausted(error.to_string()),
         503 => tonic::Status::unavailable(error.to_string()),
         _ => tonic::Status::internal(error.to_string()),

@@ -34,6 +34,9 @@ Write responses carry `command_ids`, the IDs of the commands queued to send the 
 
 `IdentityService` (`proto/identity.proto`) provides `CreateIdentity`, `RotateIdentity`, `ResolveIdentity` and `GetAppIdentity`, as in [Identity Documents](data_types/identity.md).
 
+### Identity Filter
+`GetArchive`, `ListArchive`, `GetPnr` and `GetPnrRecord` take an optional `identity_filter`: `known`, `not-blocked` (the default) or `all`. Signed content that it leaves out is refused with `PERMISSION_DENIED` (see [Identity Filter](rest.md#identity-filter)).
+
 ### Disabling gRPC
 If you do not require gRPC functionality, it can be disabled using the `--grpc-disabled` flag when starting AntTP.
 

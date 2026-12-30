@@ -1,13 +1,14 @@
 #![cfg_attr(test, warn(unused_imports, unused_variables, dead_code))]
 use crate::client::command::Command;
 use actix_http::StatusCode;
-use actix_web::http::header::ContentType;
-use actix_web::{error, HttpResponse};
+use actix_web::http::header::{CacheControl, CacheDirective, ContentType};
+use actix_web::{error, HttpResponse, HttpResponseBuilder};
 use hex::FromHexError;
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use thiserror::Error;
+use crate::service::identity_filter_service::{Refusal, REFUSED_HEADER};
 use tokio::sync::mpsc::error::SendError;
 
 pub mod chunk_error;
@@ -149,6 +150,26 @@ pub enum GetError {
     NetworkOffline(String),
     #[error("archive index can't be read: {0}")]
     ArchiveIndexUnreadable(String),
+    /// There is no data at the address, as opposed to data that isn't an archive
+    #[error("data not found: {0}")]
+    DataNotFound(String),
+    /// By the identity filter of the request, so not an error of AntTP or the network
+    #[error("refused by the identity filter: {0}")]
+    IdentityRefused(Refusal),
+    #[error("invalid identity filter: {0}")]
+    InvalidIdentityFilter(String),
+}
+
+impl GetError {
+    /// Says why content was refused in a header, and that the refusal must not be cached, as the user
+    /// may stop blocking the signer.
+    pub(crate) fn add_headers(&self, builder: &mut HttpResponseBuilder) {
+        if let GetError::IdentityRefused(refusal) = self {
+            builder
+                .insert_header((REFUSED_HEADER, refusal.as_str()))
+                .insert_header(CacheControl(vec![CacheDirective::NoStore]));
+        }
+    }
 }
 
 impl error::ResponseError for GetError {
@@ -165,13 +186,17 @@ impl error::ResponseError for GetError {
             GetError::AccessNotAllowed(_) => StatusCode::FORBIDDEN,
             GetError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             GetError::ArchiveIndexUnreadable(_) => StatusCode::BAD_GATEWAY,
+            GetError::DataNotFound(_) => StatusCode::NOT_FOUND,
+            GetError::IdentityRefused(_) => StatusCode::FORBIDDEN,
+            GetError::InvalidIdentityFilter(_) => StatusCode::BAD_REQUEST,
         }
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code())
-            .insert_header(ContentType::json())
-            .json(self)
+        let mut builder = HttpResponse::build(self.status_code());
+        builder.insert_header(ContentType::json());
+        self.add_headers(&mut builder);
+        builder.json(self)
     }
 }
 
@@ -181,12 +206,12 @@ impl From<SendError<Box<dyn Command>>> for GetError {
     }
 }
 
-/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index is
-/// kept, so that it isn't taken for a missing one, and anything else is not found.
+/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index,
+/// or no data at all, is kept, so that it isn't taken for a missing index. Anything else is not found.
 impl From<foyer::Error> for GetError {
     fn from(value: foyer::Error) -> Self {
         match value.downcast_ref::<GetError>() {
-            Some(unreadable @ GetError::ArchiveIndexUnreadable(_)) => unreadable.clone(),
+            Some(unread @ (GetError::ArchiveIndexUnreadable(_) | GetError::DataNotFound(_))) => unread.clone(),
             _ => Self::RecordNotFound(value.to_string()),
         }
     }

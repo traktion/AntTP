@@ -1,5 +1,6 @@
 use tonic::{Request, Response, Status};
 use actix_web::web::Data;
+use crate::service::identity_filter_service::IdentityFilter;
 use crate::service::pnr_service::PnrService;
 use crate::controller::{DataSeed, StoreType};
 use crate::error::pointer_error::PointerError;
@@ -174,7 +175,8 @@ impl PnrServiceTrait for PnrHandler {
         let req = request.into_inner();
         let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
         let store_type = StoreType::from(req.store_type.unwrap_or_default());
-        let result = self.pnr_service.get_pnr(req.name, data_seed, store_type, req.signer_public_key).await?;
+        let identity_filter = IdentityFilter::parse(req.identity_filter.as_deref()).map_err(PointerError::from)?;
+        let result = self.pnr_service.get_pnr(req.name, data_seed, store_type, req.signer_public_key, identity_filter).await?;
 
         Ok(Response::new(PnrResponse {
             pnr_zone: Some(PnrZone::from(result)),
@@ -209,7 +211,8 @@ impl PnrServiceTrait for PnrHandler {
         let req = request.into_inner();
         let data_seed = DataSeed::for_pnr(req.data_seed).map_err(PointerError::from)?;
         let store_type = StoreType::from(req.store_type.unwrap_or_default());
-        let result = self.pnr_service.get_pnr_record(req.name, req.record, data_seed, store_type, req.signer_public_key).await?;
+        let identity_filter = IdentityFilter::parse(req.identity_filter.as_deref()).map_err(PointerError::from)?;
+        let result = self.pnr_service.get_pnr_record(req.name, req.record, data_seed, store_type, req.signer_public_key, identity_filter).await?;
 
         Ok(Response::new(PnrRecordResponse {
             pnr_record: Some(PnrRecord::from(result.record)),
@@ -309,6 +312,7 @@ mod tests {
             name: "mysite".to_string(),
             data_seed: None,
             signer_public_key: None,
+            identity_filter: None,
             store_type: None,
         };
         assert_eq!(req.name, "mysite");

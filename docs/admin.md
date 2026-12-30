@@ -55,7 +55,7 @@ A change applies to the app's next request. Errors are returned as `{ "error": "
 
 A valid signature shows which [identity](data_types/identity.md) signed some data, not who they are: anyone can claim any nickname. Once you have checked whose an identity is, e.g. in person, add it as a contact, so that your browser can tell you when data was signed by them, or by someone else using their name. You can also block an identity.
 
-A contact is only a note for yourself. It doesn't let an identity, or any app, do anything.
+Signed content of an identity you have blocked is left out of every site and app, unless they ask for it. They can also ask for only that of identities you know (see [Identity Filter](rest.md#identity-filter)). Otherwise, a contact is only a note for yourself. It doesn't let an identity, or any app, do anything.
 
 | Call | What it does |
 |---|---|

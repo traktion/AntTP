@@ -51,6 +51,9 @@ impl actix_web::ResponseError for ChunkError {
                 .insert_header(ContentRange(ContentRangeSpec::Bytes { range: None, instance_length: Some(*content_length) }))
                 .insert_header((header::ACCEPT_RANGES, "bytes"));
         }
+        if let ChunkError::GetError(e) = self {
+            e.add_headers(&mut builder);
+        }
         builder.json(self)
     }
 }

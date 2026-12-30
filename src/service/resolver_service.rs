@@ -126,8 +126,9 @@ mock! {
 impl ResolverService {
     /// Resolves a host and path to what they lead to, or `None` if there is nothing there.
     ///
-    /// Fails with `GetError::ArchiveIndexUnreadable` for a tar whose end can't be read, which must not be
-    /// served as a plain file: it may be an archive, and its download would be cut short.
+    /// Fails with `GetError::ArchiveIndexUnreadable` for data that can't be read enough to know whether it is
+    /// an archive, or `GetError::DataNotFound` if there is none. It must not be taken for a plain file: its
+    /// download could be cut short, and the signer of what the client has cached would be missed.
     pub async fn resolve(&self,
                          hostname: &str,
                          path: &str,
@@ -193,7 +194,7 @@ impl ResolverService {
                         debug!("Found archive at [{}]", archive_directory_xor_name_hex);
                         Ok(Some(ResolvedAddress::new(true, Some(archive), archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))
                     }
-                    Err(ArchiveError::GetError(err @ GetError::ArchiveIndexUnreadable(_))) => Err(err),
+                    Err(ArchiveError::GetError(err @ (GetError::ArchiveIndexUnreadable(_) | GetError::DataNotFound(_)))) => Err(err),
                     Err(_) => {
                         info!("Found XOR address at [{}]", archive_directory_xor_name_hex);
                         Ok(Some(ResolvedAddress::new(true, None, archive_directory_xor_name, archive_file_path.clone(), is_resolved_from_mutable, is_modified, is_allowed, ttl)))

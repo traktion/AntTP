@@ -114,7 +114,7 @@ impl StreamingClient {
                 let chunk_streamer = ChunkStreamer::new(addr_hex.clone(), data_map_chunk.content, self.chunk_caching_client.clone(), self.ant_tp_config.download_threads);
                 Ok(chunk_streamer.get_chunk_ranges().await?)
             },
-            Ok(None) => Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get data map chunk for data address: {}", addr_hex)))),
+            Ok(None) => Err(GetError::RecordNotFound(format!("failed to get data map chunk for data address: {}", addr_hex)).into()),
             Err(e) => Err(ChunkError::GetStreamError(GetStreamError::BadReceiver(format!("failed to get_chunk for data address: {}", e)))),
         }
     }

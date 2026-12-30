@@ -85,3 +85,8 @@ Then it is refused with a `400`
 - Files signed by a key that has no identity are returned with `not-blocked`, and refused with `known` as `unknown`
 - **Caching:** signed content is sent with `Cache-Control: no-cache`, whichever filter is used, so browsers ask AntTP each time they use it. A `304` is only sent once the filter lets the content through. If AntTP doesn't know whether the content is signed, the `304` leaves out `Cache-Control`, so what the browser was told before stays. Signed content that a browser cached from an earlier version of AntTP may still be shown until its cache is cleared
 - It applies to hosts and files, archives and PNR zones, over REST, gRPC and MCP. Reading chunks, public data and pointers through the API, and `/resolve`, isn't filtered, even through a name in a signed zone. An identity document is not filtered by the identity it is of
+- Requests for the same signer share a lookup. Once one has waited 5 seconds for it, later ones don't, and it is tried again after a minute. A failed lookup never replaces a signer that was found
+- With `known`, every signer and the hashing share one time limit, counted from when the request arrived. Reading a file through the archive API downloads it after that
+- `Vary` also has `x-data-signature` and `x-signer-public-key`, as the signature of data on its own is in the request
+- Given data can't be read enough to know whether it is an archive, when it is requested, then an error is returned (`502`, or `404` if there is no data). It was taken for unsigned data before, so a browser could be told to keep showing a blocked file
+- An empty file in an archive is returned as empty, by the site and the archive API. The rest of the archive was returned before

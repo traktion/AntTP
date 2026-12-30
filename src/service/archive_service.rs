@@ -18,6 +18,7 @@ use uuid::Uuid;
 use tar::Builder;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use bytes::BytesMut;
 use hex::{FromHex, ToHex};
 use mockall_double::double;
 use tokio::sync::Mutex as TokioMutex;
@@ -130,9 +131,10 @@ impl ArchiveService {
     /// the filter lets the signer of the file through, and that of the zone of a name. `store_type`
     /// is how the identities of signers are looked up.
     pub async fn get_archive_binary(&self, address: String, path: Option<String>, identity_filter: IdentityFilter, store_type: StoreType) -> Result<ArchiveRaw, ArchiveError> {
+        let deadline = self.identity_filter_service.deadline();
         let (resolved_address, zone_signer) = self.resolver_service.resolve_name_with_signer(&address).await.unwrap_or((address, None));
         if let Some(zone_signer) = &zone_signer {
-            self.identity_filter_service.check_zone(identity_filter, zone_signer, store_type.clone()).await?;
+            self.identity_filter_service.check_zone(identity_filter, zone_signer, store_type.clone(), deadline).await?;
         }
         let data_address = XorName::from_hex(resolved_address)?;
         let archive = self.archive_caching_client.archive_get(data_address).await?;
@@ -146,9 +148,14 @@ impl ArchiveService {
                         document: data_address_offset.signer_document.clone(), signature: signature.clone(),
                         signed_address: data_address_offset.content_address.map(hex::encode),
                     };
-                    self.identity_filter_service.check_data(identity_filter, &signer, store_type).await?;
+                    self.identity_filter_service.check_data(identity_filter, &signer, store_type, deadline).await?;
                 }
-                let bytes = self.file_service.download_data_bytes(data_address_offset.data_address, data_address_offset.offset, data_address_offset.size).await?;
+                // a size of 0 would be taken as the size of all the data, so an empty file is not downloaded
+                let bytes = if data_address_offset.size > 0 {
+                    self.file_service.download_data_bytes(data_address_offset.data_address, data_address_offset.offset, data_address_offset.size).await?
+                } else {
+                    BytesMut::new()
+                };
                 if identity_filter == IdentityFilter::Known && data_address_offset.signature.is_some()
                     && data_address_offset.content_address != Some(content_hash(&bytes)) {
                     return Err(GetError::IdentityRefused(Refusal::Unverified).into());

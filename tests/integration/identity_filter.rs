@@ -54,8 +54,11 @@ async fn blocked_signer_is_left_out_everywhere() {
     // a browser must ask again each time, or it would still show the file once its signer is blocked
     let response = send(api.get(&file), 200).await;
     assert_eq!(header(&response, "cache-control"), "no-cache");
+    // the signature may be in the request, so a copy cached without it must not be used
     let vary = response.headers().get_all("vary").iter().map(|value| value.to_str().unwrap()).collect::<Vec<_>>().join(", ");
-    assert!(vary.to_ascii_lowercase().contains(FILTER), "{}", vary);
+    for name in [FILTER, "x-data-signature", "x-signer-public-key"] {
+        assert!(vary.to_ascii_lowercase().contains(name), "{}", vary);
+    }
     let unmodified = send(api.get(&file).header("if-none-match", &etag), 304).await;
     assert_eq!(header(&unmodified, "cache-control"), "", "it isn't known to be signed, so what the browser was told before stays");
 
@@ -72,6 +75,11 @@ async fn blocked_signer_is_left_out_everywhere() {
     for filter in ["known", "not-blocked", "all"] {
         assert!(header(&send(api.get(&unsigned).header(FILTER, filter), 200).await, "cache-control").contains("max-age"));
     }
+
+    // an archive that can't be read may be signed, so the browser isn't told to keep what it has
+    let unreadable = "ab".repeat(32);
+    let response = api.get(&format!("/{}/data.txt", unreadable)).header("if-none-match", format!("\"{}\"", unreadable)).send().await.unwrap();
+    assert!([404, 502].contains(&response.status().as_u16()), "{}", response.status());
 
     let mcp = mcp_client(&server).await;
     for (tool, arguments) in [("get_archive", json!({ "address": archive, "path": "data.txt" })), ("get_pnr_zone", json!({ "name": name, "store_type": "disk" }))] {
@@ -175,4 +183,19 @@ async fn block_covers_keys_the_identity_is_rotated_to() {
     send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": unique_name("next-seed") })), 200).await;
     let archive = create_archive(&api, &[("data.txt", "signed after the rotation")]).await;
     refused(api.get(&format!("/{}/data.txt", archive)), "blocked").await;
+}
+
+#[tokio::test]
+async fn empty_signed_file_is_empty() {
+    let server = server_with_own_key("filter-empty");
+    let api = Api::new(&server, "disk");
+    create_identity(&api).await;
+    let archive = create_archive(&api, &[("empty.txt", ""), ("data.txt", "not empty")]).await;
+    for filter in ["known", "all"] {
+        let file = send(api.get(&format!("/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
+        assert_eq!((header(&file, "content-length"), header(&file, "content-type")), ("0", "text/plain"));
+        assert_eq!(file.text().await.unwrap(), "");
+        let read = send_json(api.get(&format!("http://v1.rest.api/archive/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
+        assert_eq!(str_field(&read, "content"), "");
+    }
 }

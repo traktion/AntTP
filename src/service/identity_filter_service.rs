@@ -9,11 +9,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use actix_web::HttpRequest;
 use actix_web::web::Data;
 use log::{debug, info};
 use serde::Serialize;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use crate::admin::contact::{Contacts, ContactState};
 use crate::controller::StoreType;
 use crate::error::GetError;
@@ -27,10 +29,10 @@ pub const IDENTITY_FILTER_HEADER: &str = "x-identity-filter";
 /// Response header saying why content was refused, as a `HEAD` has no body to say it in.
 pub const REFUSED_HEADER: &str = "x-identity-filter-reason";
 
-/// Longest that `not-blocked` waits to find a signer that it doesn't remember. The lookup carries on.
+/// Longest that requests wait for the lookup of a signer, from when it started. It carries on after that.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a signer that can't be found isn't looked up again for.
-const NOT_FOUND_TTL: Duration = Duration::from_secs(60);
+/// How long a signer that can't be found, or not yet, isn't looked up again for.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_REMEMBERED: usize = 10_000;
 
 /// Which signed content to return. Content that isn't signed is always returned.
@@ -112,14 +114,23 @@ pub struct DataSigner {
     pub signed_address: Option<String>,
 }
 
-/// The first document of the identity of a document, or `None` with when it was not found.
-type FirstDocuments = Arc<Mutex<HashMap<String, Result<String, Instant>>>>;
+/// The first document of the identity of a document.
+#[derive(Clone)]
+enum FirstDocument {
+    Found(String),
+    /// Since when
+    NotFound(Instant),
+    /// Being looked up since then. The receiver is given it if it is found, and closed if it isn't
+    Pending(Instant, watch::Receiver<Option<String>>),
+}
+
+type FirstDocuments = Arc<Mutex<HashMap<String, FirstDocument>>>;
 
 #[derive(Clone)]
 pub struct IdentityFilterService {
     contacts: Arc<Contacts>,
     identity_service: Data<IdentityService>,
-    /// Longest that `known` takes to verify a signature
+    /// Longest that a request takes to verify signatures, with `known`
     verify_timeout: Duration,
     first_documents: FirstDocuments,
 }
@@ -146,10 +157,16 @@ impl IdentityFilterService {
         }
     }
 
+    /// When a request that arrived now has to be done verifying signatures. Every check of a request
+    /// shares it, so that several signers don't take several times as long.
+    pub fn deadline(&self) -> Instant {
+        Instant::now() + self.verify_timeout
+    }
+
     /// Refuses what a signed zone holds, or leads to, unless the filter lets its signer through.
-    pub async fn check_zone(&self, filter: IdentityFilter, zone: &ZoneSigner, store_type: StoreType) -> Result<(), GetError> {
+    pub async fn check_zone(&self, filter: IdentityFilter, zone: &ZoneSigner, store_type: StoreType, deadline: Instant) -> Result<(), GetError> {
         let document = zone.signature.signer.as_str();
-        self.check(filter, Some(document), store_type.clone(), async {
+        self.check(filter, Some(document), store_type.clone(), deadline, async {
             if !zone.signature.resolver_address.eq_ignore_ascii_case(&zone.resolver_address) {
                 return Err(Refusal::Unverified);
             }
@@ -161,8 +178,8 @@ impl IdentityFilterService {
 
     /// Refuses signed data unless the filter lets its signer through. For a file in an archive,
     /// whether its content is what was signed has to be checked as well, with `known`.
-    pub async fn check_data(&self, filter: IdentityFilter, signer: &DataSigner, store_type: StoreType) -> Result<(), GetError> {
-        self.check(filter, signer.document.as_deref(), store_type.clone(), async {
+    pub async fn check_data(&self, filter: IdentityFilter, signer: &DataSigner, store_type: StoreType, deadline: Instant) -> Result<(), GetError> {
+        self.check(filter, signer.document.as_deref(), store_type.clone(), deadline, async {
             let Some(document) = &signer.document else { return Err(Refusal::Unknown) };
             let Some(signed_address) = &signer.signed_address else { return Err(Refusal::Unverified) };
             let checked = self.identity_service.verify_declared(document, None, &signer.signature, signed_address, store_type).await;
@@ -170,27 +187,29 @@ impl IdentityFilterService {
         }).await
     }
 
-    /// `verified_identity` verifies the signature, and gives the identity that made it.
-    async fn check(&self, filter: IdentityFilter, document: Option<&str>, store_type: StoreType,
+    /// `verified_identity` verifies the signature, and gives the identity that made it. Only `known` is
+    /// refused at the deadline.
+    async fn check(&self, filter: IdentityFilter, document: Option<&str>, store_type: StoreType, deadline: Instant,
                    verified_identity: impl Future<Output = Result<String, Refusal>>) -> Result<(), GetError> {
         if !self.is_filtering(filter) {
             return Ok(());
         }
-        let refusal = if let Some(document) = document && self.contacts.has_blocked() && self.is_blocked(document).await {
-            Some(Refusal::Blocked)
-        } else if filter == IdentityFilter::Known {
-            let known = async { self.check_known(&verified_identity.await?, store_type).await };
-            tokio::time::timeout(self.verify_timeout, known).await.unwrap_or(Err(Refusal::Unresolved)).err()
-        } else {
-            None
-        };
-        match refusal {
-            Some(refusal) => {
-                info!("Refused content signed by [{}]: {}", document.unwrap_or("a key without an identity"), refusal);
-                Err(GetError::IdentityRefused(refusal))
+        let is_known = filter == IdentityFilter::Known;
+        let checked = async {
+            if let Some(document) = document && self.contacts.has_blocked() && self.is_blocked(document).await {
+                return Err(Refusal::Blocked);
             }
-            None => Ok(()),
-        }
+            if is_known { self.check_known(&verified_identity.await?, store_type).await } else { Ok(()) }
+        };
+        let checked = if is_known {
+            tokio::time::timeout_at(deadline, checked).await.unwrap_or(Err(Refusal::Unresolved))
+        } else {
+            checked.await
+        };
+        checked.map_err(|refusal| {
+            info!("Refused content signed by [{}]: {}", document.unwrap_or("a key without an identity"), refusal);
+            GetError::IdentityRefused(refusal)
+        })
     }
 
     async fn check_known(&self, identity: &str, store_type: StoreType) -> Result<(), Refusal> {
@@ -214,31 +233,52 @@ impl IdentityFilterService {
         is_blocked(&document) || self.first_document(document).await.is_some_and(|identity| is_blocked(&identity))
     }
 
+    /// Requests for the same document share a lookup.
     async fn first_document(&self, document: String) -> Option<String> {
-        match self.first_documents.lock().unwrap().get(&document) {
-            Some(Ok(first)) => return Some(first.clone()),
-            Some(Err(not_found)) if not_found.elapsed() < NOT_FOUND_TTL => return None,
-            _ => {}
-        }
-        let (identity_service, first_documents) = (self.identity_service.clone(), self.first_documents.clone());
-        // of its own, so that it is remembered even if this request doesn't wait for it
-        let lookup = tokio::spawn(async move {
-            let first = identity_service.find_first_document(&document).await;
-            let mut remembered = first_documents.lock().unwrap();
-            if remembered.len() >= MAX_REMEMBERED {
-                remembered.clear();
+        let (started, mut found) = {
+            let mut remembered = self.first_documents.lock().unwrap();
+            match remembered.get(&document) {
+                Some(FirstDocument::Found(first)) => return Some(first.clone()),
+                Some(FirstDocument::NotFound(since)) if since.elapsed() < RETRY_AFTER => return None,
+                Some(FirstDocument::Pending(started, found)) if started.elapsed() < RETRY_AFTER => (*started, found.clone()),
+                _ => {
+                    let (started, found) = (Instant::now(), self.start_lookup(document.clone()));
+                    remember(&mut remembered, document, FirstDocument::Pending(started, found.clone()));
+                    (started, found)
+                }
             }
-            remembered.insert(document, first.clone().ok_or_else(Instant::now));
-            first
-        });
-        match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
-            Ok(first) => first.ok().flatten(),
-            Err(_) => {
-                debug!("time limit reached while finding the identity of a signer");
-                None
-            }
+        };
+        if tokio::time::timeout_at(started + LOOKUP_TIMEOUT, found.wait_for(Option::is_some)).await.is_err() {
+            debug!("time limit reached while finding the identity of a signer");
         }
+        let first = found.borrow().clone();
+        first
     }
+
+    /// Looks up the first document in a task of its own, so that it is remembered even if no request
+    /// waits for it.
+    fn start_lookup(&self, document: String) -> watch::Receiver<Option<String>> {
+        let (sender, receiver) = watch::channel(None);
+        let (identity_service, first_documents) = (self.identity_service.clone(), self.first_documents.clone());
+        tokio::spawn(async move {
+            let first = identity_service.find_first_document(&document).await;
+            let result = first.clone().map_or_else(|| FirstDocument::NotFound(Instant::now()), FirstDocument::Found);
+            remember(&mut first_documents.lock().unwrap(), document, result);
+            sender.send_replace(first);
+        });
+        receiver
+    }
+}
+
+/// One that was found never changes, so a lookup that failed doesn't replace it.
+fn remember(remembered: &mut HashMap<String, FirstDocument>, document: String, first: FirstDocument) {
+    if matches!(remembered.get(&document), Some(FirstDocument::Found(_))) {
+        return;
+    }
+    if remembered.len() >= MAX_REMEMBERED {
+        remembered.clear();
+    }
+    remembered.insert(document, first);
 }
 
 /// The identity that made a signature, if it is verified.
@@ -288,7 +328,7 @@ mod tests {
         }
 
         async fn check(&self, filter: IdentityFilter, signer: &DataSigner) -> Option<Refusal> {
-            match self.filter.check_data(filter, signer, StoreType::Network).await {
+            match self.filter.check_data(filter, signer, StoreType::Network, self.filter.deadline()).await {
                 Ok(()) => None,
                 Err(GetError::IdentityRefused(refusal)) => Some(refusal),
                 Err(e) => panic!("{}", e),
@@ -367,5 +407,58 @@ mod tests {
         // the key may have been marked as compromised since
         *user.store.failing.lock().unwrap() = true;
         assert_eq!(user.check(Known, &signed(ALICE, &alice)).await, Some(Refusal::Unresolved));
+    }
+
+    /// Makes the lookup of a document one that started `age` ago, and hasn't finished. Returns its sender.
+    fn set_pending(user: &User, document: &str, age: Duration) -> watch::Sender<Option<String>> {
+        let (sender, receiver) = watch::channel(None);
+        user.filter.first_documents.lock().unwrap().insert(document.to_string(), FirstDocument::Pending(Instant::now() - age, receiver));
+        sender
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_requests_share_the_wait_for_a_slow_lookup() {
+        tokio::time::advance(RETRY_AFTER * 2).await;
+        let user = User::new();
+        let d0 = user.identity(ALICE, ALICE_NEXT).await;
+        let missing = "ab".repeat(32);
+        let sender = set_pending(&user, &missing, Duration::from_secs(2));
+        let started = Instant::now();
+        let first = || user.filter.first_document(missing.clone());
+        assert_eq!(tokio::join!(first(), first()), (None, None));
+        assert_eq!(started.elapsed().as_secs(), 3, "only for what is left of the time limit");
+        assert_eq!((first().await, started.elapsed().as_secs()), (None, 3), "later requests don't wait again");
+        // once it is found, it is used
+        sender.send_replace(Some(d0.clone()));
+        assert_eq!(first().await, Some(d0.clone()));
+
+        // one that never finishes is started again
+        let _sender = set_pending(&user, &d0, RETRY_AFTER);
+        assert_eq!(user.filter.first_document(d0.clone()).await, Some(d0));
+    }
+
+    #[tokio::test]
+    async fn test_failed_lookup_does_not_replace_a_document_that_was_found() {
+        let mut remembered = HashMap::new();
+        for first in [FirstDocument::NotFound(Instant::now()), FirstDocument::Found("first".to_string()), FirstDocument::NotFound(Instant::now())] {
+            remember(&mut remembered, "document".to_string(), first);
+        }
+        assert!(matches!(&remembered["document"], FirstDocument::Found(first) if first == "first"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_known_is_refused_at_the_deadline_of_the_request() {
+        tokio::time::advance(RETRY_AFTER).await;
+        let user = User::new();
+        let alice = signed(ALICE, &user.identity(ALICE, ALICE_NEXT).await);
+        user.add(&user.identity(ME, "the next seed of mine in the filter tests").await, ContactState::Blocked).await;
+        let _sender = set_pending(&user, alice.document.as_ref().unwrap(), Duration::ZERO);
+        let (started, deadline) = (Instant::now(), Instant::now() + Duration::from_secs(2));
+        // two signers don't take twice as long
+        for _ in 0..2 {
+            let refused = user.filter.check_data(Known, &alice, StoreType::Network, deadline).await;
+            assert!(matches!(refused, Err(GetError::IdentityRefused(Refusal::Unresolved))));
+        }
+        assert_eq!(started.elapsed().as_secs(), 2);
     }
 }

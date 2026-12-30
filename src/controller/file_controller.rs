@@ -1,9 +1,12 @@
+use std::path::Path;
 use std::time::Duration;
 use actix_http::header::{HeaderMap, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use actix_web::dev::ConnectionInfo;
 use actix_web::web::Data;
 use ant_core::data::XorName;
+use bytes::Bytes;
+use futures_util::Stream;
 use hex::FromHex;
 use log::debug;
 use mime::{Mime, APPLICATION_JSON, TEXT_HTML, TEXT_PLAIN_UTF_8};
@@ -26,7 +29,7 @@ use crate::service::archive_helper::{ArchiveAction, ArchiveHelper, ArchiveInfo};
 use crate::service::archive_service::ArchiveService;
 #[double]
 use crate::service::file_service::FileService;
-use crate::service::file_service::{DataStream, RangeProps};
+use crate::service::file_service::RangeProps;
 use crate::service::header_builder::HeaderBuilder;
 #[double]
 use crate::service::resolver_service::ResolverService;
@@ -84,7 +87,7 @@ async fn fetch_public_data(
     identity_filter_service_data: Data<IdentityFilterService>,
     has_body: bool,
 ) -> Result<HttpResponse, ChunkError> {
-    // resolving a name takes time too, so the time limit for hashing starts now
+    // resolving a name takes time too, so the time limit for verifying and hashing starts now
     let hash_deadline = tokio::time::Instant::now() + Duration::from_secs(ant_tp_config_data.signature_hash_timeout);
     let ant_tp_config = ant_tp_config_data.get_ref().clone();
     let caching_client = caching_client_data.get_ref().clone();
@@ -108,7 +111,7 @@ async fn fetch_public_data(
     match resolver_service_data.resolve(conn.host(), &path.into_inner(), &headers).await? {
         Some(resolved_address) => {
             for zone_signer in &resolved_address.zone_signers {
-                identity_filter_service.check_zone(identity_filter, zone_signer, get_store_type(&request)).await?;
+                identity_filter_service.check_zone(identity_filter, zone_signer, get_store_type(&request), hash_deadline).await?;
             }
             let is_unmodified = is_filtering && has_etag(&request, &resolved_address.xor_name);
             let header_builder = HeaderBuilder::new(resolved_address.ttl).with_signed(!resolved_address.zone_signers.is_empty());
@@ -143,7 +146,7 @@ async fn fetch_public_data(
                         let signer = data_signer(&request, archive_info.content_address.as_ref(), archive_info.signature.as_deref(), archive_info.signer_document.as_deref());
                         let header_builder = header_builder.with_signed(!resolved_address.zone_signers.is_empty() || signer.is_some());
                         if let Some(signer) = &signer {
-                            identity_filter_service.check_data(identity_filter, signer, get_store_type(&request)).await?;
+                            identity_filter_service.check_data(identity_filter, signer, get_store_type(&request), hash_deadline).await?;
                         }
                         let mut signature = DataSignature::verify(&request, archive_info.content_address.as_ref(), archive_info.signature.clone(), archive_info.signer_document.as_deref(), &identity_service).await;
                         let file = ArchiveFile {
@@ -182,7 +185,7 @@ async fn fetch_public_data(
                 let signer = data_signer(&request, Some(&resolved_address.xor_name), None, None);
                 let header_builder = header_builder.with_signed(!resolved_address.zone_signers.is_empty() || signer.is_some());
                 if let Some(signer) = &signer {
-                    identity_filter_service.check_data(identity_filter, signer, get_store_type(&request)).await?;
+                    identity_filter_service.check_data(identity_filter, signer, get_store_type(&request), hash_deadline).await?;
                 }
                 if is_unmodified {
                     return Ok(build_not_modified_response(&resolved_address, Some(&header_builder)));
@@ -470,13 +473,20 @@ fn update_full_content_response(builder: &mut HttpResponseBuilder, resolved_addr
 /// all of the file has been sent.
 async fn get_data_archive(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, file_service: FileService, archive_info: ArchiveInfo,
                           signature: DataSignature, hashing: Option<HashWaiter>) -> Result<HttpResponse, ChunkError> {
+    if archive_info.size == 0 {
+        // a size of 0 would be taken as the size of all the data, so an empty file is not downloaded. It has no ranges
+        let extension = Path::new(&archive_info.path_string).extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_string();
+        let empty = futures_util::stream::empty::<Result<Bytes, chunk_streamer::Error>>();
+        return Ok(build_data_response(HashingBody::new(empty, hashing), &RangeProps::new(None, None, 0, extension), resolved_address, header_builder, Some(archive_info.modified_time), signature));
+    }
     let (chunk_receiver, range_props) = file_service.download_data_request(request, archive_info.path_string, archive_info.resolved_xor_addr, archive_info.offset, archive_info.size).await?;
     Ok(build_data_response(HashingBody::new(chunk_receiver, hashing), &range_props, resolved_address, header_builder, Some(archive_info.modified_time), signature))
 }
 
 /// Builds a 206 response for a range request, or a 200 response otherwise, with Content-Length set to
 /// the length of the body (the range length for a 206). A HEAD request gets the same headers as GET.
-fn build_data_response(chunk_receiver: HashingBody<DataStream>, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature: DataSignature) -> HttpResponse {
+fn build_data_response<S>(chunk_receiver: HashingBody<S>, range_props: &RangeProps, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, modified_time: Option<u64>, signature: DataSignature) -> HttpResponse
+where S: Stream<Item = Result<Bytes, chunk_streamer::Error>> + Unpin + 'static {
     let mut builder = if range_props.is_range() {
         let mut builder = HttpResponse::PartialContent();
         update_partial_content_response(&mut builder, resolved_address, header_builder, range_props, modified_time);

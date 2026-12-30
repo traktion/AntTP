@@ -150,6 +150,9 @@ pub enum GetError {
     NetworkOffline(String),
     #[error("archive index can't be read: {0}")]
     ArchiveIndexUnreadable(String),
+    /// There is no data at the address, as opposed to data that isn't an archive
+    #[error("data not found: {0}")]
+    DataNotFound(String),
     /// By the identity filter of the request, so not an error of AntTP or the network
     #[error("refused by the identity filter: {0}")]
     IdentityRefused(Refusal),
@@ -183,6 +186,7 @@ impl error::ResponseError for GetError {
             GetError::AccessNotAllowed(_) => StatusCode::FORBIDDEN,
             GetError::NetworkOffline(_) => StatusCode::BAD_GATEWAY,
             GetError::ArchiveIndexUnreadable(_) => StatusCode::BAD_GATEWAY,
+            GetError::DataNotFound(_) => StatusCode::NOT_FOUND,
             GetError::IdentityRefused(_) => StatusCode::FORBIDDEN,
             GetError::InvalidIdentityFilter(_) => StatusCode::BAD_REQUEST,
         }
@@ -202,12 +206,12 @@ impl From<SendError<Box<dyn Command>>> for GetError {
     }
 }
 
-/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index is
-/// kept, so that it isn't taken for a missing one, and anything else is not found.
+/// The cache returns the error of a fetch as the source of its own error. An unreadable archive index,
+/// or no data at all, is kept, so that it isn't taken for a missing index. Anything else is not found.
 impl From<foyer::Error> for GetError {
     fn from(value: foyer::Error) -> Self {
         match value.downcast_ref::<GetError>() {
-            Some(unreadable @ GetError::ArchiveIndexUnreadable(_)) => unreadable.clone(),
+            Some(unread @ (GetError::ArchiveIndexUnreadable(_) | GetError::DataNotFound(_))) => unread.clone(),
             _ => Self::RecordNotFound(value.to_string()),
         }
     }

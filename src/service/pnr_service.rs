@@ -238,11 +238,12 @@ impl PnrService {
     }
 
     async fn get_zone(&self, name: &str, data_seed: DataSeed, store_type: StoreType, signer: Option<String>, identity_filter: IdentityFilter) -> Result<PnrZone, PointerError> {
+        let deadline = self.identity_filter_service.deadline();
         let check = signer.as_deref().and_then(SignerCheck::parse);
         let (chain, zone) = self.read_named_zone(name, data_seed).await?;
         if let Some(signature) = &zone.signature {
             let zone_signer = ZoneSigner { signature: Arc::new(signature.clone()), resolver_address: chain.resolver_address.clone() };
-            self.identity_filter_service.check_zone(identity_filter, &zone_signer, store_type.clone()).await?;
+            self.identity_filter_service.check_zone(identity_filter, &zone_signer, store_type.clone(), deadline).await?;
         }
         let signature = match (&zone.signature, check) {
             (Some(signature), Some(check)) => Some(self.verify_zone(signature, &chain.resolver_address, store_type, check).await),

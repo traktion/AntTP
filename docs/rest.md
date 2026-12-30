@@ -224,8 +224,8 @@ A `403` from the filter has an `x-identity-filter-reason` header, which other `4
 
 To show refused content anyway, send the request again with `all`. An app that shows a list, e.g. of comments, should skip those that are refused.
 
-*   `not-blocked` goes by who the content says signed it, and verifies nothing. It costs nothing while you haven't blocked anyone. Otherwise, each signer is looked up once. If they can't be found within 5 seconds, the content is returned.
-*   `known` verifies the signature, even without `x-signer-public-key`. A file in an archive is hashed before any of it is sent, even for a range request, so a large file or video may be refused as `unresolved` until it has been downloaded. It waits for up to `--signature-hash-timeout` seconds.
+*   `not-blocked` goes by who the content says signed it, and verifies nothing. It costs nothing while you haven't blocked anyone. Otherwise, each signer is looked up once. If they can't be found within 5 seconds, the content is returned, and later requests don't wait for them again while the lookup carries on.
+*   `known` verifies the signature, even without `x-signer-public-key`. A file in an archive is hashed before any of it is sent, even for a range request, so a large file or video may be refused as `unresolved` until it has been downloaded. All the checks of a request together wait for up to `--signature-hash-timeout` seconds.
 *   Neither changes what `x-signer-public-key` does, which is to say whether the signature is [verified](#signatures) and who is expected.
 *   Signed content is sent with `Cache-Control: no-cache`, so that browsers ask AntTP each time before they show it, and a block works straight away.
 

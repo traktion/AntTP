@@ -49,9 +49,10 @@ impl HeaderBuilder {
         }
     }
 
-    /// The identity filter of a request decides whether it gets the content.
-    pub fn build_vary_header(&self) -> (HeaderName, &'static str) {
-        (header::VARY, IDENTITY_FILTER_HEADER)
+    /// The identity filter of a request decides whether it gets the content. The signature of the data and
+    /// its signer may be in the request too.
+    pub fn build_vary_header(&self) -> (HeaderName, String) {
+        (header::VARY, format!("{}, x-data-signature, x-signer-public-key", IDENTITY_FILTER_HEADER))
     }
 
     pub fn build_content_type_header(&self, extension: &str) -> ContentType {

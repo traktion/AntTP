@@ -120,7 +120,9 @@ AntTP remembers which chunks are on the network, because it stored them or read 
 *   **Deleting a file:** everything after it in the archive moves, so most of those chunks change.
 *   **Staged data:** data stored with `x-store-type: disk` isn't taken to be on the network, so publishing it uploads every chunk that isn't already there.
 
-This is kept in the disk cache for `--stored-chunk-expiry` days (30 by default). If it has been evicted or wiped, or there is no disk cache, AntTP asks the network about each chunk again. If you think that the network has lost a chunk, restart with `--stored-chunk-expiry 0` and upload the data again: every chunk is then checked, and any that are missing are stored and paid for.
+This is kept in the disk cache for `--stored-chunk-expiry` days (30 by default). If it has been evicted or wiped, there is no disk cache, or the list of bootstrap peers has changed, AntTP asks the network about each chunk again.
+
+If AntTP tries to read a chunk and the network doesn't have it, the chunk is forgotten, so uploading the data again stores it, and pays for it. A chunk that is still in the local cache isn't read from the network, so its loss isn't noticed. To check every chunk of an upload, restart with `--stored-chunk-expiry 0` and upload the data again. Do this too if a test network was reset but has the same bootstrap peers.
 
 ## Tuning
 

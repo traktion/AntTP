@@ -304,7 +304,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
             ant_tp_config.queue_directory, e);
     }
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
-    let stored_chunks = StoredChunks::new(hybrid_cache_data.clone(), &target_network.evm_network, ant_tp_config.stored_chunk_expiry);
+    let stored_chunks = StoredChunks::new(hybrid_cache_data.clone(), target_network.id(), ant_tp_config.stored_chunk_expiry);
     let client_harness_data = Data::new(Mutex::new(
         ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone()).with_stored_chunks(stored_chunks)));
 

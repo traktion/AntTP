@@ -95,6 +95,8 @@ impl ChunkCachingClient {
                         Ok(Vec::from(chunk.content))
                     }
                     Ok(None) => {
+                        // so that it is stored again if it is uploaded again
+                        stored_chunks.remove(&local_address);
                         error!("Failed to retrieve chunk for [{}] from network", hex::encode(local_address));
                         Err(anyhow::Error::new(ChunkNotFound(format!("Chunk [{}] not found on the network", hex::encode(local_address)))))
                     }

@@ -55,3 +55,11 @@ All of a smaller archive changes, as it only has 3 content chunks. Deleting a fi
 - Uploading an archive again after adding a small file only quotes the chunks that changed.
 - An archive that was staged with `x-store-type: disk` is uploaded in full.
 - A chunk is quoted again once its marker has expired, or if markers are turned off.
+
+## Amendments
+
+- Given a chunk has a marker, when it is read and the network does not have it, then the marker is removed, so that uploading it again stores it
+- Given a marker is removed, when AntTP is restarted, then it does not come back
+- Given two networks are paid for on the same EVM network, when they have different bootstrap peers, then each has its own markers
+- Given `--stored-chunk-expiry 0`, when a chunk is uploaded, then its older marker is removed before it is checked. If the upload fails, the chunk is still checked once the option is no longer set
+- Given a chunk was fetched from the network, then it still gets a marker, although only one node is known to have it. This risk is accepted, as the marker is removed if the chunk disappears

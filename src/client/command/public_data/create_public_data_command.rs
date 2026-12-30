@@ -265,7 +265,7 @@ mod tests {
     async fn test_chunks_known_to_be_on_the_network_are_not_uploaded() {
         let (directory, cache_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let cache = Data::new(disk_cache(cache_directory.path(), 64, false).await);
-        let stored_chunks = StoredChunks::new(cache, &Network::ArbitrumOne, 30);
+        let stored_chunks = StoredChunks::new(cache, "one".to_string(), 30);
         let command = saved_command_with(&directory, vec![chunk(1), chunk(2)], stored_chunks.clone());
         command.save().unwrap();
         // it could only be read if it had to be uploaded, and the command then fails before it connects
@@ -284,7 +284,7 @@ mod tests {
     async fn test_known_chunks_do_not_hide_an_earlier_failure() {
         let (directory, cache_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let cache = Data::new(disk_cache(cache_directory.path(), 64, false).await);
-        let stored_chunks = StoredChunks::new(cache, &Network::ArbitrumOne, 30);
+        let stored_chunks = StoredChunks::new(cache, "one".to_string(), 30);
         let command = saved_command_with(&directory, vec![chunk(1), chunk(2)], stored_chunks.clone());
         let _ = command.progress.lock().unwrap().settle(vec![unrecoverable(), recoverable()]);
         stored_chunks.add(&chunk(2).address);

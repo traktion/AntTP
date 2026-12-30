@@ -6,6 +6,7 @@ pub mod cors;
 pub mod reserved_host;
 pub mod controller;
 pub mod service;
+pub mod swagger_ui;
 pub mod model;
 pub mod error;
 pub mod tool;
@@ -42,7 +43,6 @@ use tokio::sync::Mutex;
 #[cfg(not(grpc_disabled))]
 use tonic::transport::Server;
 use utoipa::OpenApi;
-use utoipa_swagger_ui::{Config as SwaggerConfig, SwaggerUi};
 use crate::reserved_host::{AnyReservedGuard, HostGuard, ReservedHost};
 #[double]
 use crate::client::CachingClient;
@@ -489,10 +489,7 @@ async fn run(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio:
             .service(
                 web::scope("")
                     .guard(HostGuard(ReservedHost::Swagger))
-                    .service(SwaggerUi::new("/{_:.*}").config(
-                        // the online validator would send the document's URL to swagger.io
-                        SwaggerConfig::new([reserved_host::OPENAPI_URL]).validator_url("none")
-                    ))
+                    .configure(swagger_ui::configure)
                     .default_service(web::to(reserved_host::not_found))
             )
             // any other reserved host, including the MCP host while MCP is disabled

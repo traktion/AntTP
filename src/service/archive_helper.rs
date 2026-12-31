@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use actix_http::header::{HeaderMap, ACCEPT};
 use actix_web::{HttpRequest};
 use ant_core::data::XorName;
@@ -9,7 +10,7 @@ use crate::service::resolver_service::ResolvedAddress;
 
 #[derive(Clone)]
 pub struct ArchiveHelper {
-    archive: Archive
+    archive: Arc<Archive>
 }
 
 #[derive(Clone)]
@@ -46,7 +47,7 @@ impl ArchiveInfo {
     pub fn from_file(path_string: String, file: &DataAddressOffset, is_modified: bool) -> ArchiveInfo {
         ArchiveInfo {
             content_address: file.content_address,
-            signature: file.signature.clone(),
+            signature: file.signature_hex(),
             signer_document: file.signer_document.clone(),
             ..ArchiveInfo::new(path_string, file.data_address, ArchiveAction::Data, is_modified, file.offset, file.size, file.modified)
         }
@@ -54,7 +55,7 @@ impl ArchiveInfo {
 }
 
 impl ArchiveHelper {
-    pub fn new(archive: Archive) -> ArchiveHelper {
+    pub fn new(archive: Arc<Archive>) -> ArchiveHelper {
         ArchiveHelper { archive }
     }
     
@@ -167,14 +168,10 @@ impl ArchiveHelper {
 mod tests {
     use super::*;
     use actix_web::test::TestRequest;
-    use std::collections::HashMap;
     use actix_http::header::HeaderName;
     use hex::FromHex;
 
-    fn create_test_archive() -> Archive {
-        let mut map = HashMap::new();
-        let mut vec = Vec::new();
-
+    fn create_test_archive() -> Arc<Archive> {
         let file1 = DataAddressOffset {
             content_address: None,
             data_address: XorName::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
@@ -185,8 +182,6 @@ mod tests {
             signature: None,
             signer_document: None,
         };
-        map.insert("index.html".to_string(), file1.clone());
-        vec.push(file1);
 
         let file2 = DataAddressOffset {
             content_address: None,
@@ -198,8 +193,6 @@ mod tests {
             signature: None,
             signer_document: None,
         };
-        map.insert("style.css".to_string(), file2.clone());
-        vec.push(file2);
 
         let file3 = DataAddressOffset {
             content_address: None,
@@ -211,10 +204,8 @@ mod tests {
             signature: None,
             signer_document: None,
         };
-        map.insert("sub/test.txt".to_string(), file3.clone());
-        vec.push(file3);
 
-        Archive::new(map, vec)
+        Arc::new(Archive::new(vec![file1, file2, file3]))
     }
 
     fn create_resolved_address(file_path: &str) -> ResolvedAddress {

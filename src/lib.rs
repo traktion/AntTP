@@ -54,6 +54,7 @@ use crate::client::PublicDataCachingClient;
 use crate::client::StreamingClient;
 #[double]
 use crate::client::ArchiveCachingClient;
+use crate::client::archive_caching_client::{build_archive_cache, ARCHIVE_CACHE_BYTES_PER_SLOT};
 #[cfg(not(test))]
 use crate::background::Background;
 #[cfg(not(any(test, grpc_disabled)))]
@@ -405,8 +406,8 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
 
     let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
     let streaming_client = StreamingClient::new(chunk_caching_client.clone(), ant_tp_config.clone());
-    let streaming_client_data = Data::new(streaming_client.clone());
-    let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone());
+    let archive_cache = build_archive_cache(archive_cache_capacity(&ant_tp_config));
+    let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone(), archive_cache);
     let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
     let public_data_caching_client = PublicDataCachingClient::new(caching_client.clone(), streaming_client.clone());
 
@@ -580,7 +581,6 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
             )
             .app_data(Data::new(actix_config.clone()))
             .app_data(caching_client_data.clone())
-            .app_data(streaming_client_data.clone())
             .app_data(evm_wallet_data.clone())
             .app_data(hybrid_cache_data.clone())
             //.app_data(access_checker_data.clone())
@@ -697,6 +697,12 @@ const MIN_SLOTS_PER_SHARD: usize = 8;
 /// thread, but keep at least MIN_SLOTS_PER_SHARD slots in each.
 fn memory_cache_shards(memory_cache_size: usize, download_threads: usize) -> usize {
     (memory_cache_size / MIN_SLOTS_PER_SHARD).clamp(1, download_threads.max(1))
+}
+
+/// Memory budget in bytes for the decoded archive index cache, derived from
+/// `--immutable-memory-cache-size`. `0` disables it.
+fn archive_cache_capacity(app_config: &AntTpConfig) -> usize {
+    app_config.immutable_memory_cache_size.saturating_mul(ARCHIVE_CACHE_BYTES_PER_SLOT)
 }
 
 async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<u8>> {
@@ -1005,5 +1011,17 @@ mod tests {
         assert_eq!(memory_cache_shards(4096, 16), 16);
         assert_eq!(memory_cache_shards(4096, 8), 8);
         assert_eq!(memory_cache_shards(4096, 0), 1);
+    }
+
+    #[test]
+    fn test_archive_cache_capacity_scales_with_memory_cache_size() {
+        let default = AntTpConfig::try_parse_from(["anttp"]).unwrap();
+        assert_eq!(super::archive_cache_capacity(&default), 64 * 1024 * 1024);
+
+        let disabled = AntTpConfig::try_parse_from(["anttp", "--immutable-memory-cache-size", "0"]).unwrap();
+        assert_eq!(super::archive_cache_capacity(&disabled), 0);
+
+        let small = AntTpConfig::try_parse_from(["anttp", "--immutable-memory-cache-size", "4"]).unwrap();
+        assert_eq!(super::archive_cache_capacity(&small), 8 * 1024 * 1024);
     }
 }

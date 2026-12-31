@@ -27,7 +27,7 @@ use crate::service::pointer_name_resolver::{ResolvedContent, ResolvedRecord};
 #[derive(Clone)]
 pub struct ResolvedAddress {
     pub is_found: bool,
-    pub archive: Option<Archive>,
+    pub archive: Option<Arc<Archive>>,
     pub xor_name: XorName,
     pub file_path: String,
     pub is_resolved_from_mutable: bool,
@@ -49,7 +49,7 @@ pub struct ResolvedAddress {
 const TEXT_ETAG_CONTEXT: &str = "anttp.pnr.text.etag.v1";
 
 impl ResolvedAddress {
-    pub fn new(is_found: bool, archive: Option<Archive>, xor_name: XorName, file_path: String, is_resolved_from_mutable: bool, is_modified: bool, is_allowed: bool, ttl: u64) -> Self {
+    pub fn new(is_found: bool, archive: Option<Arc<Archive>>, xor_name: XorName, file_path: String, is_resolved_from_mutable: bool, is_modified: bool, is_allowed: bool, ttl: u64) -> Self {
         ResolvedAddress { is_found, archive, xor_name, file_path, is_resolved_from_mutable, is_modified, is_allowed, ttl, text: None, identity: None, zone_signers: vec![] }
     }
 

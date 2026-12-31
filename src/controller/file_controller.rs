@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use actix_http::header::{HeaderMap, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS};
 use actix_web::{web, HttpRequest, HttpResponse, HttpResponseBuilder};
@@ -11,18 +12,12 @@ use hex::FromHex;
 use log::debug;
 use mime::{Mime, APPLICATION_JSON, TEXT_HTML, TEXT_PLAIN_UTF_8};
 use mockall_double::double;
-#[double]
-use crate::client::ArchiveCachingClient;
 use crate::config::anttp_config::AntTpConfig;
 use crate::reserved_host;
 #[double]
 use crate::client::ChunkCachingClient;
 #[double]
-use crate::client::PublicDataCachingClient;
-#[double]
 use crate::client::CachingClient;
-#[double]
-use crate::client::StreamingClient;
 use crate::error::GetError;
 use crate::error::chunk_error::ChunkError;
 use crate::service::archive_helper::{ArchiveAction, ArchiveHelper, ArchiveInfo};
@@ -39,22 +34,20 @@ use crate::service::crypto_service::{Crypto, Verified};
 use crate::service::identity_service::{is_address, IdentityService, SignerCheck};
 use crate::service::identity_filter_service::{DataSigner, IdentityFilter, IdentityFilterService, Refusal};
 use crate::service::content_hash_service::{ArchiveFile, ContentHashService, HashWaiter, HashingBody};
-#[double]
-use crate::service::public_data_service::PublicDataService;
 
 pub async fn get_public_data(
     request: HttpRequest,
     path: web::Path<String>,
     resolver_service: Data<ResolverService>,
     caching_client_data: Data<CachingClient>,
-    streaming_client_data: Data<StreamingClient>,
+    archive_service_data: Data<ArchiveService>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
     content_hash_service_data: Data<ContentHashService>,
     identity_filter_service_data: Data<IdentityFilterService>,
 ) -> Result<HttpResponse, ChunkError> {
-    fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
+    fetch_public_data(request, path, resolver_service, caching_client_data, archive_service_data,
                       conn, ant_tp_config_data, identity_service_data, content_hash_service_data, identity_filter_service_data, true).await
 }
 
@@ -63,14 +56,14 @@ pub async fn head_public_data(
     path: web::Path<String>,
     resolver_service: Data<ResolverService>,
     caching_client_data: Data<CachingClient>,
-    streaming_client_data: Data<StreamingClient>,
+    archive_service_data: Data<ArchiveService>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
     content_hash_service_data: Data<ContentHashService>,
     identity_filter_service_data: Data<IdentityFilterService>,
 ) -> Result<HttpResponse, ChunkError> {
-    fetch_public_data(request, path, resolver_service, caching_client_data, streaming_client_data,
+    fetch_public_data(request, path, resolver_service, caching_client_data, archive_service_data,
                       conn, ant_tp_config_data, identity_service_data, content_hash_service_data, identity_filter_service_data, false).await
 }
 
@@ -79,7 +72,7 @@ async fn fetch_public_data(
     path: web::Path<String>,
     resolver_service_data: Data<ResolverService>,
     caching_client_data: Data<CachingClient>,
-    streaming_client_data: Data<StreamingClient>,
+    archive_service_data: Data<ArchiveService>,
     conn: ConnectionInfo,
     ant_tp_config_data: Data<AntTpConfig>,
     identity_service_data: Data<IdentityService>,
@@ -91,9 +84,7 @@ async fn fetch_public_data(
     let hash_deadline = tokio::time::Instant::now() + Duration::from_secs(ant_tp_config_data.signature_hash_timeout);
     let ant_tp_config = ant_tp_config_data.get_ref().clone();
     let caching_client = caching_client_data.get_ref().clone();
-    let streaming_client = streaming_client_data.get_ref().clone();
     let identity_service = identity_service_data.get_ref().clone();
-    let resolver_service = resolver_service_data.get_ref().clone();
 
     // reserved hosts are routed to AntTP's services first, but must never be looked up as names
     if reserved_host::of_request(request.head()).is_some() {
@@ -125,16 +116,11 @@ async fn fetch_public_data(
                 Ok(build_text_response(text, &resolved_address, &header_builder))
             } else if resolved_address.archive.is_some() {
                 debug!("Retrieving file from archive [{}]", hex::encode(resolved_address.xor_name));
-                let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
-                let public_data_caching_client = PublicDataCachingClient::new(caching_client.clone(), streaming_client.clone());
+                let chunk_caching_client = ChunkCachingClient::new(caching_client);
                 let file_service = FileService::new(chunk_caching_client, ant_tp_config.download_threads);
-                
-                let public_data_service = PublicDataService::new(public_data_caching_client, resolver_service.clone());
-                let archive_caching_client = ArchiveCachingClient::new(caching_client, streaming_client);
-                let archive_service = ArchiveService::new(public_data_service, archive_caching_client, file_service.clone(), resolver_service.clone(), identity_service_data.clone(), identity_filter_service_data.clone(), ant_tp_config);
                 let content_hash_service = content_hash_service_data.get_ref();
 
-                let archive_info = archive_service.get_archive_info(&resolved_address, &request).await;
+                let archive_info = archive_service_data.get_archive_info(&resolved_address, &request).await;
 
                 match archive_info.action {
                     ArchiveAction::Data => {
@@ -404,7 +390,7 @@ fn build_moved_permanently_response(request_path: &str, header_builder: &HeaderB
 }
 
 fn build_list_files_response(request: &HttpRequest, resolved_address: &ResolvedAddress, header_builder: &HeaderBuilder, has_body: bool) -> HttpResponse {
-    let archive_helper = ArchiveHelper::new(resolved_address.archive.clone().unwrap());
+    let archive_helper = ArchiveHelper::new(Arc::clone(resolved_address.archive.as_ref().unwrap()));
     let mime = get_accept_header_value(request.headers());
     let body = if has_body {
         archive_helper.list_files(resolved_address.file_path.clone(), request.headers())

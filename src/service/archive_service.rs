@@ -143,9 +143,9 @@ impl ArchiveService {
         match archive.find_file(&path) {
             Some(data_address_offset) => {
                 debug!("download file from archive at [{}]", path);
-                if let Some(signature) = &data_address_offset.signature {
+                if let Some(signature) = data_address_offset.signature_hex() {
                     let signer = DataSigner {
-                        document: data_address_offset.signer_document.clone(), signature: signature.clone(),
+                        document: data_address_offset.signer_document.clone(), signature,
                         signed_address: data_address_offset.content_address.map(hex::encode),
                     };
                     self.identity_filter_service.check_data(identity_filter, &signer, store_type, deadline).await?;
@@ -417,16 +417,16 @@ impl ArchiveService {
     }
 
     pub async fn get_archive_info(&self, resolved_address: &ResolvedAddress, request: &HttpRequest) -> ArchiveInfo {
-        let archive = resolved_address.archive.clone().expect("Archive not found");
+        let archive = resolved_address.archive.as_ref().expect("Archive not found");
         // load app_config from archive and resolve route
-        let app_config = self.get_app_config(&archive, &resolved_address.xor_name).await;
+        let app_config = self.get_app_config(archive, &resolved_address.xor_name).await;
         // resolve route
         let (resolved_route_path, has_route_map) = app_config.resolve_route(&resolved_address.file_path);
 
         debug!("Get data for archive_addr [{}], archive_file_name [{}]", hex::encode(resolved_address.xor_name), resolved_route_path);
 
         // resolve file name to chunk address
-        let archive_helper = ArchiveHelper::new(archive.clone());
+        let archive_helper = ArchiveHelper::new(Arc::clone(archive));
         archive_helper.resolve_archive_info(&resolved_address, &request, &resolved_route_path, has_route_map).await
     }
 
@@ -536,7 +536,7 @@ mod tests {
     fn archive_client(index: &'static str) -> MockArchiveCachingClient {
         let mut archive_caching_client = MockArchiveCachingClient::default();
         archive_caching_client.expect_archive_get()
-            .returning(move |address| Ok(Archive::build_from_tar(&address, Bytes::from(index))));
+            .returning(move |address| Ok(Arc::new(Archive::build_from_tar(&address, Bytes::from(index)))));
         archive_caching_client
     }
 

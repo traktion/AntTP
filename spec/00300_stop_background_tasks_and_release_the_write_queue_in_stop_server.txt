@@ -1,0 +1,24 @@
+## Problem
+
+`stop_server()` only stops the HTTP and gRPC listeners. The idle-disconnect scheduler, the command executor and the chunk batcher keep running for as long as their tokio runtime does, and they hold the queue store open, along with its lock (#288, PR #297).
+
+An app that embeds AntTP and calls `stop_server()`, then `run_server(config)` again on the same runtime, therefore finds the queue directory "in use by another AntTP instance". The new server starts, but refuses network writes and doesn't resume saved ones until the process restarts.
+
+Refusing is the safe outcome, as the old tasks could still be paying for the same writes. The standalone program isn't affected, as its process ends with the server.
+
+## Idea
+
+Have `stop_server()` also stop the background tasks: stop the scheduler, take no more commands, and wait for (or stop) those that are running, then release the queue store. What hasn't finished stays on disk and is resumed by the next start.
+
+## Done when
+
+- After `stop_server()` returns, the queue directory is unlocked and nothing is still paying or uploading.
+- `run_server` can be called again in the same process, and resumes unfinished writes.
+
+
+## Amendments
+
+- Given a write that is running, when AntTP stops, then it is stopped where it is rather than waited for, as if AntTP had been killed: what it has paid for is on disk, and the next start carries on from there
+- Given a server that stops for any reason (`stop_server()`, Ctrl+C, or a port that is taken as it starts), then its background tasks are stopped and the queue directory is unlocked
+- Given a server that is stopped, then it also disconnects from the network and closes the disk cache, so that the next start can use the same cache directory
+- Given a gRPC call that is still open, when AntTP stops, then it has up to 5 seconds to finish, and is then ended. No new calls are accepted meanwhile

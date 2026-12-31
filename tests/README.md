@@ -21,6 +21,8 @@ MCP and gRPC endpoints at the protocol level. They replace the former Postman/Ne
 - `integration/`: integration tests, one module per controller, plus `mcp` and `grpc`. The gRPC tests are left out,
   and one is shown as ignored, if `protoc` is not installed. Data is only stored in the local cache
   (`x-store-type: disk`), so no tokens are spent.
+- `restart/`: stops AntTP and starts it again in the same process. It has a test binary of its own, as stopping AntTP
+  stops every server in the process. It does not need the network.
 - `network/`: network tests, which publish to a network (`x-store-type: network`) and pay for it, on a
   local devnet unless told otherwise. They are ignored by default.
 
@@ -30,6 +32,12 @@ Integration tests (run locally and in the GitHub build):
 
 ```bash
 cargo test --test integration
+```
+
+To also test stopping and restarting:
+
+```bash
+cargo test --test restart
 ```
 
 They do not need the network: cached data is served without connecting. If a bootstrap peers
@@ -66,7 +74,8 @@ AntTP as the proxy).
 
 `resume_public_data_after_kill` runs AntTP in a process of its own, kills it just after it pays for an
 upload, and checks that the next start finishes the upload with the same payment.
-`killed_server_process` is that process: it does nothing when run by itself.
+`resume_public_data_after_stop` does the same, but has it call `stop_server`.
+`own_server_process` is that process: it does nothing when run by itself.
 `publish_types_on_their_own_lanes` also starts one, with an empty cache, to download its uploads from the network.
 
 Set `RUST_LOG` (e.g. `RUST_LOG=anttp=debug`) to see the server logs of failing tests.

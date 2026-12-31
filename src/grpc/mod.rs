@@ -17,6 +17,8 @@ pub mod resolver_handler;
 pub mod crypto_handler;
 #[cfg(not(grpc_disabled))]
 pub mod identity_handler;
+#[cfg(not(grpc_disabled))]
+pub mod cut_off;
 
 /// Content refused by the identity filter, a write refused for lack of room in the queue, or else an
 /// internal error.

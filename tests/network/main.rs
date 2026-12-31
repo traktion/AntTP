@@ -690,16 +690,17 @@ async fn publish_chunks_in_batches() {
     }
 }
 
-const KILLED_SERVER_DIRECTORY: &str = "ANTTP_TEST_KILLED_SERVER_DIRECTORY";
-const KILLED_SERVER_ADDRESS: &str = "ANTTP_TEST_KILLED_SERVER_ADDRESS";
+const OWN_SERVER_DIRECTORY: &str = "ANTTP_TEST_OWN_SERVER_DIRECTORY";
+const OWN_SERVER_ADDRESS: &str = "ANTTP_TEST_OWN_SERVER_ADDRESS";
 
 /// Not a test: an AntTP process with its own cache and queue, which [`resume_public_data_after_kill`]
-/// kills, and [`publish_types_on_their_own_lanes`] downloads with. The network and wallet key are
-/// read from the environment, so the key never shows up in a list of processes.
+/// kills, [`resume_public_data_after_stop`] stops, and [`publish_types_on_their_own_lanes`] downloads
+/// with. The network and wallet key are read from the environment, so the key never shows up in a
+/// list of processes. It calls `stop_server` once it reads a line, as an app that has AntTP inside may.
 #[test]
 #[ignore = "only run by the tests that need another AntTP"]
-fn killed_server_process() {
-    let (Ok(directory), Ok(address)) = (std::env::var(KILLED_SERVER_DIRECTORY), std::env::var(KILLED_SERVER_ADDRESS)) else { return };
+fn own_server_process() {
+    let (Ok(directory), Ok(address)) = (std::env::var(OWN_SERVER_DIRECTORY), std::env::var(OWN_SERVER_ADDRESS)) else { return };
     env_logger::Builder::new().parse_filters("warn,anttp=info").init();
     let mut args = vec![
         "anttp".to_string(),
@@ -716,7 +717,19 @@ fn killed_server_process() {
     ];
     args.extend(network_args());
     let config = AntTpConfig::try_parse_from(args).expect("invalid server config");
-    actix_web::rt::System::new().block_on(common::run_server(config)).unwrap();
+    let (sender, stop) = tokio::sync::oneshot::channel();
+    // a thread of its own, as nothing can interrupt it
+    std::thread::spawn(move || if std::io::stdin().read_line(&mut String::new()).is_ok_and(|length| length > 0) {
+        let _ = sender.send(());
+    });
+    actix_web::rt::System::new().block_on(async {
+        let stopped = actix_web::rt::spawn(async move {
+            stop.await.expect("the server ended before it was told to");
+            anttp::stop_server().await
+        });
+        common::run_server(config).await.unwrap();
+        stopped.await.unwrap().unwrap();
+    });
 }
 
 /// An AntTP process that is killed when dropped, and the lines it logs.
@@ -729,9 +742,9 @@ impl ServerProcess {
     async fn start(directory: &std::path::Path) -> (Self, TestServer) {
         let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["killed_server_process", "--exact", "--ignored", "--nocapture"])
-            .env(KILLED_SERVER_DIRECTORY, directory).env(KILLED_SERVER_ADDRESS, &address)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+            .args(["own_server_process", "--exact", "--ignored", "--nocapture"])
+            .env(OWN_SERVER_DIRECTORY, directory).env(OWN_SERVER_ADDRESS, &address)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
             .spawn().unwrap();
         let (sender, log) = std::sync::mpsc::channel();
         let lines = std::io::BufRead::lines(std::io::BufReader::new(process.stderr.take().unwrap()));
@@ -750,6 +763,24 @@ impl ServerProcess {
         panic!("server did not start");
     }
 
+    /// Has it call `stop_server`, and waits for it to exit. Returns what it logged meanwhile.
+    async fn stop(mut self) -> Vec<String> {
+        let started = Instant::now();
+        std::io::Write::write_all(self.process.stdin.as_mut().unwrap(), b"stop\n").unwrap();
+        let status = loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                break status;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "the server did not stop");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // ends with the process
+        let lines: Vec<String> = self.log.iter().collect();
+        assert!(status.success(), "stopping failed with {}: {:?}", status, lines);
+        println!("stopped in {:?}", started.elapsed());
+        lines
+    }
+
     /// The transaction in a line that says chunks were paid for.
     fn payment(line: &str) -> Option<String> {
         let (_, rest) = line.split_once("paid for [")?.1.split_once("in transaction [")?;
@@ -765,9 +796,26 @@ impl Drop for ServerProcess {
     }
 }
 
+/// How the first AntTP ends in [`resume_public_data`].
+#[derive(Debug, PartialEq)]
+enum End { Killed, Stopped }
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a devnet: run devnet/test.sh"]
 async fn resume_public_data_after_kill() {
+    resume_public_data(End::Killed).await;
+}
+
+/// `stop_server` cancels an upload that is already paid for, rather than waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a devnet: run devnet/test.sh"]
+async fn resume_public_data_after_stop() {
+    resume_public_data(End::Stopped).await;
+}
+
+/// Ends AntTP just after it pays for an upload, and checks that the next start finishes the upload
+/// with the same payment.
+async fn resume_public_data(end: End) {
     let directory = tempfile::tempdir().unwrap();
     // a devnet has a queue directory of its own
     let args = ["anttp".to_string(), "--queue-directory".to_string(), format!("{}/queue", directory.path().display())];
@@ -786,9 +834,16 @@ async fn resume_public_data_after_kill() {
             break transaction;
         }
     };
-    drop(process);
-    println!("killed after paying in [{}]: [{}] commands, [{}] chunks and [{}] batches left", paid, queued("commands"), queued("chunks"), queued("batches"));
-    assert_eq!((queued("commands"), queued("batches")), (1, 1), "killed too late to have anything to resume");
+    if end == End::Stopped {
+        let lines = process.stop().await;
+        lines.iter().for_each(|line| println!("first run: {}", line));
+        assert!(lines.iter().any(|line| line.contains("Background tasks stopped")), "it did not stop in order");
+        assert!(lines.iter().all(|line| ServerProcess::payment(line).is_none()), "paid again while stopping");
+    } else {
+        drop(process);
+    }
+    println!("{:?} after paying in [{}]: [{}] commands, [{}] chunks and [{}] batches left", end, paid, queued("commands"), queued("chunks"), queued("batches"));
+    assert_eq!((queued("commands"), queued("batches")), (1, 1), "{:?} too late to have anything to resume", end);
 
     let (process, server) = ServerProcess::start(directory.path()).await;
     let api = Api::new(&server, "network");

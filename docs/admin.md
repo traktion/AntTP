@@ -118,5 +118,7 @@ Contacts are kept in a file that only your account can read (see `--contacts-fil
 
 An app that has AntTP inside it can use the same calls as functions, without a port or a token. Start AntTP with `anttp::run_embedded_server`, which sends back `AdminServices`: a `ContactService`, and a `PermissionService` if `app_permissions` is set.
 
+To stop AntTP, call `anttp::stop_server`. It stops every AntTP server in the process. Requests that are being answered have up to 30 seconds to finish. Once it returns, nothing is being paid for or uploaded, so AntTP can be started again in the same process, with the same directories. Writes that haven't finished are kept, and are [resumed](rest.md) by the next start.
+
 ---
 [<< Previous](mcp.md) | [Up](../README.md) | [Next >>](roadmap.md)

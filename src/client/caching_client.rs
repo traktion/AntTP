@@ -3,8 +3,6 @@ use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use actix_web::web::Data;
-use async_job::{Job, Schedule};
-use async_trait::async_trait;
 use foyer::HybridCache;
 use crate::config::anttp_config::AntTpConfig;
 use tokio::sync::mpsc::error::TrySendError;
@@ -41,28 +39,7 @@ mock! {
     impl Clone for CachingClient {
         fn clone(&self) -> Self;
     }
-    #[async_trait]
-    impl Job for CachingClient {
-        fn schedule(&self) -> Option<Schedule>;
-        async fn handle(&mut self);
-    }
  }
-
-
-#[cfg(not(test))]
-#[async_trait]
-impl Job for CachingClient {
-    fn schedule(&self) -> Option<Schedule> {
-        Some("1/10 * * * * *".parse().unwrap())
-    }
-    async fn handle(&mut self) {
-        // release the harness lock before shutting down, so requests aren't held up meanwhile
-        let idle_client = self.client_harness.get_ref().lock().await.try_sleep();
-        if let Some(client) = idle_client {
-            crate::client::client_harness::shut_down(client).await;
-        }
-    }
-}
 
 /// Why a command was not queued.
 enum QueueError {
@@ -177,17 +154,9 @@ impl CachingClient {
 }
 
 #[cfg(test)]
-#[async_trait]
-impl Job for CachingClient {
-    fn schedule(&self) -> Option<Schedule> {
-        Some("1/10 * * * * *".parse().unwrap())
-    }
-    async fn handle(&mut self) {}
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use foyer::HybridCacheBuilder;
     use clap::Parser;
     use evmlib::Network::ArbitrumOne;
@@ -319,21 +288,6 @@ mod tests {
         assert_eq!(status(ErrorKind::QuotaExceeded), 503);
         assert_eq!(status(ErrorKind::FileTooLarge), 413);
         assert_eq!(status(ErrorKind::PermissionDenied), 507);
-    }
-
-    #[tokio::test]
-    async fn test_job_schedule() {
-        let (mut client, _rx) = create_mock_caching_client().await;
-        client.expect_schedule().returning(|| Some("1/10 * * * * *".parse().unwrap()));
-        assert!(client.schedule().is_some());
-    }
-
-    #[tokio::test]
-    async fn test_job_handle() {
-        let (mut client, _rx) = create_mock_caching_client().await;
-        client.expect_handle().returning(|| ());
-        // This should not panic and should at least lock the harness
-        client.handle().await;
     }
 
     #[tokio::test]

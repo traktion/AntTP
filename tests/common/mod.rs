@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use anttp::config::anttp_config::AntTpConfig;
 use anttp::admin::AdminServices;
+use anttp::Listeners;
 use clap::Parser;
 use reqwest::{Client, Method, RequestBuilder};
 use rmcp::{RoleClient, ServiceExt};
@@ -63,7 +64,7 @@ pub fn server(options: impl FnOnce() -> ServerOptions) -> &'static TestServer {
 
 /// Starts a server of its own, which is not shared. Its name must be unique in the test binary.
 pub fn start_server(options: ServerOptions) -> TestServer {
-    let server = start(options, run_server);
+    let server = start(configure(options), run_server);
     // written last, once the admin port is open
     wait_for("the admin token", || server.admin_token_file.exists().then_some(()));
     server
@@ -71,10 +72,18 @@ pub fn start_server(options: ServerOptions) -> TestServer {
 
 /// As [`start_server`], but as an app that has AntTP inside it does.
 pub fn start_embedded_server(options: ServerOptions) -> (TestServer, AdminServices) {
+    start_embedded(configure(options), None)
+}
+
+/// Starts a server that was set up with [`configure`], on `listeners` if they are given.
+pub fn start_embedded((config, mut server): (AntTpConfig, TestServer), listeners: Option<Listeners>) -> (TestServer, AdminServices) {
+    if let Some(listeners) = &listeners {
+        server.base_url = format!("http://{}", listeners.http.local_addr().unwrap());
+    }
     let (sender, mut receiver) = tokio::sync::oneshot::channel();
-    let server = start(options, |config| {
+    let server = start((config, server), |config| {
         install_crypto_provider();
-        anttp::run_embedded_server(config, sender)
+        anttp::run_embedded_server(config, listeners, sender)
     });
     let services = wait_for("the admin services", || receiver.try_recv().ok());
     (server, services)
@@ -92,11 +101,9 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn start<F: Future<Output = std::io::Result<()>>>(options: ServerOptions, run: impl FnOnce(AntTpConfig) -> F + Send + 'static) -> TestServer {
-    let name = options.name;
-    let (config, server) = configure(options);
+fn start<F: Future<Output = std::io::Result<()>>>((config, server): (AntTpConfig, TestServer), run: impl FnOnce(AntTpConfig) -> F + Send + 'static) -> TestServer {
     let server_thread = thread::Builder::new()
-        .name(format!("anttp-{}", name))
+        .name(format!("anttp-{}", server.base_url))
         .spawn(move || actix_web::rt::System::new().block_on(run(config)))
         .expect("failed to spawn test server thread");
 

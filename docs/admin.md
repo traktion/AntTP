@@ -118,6 +118,22 @@ Contacts are kept in a file that only your account can read (see `--contacts-fil
 
 An app that has AntTP inside it can use the same calls as functions, without a port or a token. Start AntTP with `anttp::run_embedded_server`, which sends back `AdminServices`: a `ContactService`, and a `PermissionService` if `app_permissions` is set.
 
+By default, AntTP opens the HTTP and HTTPS addresses in its config. To choose the ports yourself, open both listeners and pass them as `Listeners`. AntTP then uses those instead. This lets you use random ports without another program taking them first:
+
+```rust
+let listeners = anttp::Listeners {
+    http: std::net::TcpListener::bind("127.0.0.1:0")?,
+    https: std::net::TcpListener::bind("127.0.0.1:0")?,
+};
+let proxy_address = listeners.http.local_addr()?;
+let (sender, ready) = tokio::sync::oneshot::channel();
+let server = anttp::run_embedded_server(config, Some(listeners), sender);
+```
+
+You can use the address straight away: clients that connect before AntTP is ready are answered once it is. gRPC still opens its own port, unless `grpc_disabled` is set.
+
+AntTP leaves signals such as Ctrl+C and SIGTERM to your app.
+
 To stop AntTP, call `anttp::stop_server`. It stops every AntTP server in the process. Requests that are being answered have up to 30 seconds to finish. Once it returns, nothing is being paid for or uploaded, so AntTP can be started again in the same process, with the same directories. Writes that haven't finished are kept, and are [resumed](rest.md) by the next start.
 
 ---

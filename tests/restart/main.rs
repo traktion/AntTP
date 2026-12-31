@@ -1,4 +1,5 @@
-//! Tests that AntTP can be stopped and started again in one process, as an app that has it inside may do.
+//! Tests that AntTP can be stopped and started again in one process, as an app that has it inside may do,
+//! and which signals it handles.
 //! They have a test binary of their own, as `stop_server` stops every server in the process, and a
 //! single test, as it changes the environment. Run with `cargo test --test restart`.
 #[path = "../common/mod.rs"]
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use actix_web::rt::task::JoinHandle;
 use anttp::config::anttp_config::AntTpConfig;
+use anttp::Listeners;
 use clap::Parser;
 use common::{send, send_json, str_field, Api, TestServer};
 
@@ -100,6 +102,37 @@ fn queued(config: &AntTpConfig, kind: &str) -> usize {
     std::fs::read_dir(Path::new(&config.queue_directory).join(kind)).unwrap().count()
 }
 
+/// The program stops when the system tells it to, but inside an app that is up to the app.
+#[cfg(unix)]
+async fn assert_only_the_program_handles_signals(config: &AntTpConfig) {
+    use actix_web::rt::signal::unix::{signal, SignalKind};
+    let timeout = Duration::from_secs(20);
+    for (name, kind) in [("INT", SignalKind::interrupt()), ("TERM", SignalKind::terminate())] {
+        // without a handler, a signal would end this process
+        let mut app = signal(kind).unwrap();
+        let raise = || assert!(std::process::Command::new("kill").args(["-s", name, &std::process::id().to_string()]).status().unwrap().success());
+
+        let listeners = Listeners { http: TcpListener::bind("127.0.0.1:0").unwrap(), https: TcpListener::bind("127.0.0.1:0").unwrap() };
+        let address = listeners.http.local_addr().unwrap();
+        let (sender, ready) = tokio::sync::oneshot::channel();
+        let embedded = actix_web::rt::spawn(anttp::run_embedded_server(config.clone(), Some(listeners), sender));
+        tokio::time::timeout(timeout, ready).await.unwrap().unwrap();
+        raise();
+        tokio::time::timeout(timeout, app.recv()).await.expect("the app was not told").unwrap();
+        // long enough for the program to have stopped listening
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!embedded.is_finished() && TcpStream::connect(address).is_ok(), "SIG{} stopped the embedded AntTP", name);
+        anttp::stop_server().await.unwrap();
+        embedded.await.unwrap().unwrap();
+        assert!(TcpStream::connect(address).is_err(), "still listening on [{}]", address);
+
+        let (program, _) = start(config).await;
+        raise();
+        tokio::time::timeout(timeout, program.task).await.unwrap_or_else(|_| panic!("SIG{} did not stop the program", name)).unwrap().unwrap();
+        assert_queue_is_released(config);
+    }
+}
+
 #[actix_web::test]
 async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
     start_logging();
@@ -140,6 +173,10 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
     drop(taken);
     let (third, _) = start(&config).await;
     third.stop().await;
+
+    // here rather than in a test of its own, which would run at the same time
+    #[cfg(unix)]
+    assert_only_the_program_handles_signals(&config).await;
 
     // stopped while it connects to resume the writes, which it can't as no peer answers
     #[cfg(target_os = "linux")]

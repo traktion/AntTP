@@ -10,6 +10,7 @@ mod command;
 mod contacts;
 mod cors;
 mod crypto;
+mod embedded;
 mod file;
 mod grpc;
 mod identity;

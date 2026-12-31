@@ -1,0 +1,50 @@
+As a developer of an app that has AntTP inside it
+I want to give AntTP sockets that are already open, and keep control of the app's signals
+So that AntTP can run on random ports, without getting in the way of the app
+
+## Background
+
+chromium-anttp will load AntTP as a library (traktion/chromium-anttp#9). Unless the user exposes AntTP to other apps, it should listen on random ports that only the browser uses.
+
+`run_embedded_server` nearly allows this, but has two problems:
+
+- **Ports:** it opens the ports itself, from the addresses in the config. The browser has to set its proxy address early in its startup, before AntTP can run, so it needs to know the port by then. Choosing a free port and passing its number leaves a gap in which another program can take it. Setting port 0 doesn't work either: the caller isn't told which port was used, and `CONNECT` forwards to the HTTPS port in the config, which would be 0.
+- **Signals:** the HTTP server handles Ctrl+C and SIGTERM itself, as only the admin server calls `disable_signals()`. In an embedded AntTP, the app should handle them.
+
+## Proposal
+
+- Let the caller of `run_embedded_server` pass open `std::net::TcpListener`s for HTTP and HTTPS. Without them, it opens the addresses in the config, as now.
+- When listeners are passed, take the addresses from them, so that `CONNECT`, the logs and the warning about exposed listeners use the real ones.
+- Call `disable_signals()` on the HTTP server when embedded. The app stops AntTP with `stop_server()`.
+
+The standalone program doesn't change.
+
+## Acceptance criteria
+
+Given an app that has opened HTTP and HTTPS listeners on random loopback ports
+When it starts AntTP with them
+Then AntTP serves on those ports, and doesn't open the HTTP and HTTPS ports in the config
+
+Given a client that connects after the listener is opened, but before AntTP is ready
+When AntTP is ready
+Then the request is answered
+
+Given an AntTP that was started with listeners on random ports
+When a client sends `CONNECT` to the HTTP port
+Then it is forwarded to the HTTPS listener that was passed
+
+Given an embedded AntTP
+When the process gets Ctrl+C or SIGTERM
+Then AntTP leaves it to the app
+
+Given the standalone program
+When it gets Ctrl+C or SIGTERM
+Then it stops, as now
+
+## Notes
+
+- Needed before traktion/chromium-anttp#9. #300 is separate, and lets an embedded AntTP be restarted in the same process.
+- gRPC keeps opening its own port. An app that doesn't want it can set `grpc_disabled`.
+- The C interface that the browser calls is not part of this issue.
+- Include tests, docs (`docs/admin.md` describes `run_embedded_server`), the spec file for this issue, and bump the patch version.
+

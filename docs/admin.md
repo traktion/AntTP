@@ -118,6 +118,28 @@ Contacts are kept in a file that only your account can read (see `--contacts-fil
 
 An app that has AntTP inside it can use the same calls as functions, without a port or a token. Start AntTP with `anttp::run_embedded_server`, which sends back `AdminServices`: a `ContactService`, and a `PermissionService` if `app_permissions` is set.
 
+By default, AntTP opens the HTTP and HTTPS addresses in its config. To choose the ports yourself, open both listeners and pass them as `Listeners`. AntTP then uses those instead. This lets you use random ports without another program taking them first:
+
+```rust
+let listeners = anttp::Listeners {
+    http: std::net::TcpListener::bind("127.0.0.1:0")?,
+    https: std::net::TcpListener::bind("127.0.0.1:0")?,
+};
+let proxy_address = listeners.http.local_addr()?;
+let (sender, ready) = tokio::sync::oneshot::channel();
+let server = anttp::run_embedded_server(config, Some(listeners), sender);
+```
+
+You can use the address straight away: clients that connect before AntTP is ready are answered once it is. gRPC still opens its own port, unless `grpc_disabled` is set.
+
+**Give your AntTP files of its own.** The user may also run AntTP by itself, and both use the same files by default. Set these in the config:
+
+- `contacts_file` and `permissions_file`: each AntTP reads them when it starts, and writes the whole list back after a change. If two share a file, one can undo what the user blocked in the other.
+- `queue_directory`: only one AntTP can use it at a time. The other refuses network writes.
+- `map_cache_directory`: the disk cache is only meant for one AntTP at a time.
+
+AntTP leaves signals such as Ctrl+C and SIGTERM to your app.
+
 To stop AntTP, call `anttp::stop_server`. It stops every AntTP server in the process. Requests that are being answered have up to 30 seconds to finish. Once it returns, nothing is being paid for or uploaded, so AntTP can be started again in the same process, with the same directories. Writes that haven't finished are kept, and are [resumed](rest.md) by the next start.
 
 ---

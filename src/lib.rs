@@ -269,18 +269,40 @@ pub async fn run_server(ant_tp_config: AntTpConfig) -> io::Result<()> {
     run(ant_tp_config, None).await
 }
 
-/// As [`run_server`], for an app that has AntTP inside it. Instead of opening the admin port, it sends
-/// `ready` the services to choose which apps may write and to keep contacts, once AntTP listens.
+/// The HTTP and HTTPS listeners of an app that has AntTP inside it. The app can open them on random
+/// ports (port 0) before AntTP starts. Clients can connect from then on, and are answered once AntTP is ready.
 #[cfg(not(test))]
-pub async fn run_embedded_server(ant_tp_config: AntTpConfig, ready: tokio::sync::oneshot::Sender<AdminServices>) -> io::Result<()> {
-    run(ant_tp_config, Some(ready)).await
+pub struct Listeners {
+    pub http: std::net::TcpListener,
+    pub https: std::net::TcpListener,
+}
+
+/// What only an app that has AntTP inside it sets.
+#[cfg(not(test))]
+struct Embedded {
+    listeners: Option<Listeners>,
+    ready: tokio::sync::oneshot::Sender<AdminServices>,
+}
+
+/// As [`run_server`], for an app that has AntTP inside it:
+///
+/// - It serves on `listeners` if they are given, rather than on the HTTP and HTTPS addresses in the config.
+/// - Instead of opening the admin port, it sends `ready` the services to choose which apps may write and
+///   to keep contacts, once AntTP listens.
+/// - It leaves signals, such as Ctrl+C, to the app, which stops AntTP with [`stop_server`].
+///
+/// The config needs files and directories of its own, as the defaults are those of an AntTP that the user
+/// runs by itself. If they shared the contacts or permissions, one could undo what was blocked in the other.
+#[cfg(not(test))]
+pub async fn run_embedded_server(ant_tp_config: AntTpConfig, listeners: Option<Listeners>, ready: tokio::sync::oneshot::Sender<AdminServices>) -> io::Result<()> {
+    run(ant_tp_config, Some(Embedded { listeners, ready })).await
 }
 
 /// Runs a server until it is stopped or fails, then stops what it left running.
 #[cfg(not(test))]
-async fn run(ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>) -> io::Result<()> {
+async fn run(ant_tp_config: AntTpConfig, embedded: Option<Embedded>) -> io::Result<()> {
     let background = Arc::new(Background::default());
-    let result = serve(ant_tp_config, admin_services_ready, &background).await;
+    let result = serve(ant_tp_config, embedded, &background).await;
     background.stop().await;
     // it may have ended by itself
     SERVERS.lock().await.retain(|(_, other)| !Arc::ptr_eq(other, &background));
@@ -288,7 +310,14 @@ async fn run(ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::syn
 }
 
 #[cfg(not(test))]
-async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<tokio::sync::oneshot::Sender<AdminServices>>, background: &Arc<Background>) -> io::Result<()> {
+async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, background: &Arc<Background>) -> io::Result<()> {
+    let (listeners, admin_services_ready) = embedded.map(|embedded| (embedded.listeners, embedded.ready)).unzip();
+    let listeners = listeners.flatten();
+    if let Some(listeners) = &listeners {
+        // everything else that needs an address takes it from the config, such as CONNECT
+        ant_tp_config.listen_address = listeners.http.local_addr()?;
+        ant_tp_config.https_listen_address = listeners.https.local_addr()?;
+    }
     // before anything else, as a devnet changes the wallet and directories to use
     let target_network = TargetNetwork::select(&mut ant_tp_config).map_err(startup_error)?;
     let evm_network = target_network.evm_network.clone();
@@ -564,15 +593,16 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
         } else {
             app
         }
-    })
-        .bind(listen_address)?
-        .bind_rustls_0_23(https_listen_address, rustls_config())?;
+    });
+    let actix_server = match listeners {
+        Some(listeners) => actix_server.listen(listeners.http)?.listen_rustls_0_23(listeners.https, rustls_config())?,
+        None => actix_server.bind(listen_address)?.bind_rustls_0_23(https_listen_address, rustls_config())?,
+    };
+    let actix_server = if admin_services_ready.is_some() { actix_server.disable_signals() } else { actix_server };
 
-    if let Some(ready) = admin_services_ready {
-        let _ = ready.send(admin_services);
-    } else {
+    if admin_services_ready.is_none() {
         let has_app_permissions = admin_services.permission_service.is_some();
-        match admin::start(admin_port, &admin_token_file, admin_services) {
+        match admin::start(admin_port, &admin_token_file, admin_services.clone()) {
             Ok(admin_server) => {
                 let _ = background.admin_server.set(admin_server.handle());
                 tokio::spawn(admin_server);
@@ -586,8 +616,12 @@ async fn serve(mut ant_tp_config: AntTpConfig, admin_services_ready: Option<toki
 
     // not held while the server runs, or stop_server could never take it
     SERVERS.lock().await.push((actix_server.handle(), background.clone()));
+    if let Some(ready) = admin_services_ready {
+        // only now, as the app may stop AntTP as soon as it is ready
+        let _ = ready.send(admin_services);
+    }
 
-    info!("Starting Actix (HTTP) listener");
+    info!("Starting Actix listeners on [{}] (HTTP) and [{}] (HTTPS)", listen_address, https_listen_address);
     actix_server.await
 }
 

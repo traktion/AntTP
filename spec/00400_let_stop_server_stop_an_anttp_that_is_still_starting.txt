@@ -1,0 +1,51 @@
+As a developer of an app that has AntTP inside it
+I want to stop AntTP while it is still starting
+So that the user can close the app at any time, without leaving AntTP running
+
+## Background
+
+chromium-anttp will load AntTP as a library (traktion/chromium-anttp#9), and someone may close the browser just after opening it.
+
+`stop_server()` can't stop a server that is still starting. A server is only added to the list that `stop_server()` uses (`SERVERS`) at the end of its startup, once its ports are open. If `stop_server()` is called before that:
+
+- it returns the error "Actix server handle not found or already stopped"
+- AntTP carries on starting. It then serves requests, and resumes network writes that an earlier run left unfinished, which may pay for them
+- if another server in the process is already running, only that one is stopped, and `stop_server()` returns without an error
+
+Startup is usually short, but it opens the disk cache, and on a devnet it waits up to 30 seconds for the nodes to answer.
+
+This comes from reading the code. It hasn't been reproduced in a test yet.
+
+## Proposal
+
+- Add a server to the list as soon as `run_server` or `run_embedded_server` starts to run, rather than once it listens.
+- When a server is stopped during startup, end the startup, then stop and release what it had started, as when a server fails to start (#300).
+- `run_server` and `run_embedded_server` then return `Ok`, as they do after any other stop. An embedded server doesn't send `ready`.
+
+## Acceptance criteria
+
+Given an AntTP that is still starting
+When the app calls `stop_server()`
+Then AntTP doesn't finish starting, and `stop_server()` returns without an error once nothing is left running
+
+Given an AntTP that was stopped while it was starting
+When `stop_server()` returns
+Then its ports are closed, and the queue directory is unlocked
+
+Given an AntTP that was stopped while it was starting, with unfinished network writes from an earlier run
+When it is started again with the same directories
+Then the writes are resumed
+
+Given one server that is running and another that is starting
+When the app calls `stop_server()`
+Then both are stopped
+
+Given no server that is starting or running
+When the app calls `stop_server()`
+Then it returns an error, as now
+
+## Notes
+
+- Follows #390, which changes the same code (#399).
+- Best done before traktion/chromium-anttp#9. Otherwise, the browser has to wait until AntTP is ready before it can stop it.
+- Include tests, docs (`docs/admin.md` describes `stop_server`), the spec file for this issue, and bump the patch version.

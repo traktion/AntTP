@@ -1,6 +1,5 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, dead_code))]
 pub mod admin;
-#[cfg(not(test))]
 mod background;
 pub mod client;
 pub mod config;
@@ -18,7 +17,6 @@ use crate::client::disk_cache_generation::{wipe_if_stale, CACHE_GENERATION};
 use crate::controller::*;
 use actix_files::Files;
 use actix_multipart::form::MultipartFormConfig;
-use actix_web::dev::ServerHandle;
 use actix_web::web::Data;
 use actix_web::{middleware, middleware::Logger, web, App, HttpResponse, HttpServer, Scope};
 /*use ant_evm::EvmNetwork::{ArbitrumOne, ArbitrumSepoliaTest};
@@ -121,10 +119,10 @@ use crate::grpc::crypto_handler::{CryptoHandler, CryptoServiceServer};
 #[cfg(not(grpc_disabled))]
 use crate::grpc::identity_handler::{IdentityHandler, IdentityServiceServer};
 
-/// The servers started in this process, for `stop_server`. A list, as a process can run more than one
-/// server, e.g. in tests.
+/// The servers starting or running in this process, for `stop_server`. A list, as a process can run
+/// more than one server, e.g. in tests.
 #[cfg(not(test))]
-static SERVERS: Lazy<Mutex<Vec<(ServerHandle, Arc<Background>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static SERVERS: Lazy<std::sync::Mutex<Vec<Arc<Background>>>> = Lazy::new(|| std::sync::Mutex::new(Vec::new()));
 
 /// Largest multipart form accepted (whole archive uploads), matching the file limit of `ArchiveForm`.
 const MULTIPART_TOTAL_LIMIT: usize = 1_000_000_000;
@@ -301,11 +299,20 @@ pub async fn run_embedded_server(ant_tp_config: AntTpConfig, listeners: Option<L
 /// Runs a server until it is stopped or fails, then stops what it left running.
 #[cfg(not(test))]
 async fn run(ant_tp_config: AntTpConfig, embedded: Option<Embedded>) -> io::Result<()> {
+    struct Finish(Arc<Background>);
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            // it may have ended by itself, or been dropped before finishing
+            SERVERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|other| !Arc::ptr_eq(other, &self.0));
+            self.0.mark_done();
+        }
+    }
+
     let background = Arc::new(Background::default());
+    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).push(background.clone());
+    let _finish = Finish(background.clone());
     let result = serve(ant_tp_config, embedded, &background).await;
     background.stop().await;
-    // it may have ended by itself
-    SERVERS.lock().await.retain(|(_, other)| !Arc::ptr_eq(other, &background));
     result
 }
 
@@ -352,6 +359,10 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
     }
     let hybrid_cache_data: Data<HybridCache<String, Vec<u8>>> = Data::new(build_foyer_cache(&ant_tp_config).await);
     let _ = background.hybrid_cache.set(hybrid_cache_data.clone());
+    // let the cache finish opening so it can be closed cleanly, then stop before connecting or resuming writes
+    if background.is_stopping() {
+        return Ok(());
+    }
     let stored_chunks = StoredChunks::new(hybrid_cache_data.clone(), target_network.id(), ant_tp_config.stored_chunk_expiry);
     let client_harness = ClientHarness::new(target_network.clone(), ant_tp_config.clone(), queue_store.clone()).with_stored_chunks(stored_chunks);
     let stop_connecting = client_harness.stopping();
@@ -365,7 +376,12 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
         Data::new(Wallet::new_with_random_wallet(evm_network))
     };
     if target_network.devnet.is_some() {
-        check_devnet(&client_harness_data, &evm_wallet_data, DEVNET_TIMEOUT).await.map_err(startup_error)?;
+        let Some(result) = background.stopping().run_until_cancelled(
+            check_devnet(&client_harness_data, &evm_wallet_data, DEVNET_TIMEOUT)
+        ).await else {
+            return Ok(());
+        };
+        result.map_err(startup_error)?;
         info!("Connected to the devnet");
     }
     
@@ -614,8 +630,11 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
     }
     let actix_server = actix_server.run();
 
-    // not held while the server runs, or stop_server could never take it
-    SERVERS.lock().await.push((actix_server.handle(), background.clone()));
+    if !background.set_running(actix_server.handle()) {
+        // stop_server was called while Actix was starting; poll the server while stopping it
+        let _ = tokio::join!(actix_server.handle().stop(false), actix_server);
+        return Ok(());
+    }
     if let Some(ready) = admin_services_ready {
         // only now, as the app may stop AntTP as soon as it is ready
         let _ = ready.send(admin_services);
@@ -739,25 +758,21 @@ async fn build_foyer_cache(app_config: &AntTpConfig) -> HybridCache<String, Vec<
     }
 }
 
-/// Stops every server started in this process, along with its background tasks. Requests that are being
-/// answered may take up to 30 seconds to finish.
+/// Stops every server starting or running in this process, along with its background tasks.
+/// Requests that are being answered may take up to 30 seconds to finish.
 ///
-/// Once this returns, nothing is being paid for or uploaded, and the queue and cache directories can be
-/// used again, so a server can be started again in the same process. Network writes that have not
-/// finished stay in the queue directory, and the next server that uses it resumes them.
+/// Once this returns, nothing is still starting, being paid for or uploaded, all ports are closed,
+/// and the queue and cache directories can be used again, so a server can be started again in the
+/// same process. Network writes that have not finished stay in the queue directory, and the next
+/// server that uses it resumes them.
 #[cfg(not(test))]
 pub async fn stop_server() -> Result<(), String> {
-    let servers: Vec<_> = SERVERS.lock().await.drain(..).collect();
+    let servers: Vec<_> = SERVERS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
     if servers.is_empty() {
         return Err("Actix server handle not found or already stopped".to_string());
     }
-    futures_util::future::join_all(servers.into_iter().map(|(handle, background)| async move {
-        // first, so that gRPC takes no more calls while HTTP requests finish
-        background.listeners.start_stopping();
-        info!("Stopping Actix server gracefully...");
-        handle.stop(true).await;
-        info!("Actix server stopped");
-        background.stop().await;
+    futures_util::future::join_all(servers.into_iter().map(|background| async move {
+        background.request_stop().await;
     })).await;
     Ok(())
 }

@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use actix_web::rt::task::JoinHandle;
 use anttp::config::anttp_config::AntTpConfig;
+use anttp::config::target_network::TargetNetwork;
 use anttp::Listeners;
 use clap::Parser;
 use common::{send, send_json, str_field, Api, TestServer};
+use serde_json::json;
 
 /// A well-known key that holds nothing. Network writes are only kept for a server with a wallet, and
 /// this one is never used, as the server can't connect.
@@ -71,6 +73,131 @@ impl Server {
 fn assert_queue_is_released(config: &AntTpConfig) {
     let lock = File::options().write(true).open(Path::new(&config.queue_directory).join("queue.lock")).unwrap();
     lock.try_lock().expect("the queue directory is still locked");
+}
+
+fn assert_queue_is_locked(config: &AntTpConfig) {
+    let lock = File::options().write(true).open(Path::new(&config.queue_directory).join("queue.lock")).unwrap();
+    assert!(lock.try_lock().is_err(), "expected the queue directory to be locked while starting");
+}
+
+/// Config pointing at a devnet manifest whose peers never answer and whose payment RPC holds
+/// connections open, keeping startup in `check_devnet` until stopped.
+fn devnet_config(directory: &Path, rpc_address: std::net::SocketAddr) -> (AntTpConfig, AntTpConfig) {
+    let manifest_path = directory.join("devnet-manifest.json");
+    let manifest = json!({
+        "base_port": 20000,
+        "node_count": 25,
+        "data_dir": "/tmp/devnet",
+        "created_at": "2026-12-31T00:00:00Z",
+        "bootstrap": ["/ip4/127.0.0.1/udp/9/quic"],
+        "evm": {
+            "rpc_url": format!("http://{}/", rpc_address),
+            "wallet_private_key": format!("0x{}", WALLET_KEY),
+            "payment_token_address": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+            "payment_vault_address": "0x8464135c8F25Da09e49BC8782676a84730C318bC",
+        },
+    });
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+    let path = |name: &str| directory.join(name).to_string_lossy().into_owned();
+    let addresses: Vec<String> = [(); 4].map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).iter()
+        .map(|listener| listener.local_addr().unwrap().to_string()).collect();
+    let admin_port = addresses[3].rsplit(':').next().unwrap();
+    let config = AntTpConfig::try_parse_from([
+        "anttp", "--listen-address", &addresses[0], "--https-listen-address", &addresses[1], "--grpc-listen-address", &addresses[2],
+        "--map-cache-directory", &path("cache"), "--queue-directory", &path("queue"),
+        "--immutable-disk-cache-size", "64", "--devnet-manifest", manifest_path.to_str().unwrap(),
+        "--admin-port", admin_port, "--admin-token-file", &path("admin-token"), "--contacts-file", &path("contacts.json"),
+    ]).unwrap();
+    let mut resolved = config.clone();
+    TargetNetwork::select(&mut resolved).unwrap();
+    (config, resolved)
+}
+
+/// Tests stopping servers while they are still starting (alone, with unfinished writes, and alongside
+/// a running server), as well as stopping when nothing is starting or running.
+async fn assert_stop_during_startup(directory: &Path) {
+    assert!(anttp::stop_server().await.is_err(), "stop_server must fail when nothing is starting or running");
+
+    let startup_dir = directory.join("startup-stop");
+    std::fs::create_dir_all(&startup_dir).unwrap();
+    let rpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (devnet_cfg, resolved_cfg) = devnet_config(&startup_dir, rpc.local_addr().unwrap());
+
+    // seed an unfinished network write in the devnet's queue and cache directories
+    let mut seed_cfg = config(&startup_dir);
+    seed_cfg.queue_directory = resolved_cfg.queue_directory.clone();
+    seed_cfg.map_cache_directory = resolved_cfg.map_cache_directory.clone();
+    let (seeder, server) = start(&seed_cfg).await;
+    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunk").body("queued before startup stop"), 201).await;
+    let command_id = created["command_ids"][0].clone();
+    assert!(!command_id.is_null(), "{}", created);
+    seeder.stop().await;
+    assert_eq!(queued(&resolved_cfg, "commands"), 1);
+
+    // start an embedded server with open listeners and stop it while it waits in check_devnet
+    let listeners = Listeners { http: TcpListener::bind("127.0.0.1:0").unwrap(), https: TcpListener::bind("127.0.0.1:0").unwrap() };
+    let (http_addr, https_addr) = (listeners.http.local_addr().unwrap(), listeners.https.local_addr().unwrap());
+    let (sender, mut ready) = tokio::sync::oneshot::channel();
+    let mut embedded = actix_web::rt::spawn(anttp::run_embedded_server(devnet_cfg.clone(), Some(listeners), sender));
+
+    // accept and hold the RPC connection so we know startup opened the queue and cache and reached check_devnet
+    let (_rpc_conn, _) = tokio::select! {
+        accepted = tokio::time::timeout(Duration::from_secs(15), rpc.accept()) => {
+            accepted.expect("server did not reach check_devnet").unwrap()
+        }
+        ended = &mut embedded => {
+            panic!("embedded server exited before reaching check_devnet: {:?}", ended);
+        }
+    };
+    assert_queue_is_locked(&resolved_cfg);
+    assert!(ready.try_recv().is_err(), "embedded server must not be ready while still starting");
+
+    let stop_started = Instant::now();
+    anttp::stop_server().await.unwrap();
+    assert!(stop_started.elapsed() < Duration::from_secs(15), "stopping during startup took {:?}", stop_started.elapsed());
+    assert_queue_is_released(&resolved_cfg);
+    for address in [http_addr, https_addr, devnet_cfg.grpc_listen_address] {
+        assert!(TcpStream::connect(address).is_err(), "still listening on [{}]", address);
+    }
+    embedded.await.unwrap().unwrap();
+    assert!(ready.await.is_err(), "embedded server stopped during startup must not send ready");
+    drop(_rpc_conn);
+
+    // starting again with the same directories resumes the unfinished write
+    let (resumed, server) = start(&seed_cfg).await;
+    let commands = send_json(Api::new(&server, "disk").get("http://v1.rest.api/command"), 200).await;
+    assert_eq!((&commands["total"], &commands["items"][0]["id"]), (&1.into(), &command_id), "{}", commands);
+    resumed.stop().await;
+
+    // one running server and one starting server: stop_server stops both
+    let running_dir = directory.join("running-alongside-starting");
+    std::fs::create_dir_all(&running_dir).unwrap();
+    let running_cfg = config(&running_dir);
+    let (running, _) = start(&running_cfg).await;
+
+    let (sender, ready) = tokio::sync::oneshot::channel();
+    let starting = actix_web::rt::spawn(anttp::run_embedded_server(devnet_cfg.clone(), None, sender));
+    let (_rpc_conn, _) = tokio::time::timeout(Duration::from_secs(15), rpc.accept())
+        .await.expect("second server did not reach check_devnet").unwrap();
+    assert_queue_is_locked(&resolved_cfg);
+
+    let stop_started = Instant::now();
+    anttp::stop_server().await.unwrap();
+    assert!(stop_started.elapsed() < Duration::from_secs(20), "stopping both servers took {:?}", stop_started.elapsed());
+    assert_queue_is_released(&running_cfg);
+    assert_queue_is_released(&resolved_cfg);
+    let running_admin = ([127, 0, 0, 1], running_cfg.admin_port).into();
+    for address in [running_cfg.listen_address, running_cfg.https_listen_address, running_cfg.grpc_listen_address, running_admin,
+        devnet_cfg.listen_address, devnet_cfg.https_listen_address, devnet_cfg.grpc_listen_address] {
+        assert!(TcpStream::connect(address).is_err(), "still listening on [{}]", address);
+    }
+    running.task.await.unwrap().unwrap();
+    starting.await.unwrap().unwrap();
+    assert!(ready.await.is_err(), "starting server must not send ready");
+    drop(_rpc_conn);
+
+    assert!(anttp::stop_server().await.is_err(), "stop_server must fail once all servers have stopped");
 }
 
 /// The UDP sockets this process has open, which only a P2P node uses.
@@ -142,6 +269,11 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
         // SAFETY: nothing else runs yet that reads the environment
         unsafe { std::env::set_var(variable, directory.path()) };
     }
+    // ensure local devnet RPC checks reach our loopback listener even if HTTP_PROXY is set
+    for variable in ["NO_PROXY", "no_proxy"] {
+        // SAFETY: nothing else runs yet that reads the environment
+        unsafe { std::env::set_var(variable, "127.0.0.1,localhost") };
+    }
     let config = config(directory.path());
 
     let (first, server) = start(&config).await;
@@ -195,4 +327,6 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
         // not whether its sockets are closed, as saorsa-transport leaves them open after any shutdown
         assert_eq!(NODES_SHUT_DOWN.load(Ordering::SeqCst), 1, "the node was left running");
     }
+
+    assert_stop_during_startup(directory.path()).await;
 }

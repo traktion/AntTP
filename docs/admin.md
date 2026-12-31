@@ -140,7 +140,7 @@ You can use the address straight away: clients that connect before AntTP is read
 
 AntTP leaves signals such as Ctrl+C and SIGTERM to your app.
 
-To stop AntTP, call `anttp::stop_server`. It stops every AntTP server in the process. Requests that are being answered have up to 30 seconds to finish. Once it returns, nothing is being paid for or uploaded, so AntTP can be started again in the same process, with the same directories. Writes that haven't finished are kept, and are [resumed](rest.md) by the next start.
+To stop AntTP, call `anttp::stop_server`. It stops every AntTP server in the process, including any that are still starting (which then return `Ok` without sending `AdminServices` to `ready`). Requests that are being answered have up to 30 seconds to finish. Once it returns, all ports are closed and nothing is still starting, being paid for or uploaded, so AntTP can be started again in the same process, with the same directories. Writes that haven't finished are kept, and are [resumed](rest.md) by the next start.
 
 ---
 [<< Previous](mcp.md) | [Up](../README.md) | [Next >>](roadmap.md)

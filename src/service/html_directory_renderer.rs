@@ -159,12 +159,11 @@ fn format_size(size: u64) -> String {
 mod tests {
     use super::*;
     use crate::model::archive::Archive;
-    use std::collections::HashMap;
     use ant_core::data::XorName;
 
     #[test]
     fn test_render_empty_archive() {
-        let archive = Archive::new(HashMap::new(), vec![]);
+        let archive = Archive::new(vec![]);
         let output = HtmlDirectoryRenderer::render(&archive, "test/".to_string());
         assert!(output.contains("Index of /test/"));
         assert!(output.contains("<table>"));
@@ -173,36 +172,30 @@ mod tests {
     #[test]
     fn test_render_relative_links() {
         use crate::model::archive::DataAddressOffset;
-        
-        let mut map = HashMap::new();
-        let addr = XorName::default();
-        
-        // Root file
-        map.insert("file1.txt".to_string(), DataAddressOffset {
-            content_address: None,
-            path: "file1.txt".to_string(),
-            data_address: addr,
-            offset: 0,
-            size: 100,
-            modified: 0,
-            signature: None,
-            signer_document: None,
-        });
-        
-        // Subdirectory file
-        map.insert("dir1/file2.txt".to_string(), DataAddressOffset {
-            content_address: None,
-            path: "dir1/file2.txt".to_string(),
-            data_address: addr.clone(),
-            offset: 0,
-            size: 200,
-            modified: 0,
-            signature: None,
-            signer_document: None,
-        });
 
-        let vec = map.values().cloned().collect();
-        let archive = Archive::new(map, vec);
+        let addr = XorName::default();
+        let archive = Archive::new(vec![
+            DataAddressOffset {
+                content_address: None,
+                path: "file1.txt".to_string(),
+                data_address: addr,
+                offset: 0,
+                size: 100,
+                modified: 0,
+                signature: None,
+                signer_document: None,
+            },
+            DataAddressOffset {
+                content_address: None,
+                path: "dir1/file2.txt".to_string(),
+                data_address: addr,
+                offset: 0,
+                size: 200,
+                modified: 0,
+                signature: None,
+                signer_document: None,
+            },
+        ]);
 
         // Test root listing
         let output_root = HtmlDirectoryRenderer::render(&archive, "".to_string());
@@ -228,7 +221,7 @@ mod tests {
 
     #[test]
     fn test_visited_links_css() {
-        let archive = Archive::new(HashMap::new(), vec![]);
+        let archive = Archive::new(vec![]);
         let output = HtmlDirectoryRenderer::render(&archive, "".to_string());
         assert!(output.contains("a:visited {"));
         assert!(output.contains("color: #551A8B;"));

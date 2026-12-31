@@ -6,7 +6,7 @@ use crate::admin::admin;
 use crate::archive::create_archive;
 use crate::common::{call_tool, mcp_client, send, send_json, str_field, unique_name, Api, TestServer};
 use crate::file::tar_with_index;
-use crate::identity::{create_identity, identity_of_its_own, identity_rotating_to_app_key, server_with_own_key, sign_with};
+use crate::identity::{create_identity, identity_of_its_own, identity_rotating_to_app_key, server_with_own_key, server_with_seed, sign_with};
 
 const FILTER: &str = "x-identity-filter";
 
@@ -217,4 +217,34 @@ async fn unmodified_content_is_cached_as_its_name_now_says() {
         assert!(header(&unmodified, "cache-control").contains(expected), "{}", header(&unmodified, "cache-control"));
         assert!(!header(&unmodified, "expires").is_empty());
     }
+}
+
+#[tokio::test]
+async fn cached_archive_index_respects_blocked_signer_and_name_change() {
+    let server = server_with_seed("filter-cached-index", &unique_name("cached-index-seed"), vec!["--cached-mutable-ttl".to_string(), "0".to_string()]);
+    let api = Api::new(&server, "disk");
+    let identity = str_field(&create_identity(&api).await, "document").to_string();
+    let archive_a = create_archive(&api, &[("one.txt", "archive a one"), ("two.txt", "archive a two")]).await;
+    let archive_b = create_archive(&api, &[("one.txt", "archive b one")]).await;
+    let name = unique_name("cached-index");
+    send_json(api.post("http://v1.rest.api/pnr/mutable").json(&json!({ "name": name, "is_signed": false,
+        "records": { "": { "address": archive_a, "record_type": "A", "ttl": 60 } } })), 201).await;
+
+    // Warm the decoded archive index in memory by reading multiple files and checking 304.
+    assert_eq!(send(api.get(&format!("http://{}/one.txt", name)), 200).await.text().await.unwrap(), "archive a one");
+    assert_eq!(send(api.get(&format!("http://{}/two.txt", name)), 200).await.text().await.unwrap(), "archive a two");
+    let etag_a = format!("\"{}\"", archive_a);
+    send(api.get(&format!("http://{}/two.txt", name)).header("if-none-match", &etag_a), 304).await;
+
+    // Blocking the signer immediately refuses the next request even though the index is in memory.
+    add_contact(&server, &identity, "blocked").await;
+    refused(api.get(&format!("http://{}/two.txt", name)), "blocked").await;
+    refused(api.get(&format!("http://{}/two.txt", name)).header("if-none-match", &etag_a), "blocked").await;
+
+    // Unblocking and pointing the name to another archive immediately serves the new archive.
+    set_state(&server, &identity, "known").await;
+    send_json(api.put(&format!("http://v1.rest.api/pnr/{}", name)).json(&json!({ "name": name, "is_signed": false,
+        "records": { "": { "address": archive_b, "record_type": "A", "ttl": 60 } } })), 200).await;
+    assert_eq!(send(api.get(&format!("http://{}/one.txt", name)), 200).await.text().await.unwrap(), "archive b one");
+    send(api.get(&format!("http://{}/two.txt", name)), 404).await;
 }

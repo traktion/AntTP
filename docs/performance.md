@@ -14,7 +14,8 @@ AntTP caches immutable data (chunks, and the archives and data maps made from th
 
 | Layer | Option | Holds | Survives an idle disconnect? |
 | :--- | :--- | :--- | :--- |
-| Hybrid cache, memory | `--immutable-memory-cache-size` (slots, default `32`) | Chunks, archives, and pointer and name lookups. A slot holds one entry: a chunk is up to 4 MB. | Yes |
+| Decoded archive index cache, memory | Sized automatically from `--immutable-memory-cache-size` (2 MB per slot, default 64 MB; `0` disables) | Decoded archive indexes (`Arc<Archive>`), bounded by size in bytes so repeated requests for files in large archives don't re-decode or copy the index | Yes (serialised copy stays in the hybrid cache across restarts) |
+| Hybrid cache, memory | `--immutable-memory-cache-size` (slots, default `32`) | Chunks, serialised archive indexes, and pointer and name lookups. A slot holds one entry: a chunk is up to 4 MB. | Yes |
 | Hybrid cache, disk | `--immutable-disk-cache-size` (MB, default `1024`) | The same entries, on disk in `--map-cache-directory` | Yes, and across restarts |
 | ant-core chunk cache | `--ant-core-chunk-cache-size` (chunks, default `1`) | Chunks fetched by the ant-core client | No: it is dropped with the client |
 
@@ -126,7 +127,7 @@ If AntTP tries to read a chunk and the network doesn't have it, the chunk is for
 
 ## Tuning
 
-*   **Memory cache size (`--immutable-memory-cache-size`):** each slot holds up to one 4 MB chunk. Allow for slots × 4 MB of memory, plus the streaming buffers (see peak memory below). If you often re-read media, size it to hold the files you re-read most. The hybrid cache evicts the least frequently used entries (LFU), which held up well under seeking in the benchmarks.
+*   **Memory cache size (`--immutable-memory-cache-size`):** each slot holds up to one 4 MB chunk, and also adds 2 MB to the separate memory-only decoded archive index cache (64 MB at the default of 32 slots). Allow for slots × 4 MB of chunk memory plus the decoded archive index budget and streaming buffers (see peak memory below). If you often re-read media, size it to hold the files you re-read most. Both memory caches evict the least frequently used entries (LFU), which held up well under seeking in the benchmarks.
 *   **Shards:** the memory cache is split into shards so concurrent reads don't contend. AntTP uses up to one shard per download thread, but keeps at least 8 slots in each shard. Each shard gets an equal share of the slots, and with too many small shards a file's chunks would push each other out.
 *   **Disk cache size (`--immutable-disk-cache-size`):** a cheap way to keep a large working set across idle disconnects and restarts.
 *   **Turning caching off:** `--immutable-memory-cache-size 0 --immutable-disk-cache-size 0` turns the hybrid cache off, which is useful for measuring network performance. Data stored with `x-store-type: disk` isn't kept in this mode. ant-core keeps at least 1 chunk, because `--ant-core-chunk-cache-size 0` means its default of 1,024 rather than off.

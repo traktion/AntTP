@@ -1,0 +1,76 @@
+As an AntTP user
+I want AntTP to keep the decoded indexes of archives in memory
+So that sites with large archives load quickly, even though browsers check signed files on every use
+
+## Background
+
+AntTP reads the index of an archive for each request for a file in it. The parsed index is cached in foyer by the address of the archive, but as serialised bytes (`HybridCache<String, Vec<u8>>`), so each request decodes all of it again. `get_archive_info` then copies the archive twice more.
+
+This already slows down `200`s. #393 makes it matter for `304`s too:
+
+- The index is read before each `304`, to find out who signed the file and how long it can be cached
+- Signed content is sent with `no-cache`, so that a block works straight away, which means that browsers ask for a `304` each time they use a file
+
+### Measurements
+
+Release builds from before (`aa6865c`) and after (`3dd92ae`) the review changes of #393, with everything cached and nobody blocked. Times are the median of requests sent one at a time:
+
+| Content | `304` before | `304` after | `200` before | `200` after |
+|---|---|---|---|---|
+| Archive of 1 file | 0.14 ms | 0.14 ms | 0.28 ms | 0.24 ms |
+| Archive of 100 files | 0.13 ms | 0.52 ms | 2.30 ms | 2.06 ms |
+| Archive of 1,000 files | 0.13 ms | 11.17 ms | 24.63 ms | 26.32 ms |
+| Data that isn't in an archive | 0.13 ms | 0.22 ms | 1.15 ms | 1.42 ms |
+
+With 6 clients at once, an archive of 1,000 files went from about 10,200 to 150 `304`s per second.
+
+Every file had a signature of the real length, and was a few bytes long. This was one run of each build on a machine that was fairly busy, so small differences mean little.
+
+## Design
+
+- Add a memory-only foyer `Cache` from the address of an archive to its decoded `Arc<Archive>`. The serialised copy stays in the hybrid cache behind it, so indexes are still there after a restart
+- Use the address of the archive as the key, not a hash of the index, which would have to be loaded first. The address is a hash of the content, so an entry can never be out of date
+- Pass the `Arc` through the request (`ResolvedAddress`, `ArchiveService`, `ArchiveHelper`) instead of copying the archive
+- Limit the cache by size, not by the number of entries. A signature is about 6.6 KB as hex, and `Archive` holds each file twice, in a map and a list, so 1,000 signed files take at least 13 MB
+- Holding each file once would halve that, and holding signatures as bytes would about halve it again
+
+## Requirements
+
+Given the index of an archive was decoded for an earlier request, and is still in memory
+When another file in the archive is requested
+Then the index isn't decoded or copied again
+
+Given the decoded indexes reach the size limit
+When another is added
+Then those chosen by the eviction policy are removed, and are decoded again when they are next needed
+
+Given an index is in memory
+When its signer is blocked, or a name is changed to lead to another archive
+Then the next request takes that into account, as only the index is cached, not whether the content may be shown
+
+Given the index of an archive can't be read
+When a file in it is requested
+Then the error isn't cached
+
+Given the memory cache is disabled with `--immutable-memory-cache-size 0`
+When a file in an archive is requested
+Then its decoded index isn't kept in memory
+
+## Notes
+
+- Depends on #393. Related to #346, which limits the existing memory cache by bytes
+- Repeat the measurements above. A `304` from an archive of 1,000 files should take nearly as long as from an archive of 1 file
+- Sites with an `app-conf.json` still have it read and parsed for each request. It could be cached in the same way later
+- If this isn't enough, signed content could be sent with a short `max-age`, e.g. 60 seconds or the TTL of the name if that is shorter. A block could then take that long to reach what a browser already has, so it isn't part of this issue
+- Include tests, docs for any new option, the spec file for this issue, and bump the patch version
+
+## Amendments
+
+- The decoded archive index cache is sized automatically from `--immutable-memory-cache-size` at 2 MiB per slot (64 MiB at the default of 32 slots), with no new CLI option. Setting `--immutable-memory-cache-size 0` disables it.
+- Release benchmark measurements after implementation (median of 200 sequential requests, cached, nobody blocked):
+  - Archive of 1 file: `304` 0.13 ms, `200` 0.25 ms
+  - Archive of 100 files: `304` 0.16 ms, `200` 0.30 ms
+  - Archive of 1,000 files: `304` 0.13 ms, `200` 1.32 ms
+  - Data not in an archive: `304` 0.22 ms, `200` 0.28 ms
+  - 6 concurrent clients on 1,000-file archive `304`s: 9,932 req/s
+

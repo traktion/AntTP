@@ -1,21 +1,108 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
+use std::mem::size_of;
 use ant_core::data::XorName;
 use bytes::Bytes;
 use hex::FromHex;
 use log::{debug, error};
 use saorsa_pqc::api::sig::MlDsaSecretKey;
 use saorsa_pqc::ml_dsa_65;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::model::path_detail::{PathDetail, PathDetailType};
 
-#[derive(Clone,Serialize,Deserialize)]
-pub struct Archive {
-    data_address_offsets_map: HashMap<String, DataAddressOffset>,
-    data_address_offsets_vec: Vec<DataAddressOffset>,
+/// Signature of a file in an archive index. Stored as raw bytes when it is valid lowercase hex
+/// (halving memory for 3,309-byte ML-DSA-65 signatures), or as the original text otherwise so
+/// non-canonical values still mark the file as signed and round-trip when the archive is rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveSignature {
+    #[serde(with = "boxed_bytes")]
+    Bytes(Box<[u8]>),
+    Text(String),
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
+impl ArchiveSignature {
+    pub fn from_index(signature: &str) -> Self {
+        if !signature.bytes().any(|b| b.is_ascii_uppercase())
+            && let Ok(bytes) = hex::decode(signature)
+        {
+            Self::Bytes(bytes.into_boxed_slice())
+        } else {
+            Self::Text(signature.to_string())
+        }
+    }
+
+    pub fn to_hex(&self) -> String {
+        match self {
+            Self::Bytes(bytes) => hex::encode(bytes),
+            Self::Text(text) => text.clone(),
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Text(text) => text.capacity(),
+        }
+    }
+}
+
+/// Serialises a `Box<[u8]>` as MessagePack binary rather than a sequence of integers.
+mod boxed_bytes {
+    use std::fmt;
+    use serde::{Deserializer, Serializer};
+    use serde::de::{self, SeqAccess, Visitor};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Box<[u8]>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Box<[u8]>;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a byte buffer")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec().into_boxed_slice())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v.into_boxed_slice())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element()? {
+                    vec.push(byte);
+                }
+                Ok(vec.into_boxed_slice())
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+#[derive(Clone)]
+pub struct Archive {
+    entries: Vec<DataAddressOffset>,
+    path_index: HashMap<String, usize>,
+    memory_size: usize,
+}
+
+impl Serialize for Archive {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Archive {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<DataAddressOffset>::deserialize(deserializer)?;
+        Ok(Self::new(entries))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataAddressOffset {
     /// Address of the data holding the file: the tar, as files are read from within it.
     pub data_address: XorName,
@@ -27,11 +114,23 @@ pub struct DataAddressOffset {
     pub offset: u64,
     pub size: u64,
     pub modified: u64,
-    pub signature: Option<String>,
+    pub signature: Option<ArchiveSignature>,
     /// Address of the identity document holding the key that made the signature, as the index
     /// says. It is not signed: the signature is only valid for the key of the right document.
     #[serde(default)]
     pub signer_document: Option<String>,
+}
+
+impl DataAddressOffset {
+    pub fn signature_hex(&self) -> Option<String> {
+        self.signature.as_ref().map(ArchiveSignature::to_hex)
+    }
+
+    fn heap_size(&self) -> usize {
+        self.path.capacity()
+            + self.signature.as_ref().map_or(0, ArchiveSignature::heap_size)
+            + self.signer_document.as_ref().map_or(0, String::capacity)
+    }
 }
 
 /// What signs the files added to an archive: the app key, and the address of its identity
@@ -62,7 +161,7 @@ pub struct KeptSignature(Option<(XorName, String, Option<String>)>);
 
 impl KeptSignature {
     fn of(file: &DataAddressOffset) -> Self {
-        KeptSignature(file.content_address.zip(file.signature.clone())
+        KeptSignature(file.content_address.zip(file.signature_hex())
             .map(|(content_address, signature)| (content_address, signature, file.signer_document.clone())))
     }
 
@@ -78,13 +177,33 @@ impl KeptSignature {
 }
 
 impl Archive {
-    pub fn new(data_address_offsets_map: HashMap<String, DataAddressOffset>, data_address_offsets_vec: Vec<DataAddressOffset>) -> Self {
-        Archive { data_address_offsets_map, data_address_offsets_vec }
+    pub fn new(mut entries: Vec<DataAddressOffset>) -> Self {
+        entries.shrink_to_fit();
+        let mut path_index = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            path_index.insert(entry.path.clone(), index);
+        }
+        path_index.shrink_to_fit();
+        let memory_size = Self::estimate_memory_size(&entries, &path_index);
+        Archive { entries, path_index, memory_size }
+    }
+
+    fn estimate_memory_size(entries: &Vec<DataAddressOffset>, path_index: &HashMap<String, usize>) -> usize {
+        let entries_bytes = entries.capacity() * size_of::<DataAddressOffset>()
+            + entries.iter().map(DataAddressOffset::heap_size).sum::<usize>();
+        let map_buckets = (path_index.capacity() * 8 / 7).max(path_index.capacity());
+        let map_bytes = map_buckets * (size_of::<(String, usize)>() + 1)
+            + path_index.keys().map(String::capacity).sum::<usize>();
+        size_of::<Self>() + entries_bytes + map_bytes
+    }
+
+    /// Estimated memory taken by this decoded archive, in bytes, for size-bounded caching.
+    pub fn memory_size(&self) -> usize {
+        self.memory_size
     }
 
     pub fn build_from_tar(tar_data_addr: &XorName, data: Bytes) -> Self {
-        let mut data_address_offsets_map = HashMap::new();
-        let mut data_address_offsets_vec = Vec::new();
+        let mut entries = Vec::new();
         match String::from_utf8(data.to_vec()) {
             Ok(tar_index) => {
                 let mut entry_counter = 1;
@@ -92,16 +211,15 @@ impl Archive {
                     if entry.is_empty() {
                         continue;
                     }
-                    let entry_str = entry.to_string();
-                    let parts = entry_str.split(' ').collect::<Vec<&str>>();
+                    let parts = entry.split(' ').collect::<Vec<&str>>();
                     debug!("parts: [{:?}]", parts);
                     if parts.len() < 3 {
                         continue;
                     }
 
-                    let path_string = Self::sanitise_path(parts.get(0).expect("path missing from tar"));
-                    let offset = parts.get(1).expect("offset missing from tar").parse::<u64>().unwrap_or_else(|_| 0);
-                    let size = parts.get(2).expect("size missing from tar").parse::<u64>().unwrap_or_else(|_| 0);
+                    let path_string = Self::sanitise_path(parts[0]);
+                    let offset = parts[1].parse::<u64>().unwrap_or(0);
+                    let size = parts[2].parse::<u64>().unwrap_or(0);
                     let xorname_hex = parts.get(3);
                     let signature = parts.get(4);
                     let signer_document = parts.get(5);
@@ -111,19 +229,15 @@ impl Archive {
                     let data_address_offset = DataAddressOffset {
                         data_address: *tar_data_addr,
                         content_address,
-                        path: path_string.clone(),
+                        path: path_string,
                         offset,
                         size,
                         modified: entry_counter, // note: use a counter to derive date sequence by archive file order, as times are only embedded in the tar file itself
-                        signature: signature.map(|s| s.to_string()),
+                        signature: signature.map(|s| ArchiveSignature::from_index(s)),
                         signer_document: signer_document.map(|s| s.to_string()),
                     };
-                    debug!("insert into archive: path_string [{}], data address offset: [{:?}]", path_string, data_address_offset);
-                    data_address_offsets_map.insert(
-                        path_string.clone(),
-                        data_address_offset.clone()
-                    );
-                    data_address_offsets_vec.push(data_address_offset);
+                    debug!("insert into archive: path_string [{}], data address offset: [{:?}]", data_address_offset.path, data_address_offset);
+                    entries.push(data_address_offset);
                     entry_counter += 1;
                 }
             },
@@ -131,8 +245,8 @@ impl Archive {
                 error!("Failed to parse public data for tar index [{}]", err);
             }
         }
-        debug!("data_address_offsets size [{}]", data_address_offsets_map.len());
-        Archive::new(data_address_offsets_map, data_address_offsets_vec)
+        debug!("data_address_offsets size [{}]", entries.len());
+        Archive::new(entries)
     }
 
     pub fn sanitise_path(path: &str) -> String {
@@ -188,9 +302,13 @@ impl Archive {
             .unwrap_or_default()
     }
 
-    pub fn find_file(&self, search_key: &String) -> Option<&DataAddressOffset> {
-        let search_key = Archive::sanitise_path(&search_key);
-        self.data_address_offsets_map.get(&search_key)
+    pub fn find_file(&self, search_key: &str) -> Option<&DataAddressOffset> {
+        let search_key = if !search_key.contains('\\') && !search_key.starts_with("./") && !search_key.starts_with('/') {
+            Cow::Borrowed(search_key)
+        } else {
+            Cow::Owned(Archive::sanitise_path(search_key))
+        };
+        self.path_index.get(search_key.as_ref()).map(|&index| &self.entries[index])
     }
 
     pub fn list_dir(&self, search_key: String) -> Vec<PathDetail> {
@@ -207,7 +325,7 @@ impl Archive {
         let mut vec = vec![];
         let mut map = HashMap::new();
 
-        for data_address_offset in &self.data_address_offsets_vec {
+        for data_address_offset in &self.entries {
             let path_parts = &data_address_offset.path.split("/").collect::<Vec<&str>>();
 
             debug!("search_key_parts.len(): {}, path_parts.len(): {}", search_key_parts.len(), path_parts.len());
@@ -266,12 +384,8 @@ impl Archive {
         vec
     }
 
-    pub fn map(&self) -> &HashMap<String, DataAddressOffset> {
-        &self.data_address_offsets_map
-    }
-
-    pub fn vec(&self) -> &Vec<DataAddressOffset> {
-        &self.data_address_offsets_vec
+    pub fn vec(&self) -> &[DataAddressOffset] {
+        &self.entries
     }
 }
 
@@ -298,14 +412,14 @@ mod tests {
         let tar_content = "file1.txt 100 50\nfolder/file2.txt 200 60\n";
         let data = Bytes::from(tar_content);
         let addr = create_test_data_address();
-        
+
         let archive = Archive::build_from_tar(&addr, data);
-        
-        assert_eq!(archive.map().len(), 2);
-        assert!(archive.find_file(&"file1.txt".to_string()).is_some());
-        assert!(archive.find_file(&"folder/file2.txt".to_string()).is_some());
-        
-        let file1 = archive.find_file(&"file1.txt".to_string()).unwrap();
+
+        assert_eq!(archive.vec().len(), 2);
+        assert!(archive.find_file("file1.txt").is_some());
+        assert!(archive.find_file("folder/file2.txt").is_some());
+
+        let file1 = archive.find_file("file1.txt").unwrap();
         assert_eq!(file1.offset, 100);
         assert_eq!(file1.size, 50);
         assert_eq!(file1.data_address, addr);
@@ -320,11 +434,34 @@ mod tests {
 
         let archive = Archive::build_from_tar(&addr, Bytes::from(tar_content));
 
-        let file1 = archive.find_file(&"file1.txt".to_string()).unwrap();
+        let file1 = archive.find_file("file1.txt").unwrap();
         // the file is read from within the tar, not from its content address
         assert_eq!(file1.data_address, addr);
         assert_eq!(file1.content_address, Some(XorName::from_hex(content_address_hex).unwrap()));
-        assert_eq!(file1.signature, Some("abcdef".to_string()));
+        assert_eq!(file1.signature, Some(ArchiveSignature::Bytes(vec![0xab, 0xcd, 0xef].into_boxed_slice())));
+        assert_eq!(file1.signature_hex(), Some("abcdef".to_string()));
+    }
+
+    #[test]
+    fn test_signature_bytes_and_non_hex_roundtrip_through_rmp_serde() {
+        let content_address_hex = "98a070b3e8cb491a52547084ee2b935a219df84101de9a0f8b69fafba293ff7c";
+        let real_len_hex = "cd".repeat(3309);
+        let index = format!(
+            "hex.txt 100 10 {content_address_hex} {real_len_hex} {content_address_hex}\n\
+             upper.txt 200 10 {content_address_hex} ABCDEF\n\
+             nonhex.txt 300 10 {content_address_hex} not-hex!\n"
+        );
+        let archive = Archive::build_from_tar(&create_test_data_address(), Bytes::from(index));
+        let encoded = rmp_serde::to_vec(&archive).unwrap();
+        // raw binary signature is ~3.3 KB, not ~6.6 KB hex or doubled
+        assert!(encoded.len() < 4_500, "encoded archive unexpectedly large: {} bytes", encoded.len());
+
+        let decoded: Archive = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.find_file("hex.txt").unwrap().signature_hex().as_deref(), Some(real_len_hex.as_str()));
+        assert_eq!(decoded.find_file("upper.txt").unwrap().signature_hex().as_deref(), Some("ABCDEF"));
+        assert_eq!(decoded.find_file("nonhex.txt").unwrap().signature_hex().as_deref(), Some("not-hex!"));
+        assert_eq!(decoded.memory_size(), archive.memory_size());
+        assert!(decoded.memory_size() >= 3309 && decoded.memory_size() < 6000, "memory_size={}", decoded.memory_size());
     }
 
     #[test]
@@ -334,8 +471,10 @@ mod tests {
         let addr = create_test_data_address();
         let archive = Archive::build_from_tar(&addr, data);
 
-        assert!(archive.find_file(&"file1.txt".to_string()).is_some());
-        assert!(archive.find_file(&"nonexistent.txt".to_string()).is_none());
+        assert!(archive.find_file("file1.txt").is_some());
+        assert!(archive.find_file("/file1.txt").is_some());
+        assert!(archive.find_file("./file1.txt").is_some());
+        assert!(archive.find_file("nonexistent.txt").is_none());
     }
 
     #[test]
@@ -347,10 +486,10 @@ mod tests {
 
         let list = archive.list_dir("".to_string());
         assert_eq!(list.len(), 2); // file1.txt and folder/
-        
+
         let has_file1 = list.iter().any(|p| p.path == "file1.txt" && p.display == "file1.txt" && p.path_type == PathDetailType::FILE);
         let has_folder = list.iter().any(|p| p.path == "folder/" && p.display == "folder/" && p.path_type == PathDetailType::DIRECTORY);
-        
+
         assert!(has_file1);
         assert!(has_folder);
     }
@@ -365,7 +504,7 @@ mod tests {
         let list = archive.list_dir("folder".to_string());
         // Should contain folder/file2.txt, folder/sub/, and ../
         assert_eq!(list.len(), 3);
-        
+
         let has_file2 = list.iter().any(|p| p.path == "folder/file2.txt" && p.display == "file2.txt");
         let has_sub = list.iter().any(|p| p.path == "folder/sub/" && p.display == "sub/");
         let has_parent = list.iter().any(|p| p.path == "../");
@@ -385,7 +524,7 @@ mod tests {
         // list_dir with leading slash should return same as without
         let list1 = archive.list_dir("folder".to_string());
         let list2 = archive.list_dir("/folder".to_string());
-        
+
         assert_eq!(list1.len(), list2.len());
         assert_eq!(list1[0].path, list2[0].path);
     }
@@ -419,18 +558,18 @@ mod tests {
         //let mut buf2 = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
         let index = Archive::index(&mut cursor, Some(&FileSigner { secret_key: app_private_key, document: None }), &[]).unwrap();
-        
+
         let lines: Vec<&str> = index.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("file1.txt "));
         assert!(lines[1].starts_with("dir/file2.txt "));
-        
+
         // Verify offset and size
         let parts1: Vec<&str> = lines[0].split_whitespace().collect();
         assert_eq!(parts1[2], "11");
         assert_eq!(parts1[3], hex::encode(xor_name::XorName::from_content(b"hello world").0));
         assert_eq!(parts1[4].len(), 6618); // 6618 bytes as hex
-        
+
         let parts2: Vec<&str> = lines[1].split_whitespace().collect();
         assert_eq!(parts2[2], "21");
         assert_eq!(parts2[3], hex::encode(xor_name::XorName::from_content(b"anttp archive support").0));

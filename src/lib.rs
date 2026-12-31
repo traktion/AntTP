@@ -290,6 +290,9 @@ struct Embedded {
 /// - Instead of opening the admin port, it sends `ready` the services to choose which apps may write and
 ///   to keep contacts, once AntTP listens.
 /// - It leaves signals, such as Ctrl+C, to the app, which stops AntTP with [`stop_server`].
+///
+/// The config needs files and directories of its own, as the defaults are those of an AntTP that the user
+/// runs by itself. If they shared the contacts or permissions, one could undo what was blocked in the other.
 #[cfg(not(test))]
 pub async fn run_embedded_server(ant_tp_config: AntTpConfig, listeners: Option<Listeners>, ready: tokio::sync::oneshot::Sender<AdminServices>) -> io::Result<()> {
     run(ant_tp_config, Some(Embedded { listeners, ready })).await

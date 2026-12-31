@@ -96,6 +96,10 @@ impl ArchiveCachingClient {
     }
 
     async fn load_archive(&self, addr: XorName) -> anyhow::Result<Arc<Archive>> {
+        self.load_archive_inner(addr, true).await
+    }
+
+    async fn load_archive_inner(&self, addr: XorName, allow_retry: bool) -> anyhow::Result<Arc<Archive>> {
         let local_self = self.clone();
         let cache_key = format!("{}{}", ARCHIVE_CACHE_KEY, hex::encode(addr));
         let cache_entry = self.caching_client.get_hybrid_cache().get_ref().get_or_fetch_once(&cache_key, || async move {
@@ -119,10 +123,15 @@ impl ArchiveCachingClient {
         info!("retrieved archive for [{}] from hybrid cache", hex::encode(addr));
         match rmp_serde::from_slice::<Archive>(cache_entry.value()) {
             Ok(archive) => Ok(Arc::new(archive)),
-            Err(err) => {
+            Err(err) if allow_retry => {
                 warn!("Failed to deserialize archive for [{}] from hybrid cache: {:?}. Evicting and retrying...", hex::encode(addr), err);
                 self.caching_client.get_hybrid_cache().get_ref().remove(&cache_key);
-                Box::pin(self.load_archive(addr)).await
+                Box::pin(self.load_archive_inner(addr, false)).await
+            }
+            Err(err) => {
+                error!("Failed to deserialize archive for [{}] from hybrid cache after retry: {:?}", hex::encode(addr), err);
+                self.caching_client.get_hybrid_cache().get_ref().remove(&cache_key);
+                Err(anyhow::anyhow!("Failed to deserialize archive for [{}] from hybrid cache: {:?}", hex::encode(addr), err))
             }
         }
     }

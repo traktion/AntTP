@@ -390,7 +390,6 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
 
     let chunk_caching_client = ChunkCachingClient::new(caching_client.clone());
     let streaming_client = StreamingClient::new(chunk_caching_client.clone(), ant_tp_config.clone());
-    let streaming_client_data = Data::new(streaming_client.clone());
     let archive_cache = build_archive_cache(archive_cache_capacity(&ant_tp_config));
     let archive_caching_client = ArchiveCachingClient::new(caching_client.clone(), streaming_client.clone(), archive_cache);
     let pointer_caching_client = PointerCachingClient::new(caching_client.clone());
@@ -566,7 +565,6 @@ async fn serve(mut ant_tp_config: AntTpConfig, embedded: Option<Embedded>, backg
             )
             .app_data(Data::new(actix_config.clone()))
             .app_data(caching_client_data.clone())
-            .app_data(streaming_client_data.clone())
             .app_data(evm_wallet_data.clone())
             .app_data(hybrid_cache_data.clone())
             //.app_data(access_checker_data.clone())

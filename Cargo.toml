@@ -1,12 +1,12 @@
 [package]
 name = "anttp"
-version = "0.27.52"
+version = "0.27.53"
 edition = "2024"
 authors = ["Paul Green"]
 description = "AntTP is an HTTP server for the Autonomi Network"
 readme = "README.md"
 repository = "https://github.com/traktion/AntTP"
-license = "GPL-3.0"
+license = "MIT OR Apache-2.0"
 keywords = ["anttp", "autonomi", "http", "proxy", "gateway"]
 categories = ["web-programming", "web-programming::http-server", "network-programming"]
 exclude = [".github", ".gitignore", ".junie/", "cache/", "target/", "test/"]
@@ -35,7 +35,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 rmp-serde = "1.3"
 bytes = "1.11"
 clap = { version = "4.5", features = ["derive", "string"] }
-chunk-streamer = "0.8.0"
+chunk-streamer = "0.8.1"
 uuid = "1.18"
 base64 = "0.22"
 utoipa = "5"

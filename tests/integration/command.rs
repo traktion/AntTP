@@ -6,13 +6,13 @@ use crate::pnr::{create_chunk, record};
 #[tokio::test]
 async fn get_commands_returns_list() {
     // cache only store types never queue network commands
-    let commands = send_json(api().get("http://v1.rest.api/command"), 200).await;
+    let commands = send_json(api().get("http://v1.rest.api/commands"), 200).await;
     assert_eq!(commands, json!({ "items": [], "total": 0, "limit": 100, "offset": 0 }));
 }
 
 #[tokio::test]
 async fn get_commands_takes_repeated_filters() {
-    let url = "http://v1.rest.api/command?state=FAILED&state=ABORTED&stage=CHECKING_PAYMENT&queue=KEYED&name=A&name=B\
+    let url = "http://v1.rest.api/commands?state=FAILED&state=ABORTED&stage=CHECKING_PAYMENT&queue=KEYED&name=A&name=B\
         &address=ab&batch_id=b&from=1&to=2&updated_since=3&order=asc&limit=5000&offset=10";
     let commands = send_json(api().get(url), 200).await;
     // a limit over the maximum is lowered to it
@@ -22,20 +22,20 @@ async fn get_commands_takes_repeated_filters() {
 #[tokio::test]
 async fn get_commands_refuses_invalid_parameters() {
     for query in ["limit=-1", "limit=x", "offset=x", "order=up", "state=failed", "stage=x", "queue=x", "from=x", "updated_since=x", "stat=FAILED"] {
-        let error = send_json(api().get(&format!("http://v1.rest.api/command?{}", query)), 400).await;
+        let error = send_json(api().get(&format!("http://v1.rest.api/commands?{}", query)), 400).await;
         assert!(error["BadRequest"].is_string(), "{}: {}", query, error);
     }
 }
 
 #[tokio::test]
 async fn get_command_that_is_not_listed() {
-    send(api().get("http://v1.rest.api/command/1"), 404).await;
-    send(api().get("http://v1.rest.api/command/abc"), 400).await;
+    send(api().get("http://v1.rest.api/commands/1"), 404).await;
+    send(api().get("http://v1.rest.api/commands/abc"), 400).await;
 }
 
 #[tokio::test]
 async fn get_queues_lists_empty_queues() {
-    let queues = send_json(api().get("http://v1.rest.api/queue"), 200).await;
+    let queues = send_json(api().get("http://v1.rest.api/queues"), 200).await;
     let queues = queues["items"].as_array().unwrap();
     // the default 4 lanes, and the one for chunks
     let types: Vec<_> = queues.iter().map(|queue| queue["type"].as_str().unwrap()).collect();
@@ -52,13 +52,13 @@ fn assert_no_commands_queued(response: &Value) {
 #[tokio::test]
 async fn writes_kept_locally_return_no_command_ids() {
     let api = api();
-    let chunk = send_json(api.post("http://v1.rest.api/binary/chunk").body("command ids"), 201).await;
+    let chunk = send_json(api.post("http://v1.rest.api/binary/chunks").body("command ids"), 201).await;
     assert_no_commands_queued(&chunk);
 
     let public_data = send_json(api.post("http://v1.rest.api/binary/public_data").body("command ids"), 201).await;
     assert_no_commands_queued(&public_data);
 
-    let pointer = send_json(api.post("http://v1.rest.api/pointer")
+    let pointer = send_json(api.post("http://v1.rest.api/pointers")
         .json(&json!({ "name": unique_name("command-ids"), "content": str_field(&chunk, "address") })), 201).await;
     assert_no_commands_queued(&pointer);
 
@@ -71,7 +71,7 @@ async fn writes_kept_locally_return_no_command_ids() {
 #[tokio::test]
 async fn reads_return_no_command_ids() {
     let api = api();
-    let chunk = send_json(api.post("http://v1.rest.api/binary/chunk").body("read without command ids"), 201).await;
-    let fetched = send_json(api.get(&format!("http://v1.rest.api/chunk/{}", str_field(&chunk, "address"))), 200).await;
+    let chunk = send_json(api.post("http://v1.rest.api/binary/chunks").body("read without command ids"), 201).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/chunks/{}", str_field(&chunk, "address"))), 200).await;
     assert!(fetched.get("command_ids").is_none(), "expected no command IDs in {}", fetched);
 }

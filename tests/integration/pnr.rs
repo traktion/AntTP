@@ -3,7 +3,7 @@ use crate::api;
 use crate::common::{send, send_json, str_field, unique_name, Api};
 
 pub async fn create_chunk(api: &Api, content: &str) -> String {
-    let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.to_string()), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/chunks").body(content.to_string()), 201).await;
     str_field(&created, "address").to_string()
 }
 
@@ -232,7 +232,7 @@ mod data_seed {
         assert_eq!(str_field(&fetched, "personal_address"), address);
 
         // it is the ordinary personal pointer with that name
-        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", name)), 200).await;
         assert_eq!(str_field(&pointer, "address"), address);
         assert_eq!(pointer["is_final"], false);
 
@@ -274,13 +274,13 @@ mod data_seed {
         let api = api();
         let name = unique_name("pnr-pointer");
         let home = create_chunk(&api, "pnr pointer").await;
-        send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": home })), 201).await;
+        send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": name, "content": home })), 201).await;
 
         send_json_error(create(&api, "mutable", &name, &home), "personal pointer").await;
         for kind in ["mutable", "immutable"] {
             send_json_error(with_seed(create(&api, kind, &name, &home), "personal"), "already registered").await;
         }
-        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", name)), 200).await;
         assert_eq!(str_field(&pointer, "content"), home);
         assert_eq!(pointer["counter"], 0);
 
@@ -293,11 +293,11 @@ mod data_seed {
         let api = api();
         let name = unique_name("pnr-not-a-zone");
         let file = create_chunk(&api, "not a zone").await;
-        send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": file })), 201).await;
+        send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": name, "content": file })), 201).await;
 
         let update = with_seed(api.put(&zone_url(&name)), "personal").json(&json!({ "name": name, "records": {} }));
         send_json_error(update, "does not lead to a PNR zone").await;
-        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", name)), 200).await;
+        let pointer = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", name)), 200).await;
         assert_eq!(str_field(&pointer, "content"), file);
     }
 
@@ -323,7 +323,7 @@ mod data_seed {
         let created = send_json(with_seed(create(&api, "mutable", &name, &first), "personal"), 201).await;
 
         let publish = json!({ "name": name, "content": created["personal_address"], "target_kind": "pointer", "is_final": true });
-        send_json(with_seed(api.post("http://v1.rest.api/pointer"), "resolver").json(&publish), 201).await;
+        send_json(with_seed(api.post("http://v1.rest.api/pointers"), "resolver").json(&publish), 201).await;
         let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
         assert_eq!(str_field(&resolved, "content"), first);
 
@@ -359,7 +359,7 @@ mod data_seed {
         let name = unique_name("pnr-owned");
         let home = create_chunk(&api, "pnr owned").await;
         // a public pointer to a pointer that isn't made with this app seed, as another instance makes
-        let pointer = |seed: &str, body: Value| with_seed(api.post("http://v1.rest.api/pointer"), seed).json(&body);
+        let pointer = |seed: &str, body: Value| with_seed(api.post("http://v1.rest.api/pointers"), seed).json(&body);
         // an unsigned zone chunk, as AntTP writes it
         let content = json!({ "type": "anttp.pnr.zone.v1", "name": name, "resolver_address": "0".repeat(64), "signer": null, "records": { "": record(&home) } });
         let zone = create_chunk(&api, &json!({ "content": content.to_string(), "signature": null }).to_string()).await;
@@ -610,7 +610,7 @@ mod id_records {
         assert_eq!(headers["etag"], format!("\"{}\"", head));
         // exactly as it is stored
         let body = response.bytes().await.unwrap();
-        let stored = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", head)), 200).await.bytes().await.unwrap();
+        let stored = send(api.get(&format!("http://v1.rest.api/binary/chunks/{}", head)), 200).await.bytes().await.unwrap();
         assert_eq!(body, stored);
 
         let not_modified = send(api.get(&url).header("if-none-match", &headers["etag"]), 304).await;
@@ -650,7 +650,7 @@ mod id_records {
 
         // the record never changes, but leads to the new key once the identity is rotated
         let claims = json!({ "nickname": "rotated" });
-        let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0))
+        let rotated = send_json(api.put(&format!("http://v1.rest.api/identities/{}", d0))
             .json(&json!({ "next_seed": unique_name("next-seed"), "claims": claims })), 200).await;
         let d1 = str_field(&rotated, "document");
         let identity = get_record(&api, &name, "id").await["identity"].clone();

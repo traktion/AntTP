@@ -20,7 +20,7 @@ use crate::admin::permission::{App, OriginError, Permissions, AppState};
 /// Where an app can find out whether it may write.
 pub const PERMISSIONS_PATH: &str = "/permissions";
 /// The first part of the paths that can't be read without permission, as they show the writes of other apps.
-const PRIVATE_PATHS: [&str; 2] = ["command", "queue"];
+const PRIVATE_PATHS: [&str; 2] = ["commands", "queues"];
 
 /// The app that sent a request. Fails for an origin that can't be allowed, e.g. `null`.
 pub fn app_of(headers: &HeaderMap) -> Result<App, OriginError> {
@@ -143,7 +143,7 @@ mod tests {
         }
 
         async fn can_write(&self, origin: &str) -> bool {
-            self.is_handled(Method::POST, Some(origin), &format!("{}/multipart/archive", API)).await
+            self.is_handled(Method::POST, Some(origin), &format!("{}/multipart/archives", API)).await
         }
     }
 
@@ -157,17 +157,17 @@ mod tests {
     #[actix_web::test]
     async fn test_app_can_write_once_it_is_allowed() {
         let server = Server::new();
-        let write = || TestRequest::post().uri("http://v1.rest.api/pointer").insert_header((header::ORIGIN, APP));
+        let write = || TestRequest::post().uri("http://v1.rest.api/pointers").insert_header((header::ORIGIN, APP));
         // with and without a preflight
-        assert_eq!(server.call(preflight(APP, "POST", "/pointer")).await, (StatusCode::FORBIDDEN, None, false));
+        assert_eq!(server.call(preflight(APP, "POST", "/pointers")).await, (StatusCode::FORBIDDEN, None, false));
         assert_eq!(server.call(write()).await, (StatusCode::FORBIDDEN, None, false));
 
         server.permissions.allow(APP.parse().unwrap(), Some(hex::encode([1; 32])), None).unwrap();
-        assert_eq!(server.call(preflight(APP, "POST", "/pointer")).await, (StatusCode::OK, Some(APP.to_string()), false));
+        assert_eq!(server.call(preflight(APP, "POST", "/pointers")).await, (StatusCode::OK, Some(APP.to_string()), false));
         assert_eq!(server.call(write()).await, (StatusCode::OK, Some(APP.to_string()), true));
         // the same app, and it is given the origin that it sent
         let other_form = "anttp://my-app";
-        assert_eq!(server.call(preflight(other_form, "PUT", "/pointer/1")).await.1.as_deref(), Some(other_form));
+        assert_eq!(server.call(preflight(other_form, "PUT", "/pointers/1")).await.1.as_deref(), Some(other_form));
         assert!(server.can_write(other_form).await);
 
         server.permissions.block(APP.parse().unwrap()).unwrap();
@@ -200,7 +200,7 @@ mod tests {
         for origin in ["null", "https://my-app", "", "none", "http://listed", "http://my-app.other"] {
             assert!(!server.can_write(origin).await, "{}", origin);
         }
-        let two = TestRequest::post().uri("http://v1.rest.api/pointer").append_header((header::ORIGIN, APP)).append_header((header::ORIGIN, APP));
+        let two = TestRequest::post().uri("http://v1.rest.api/pointers").append_header((header::ORIGIN, APP)).append_header((header::ORIGIN, APP));
         assert!(!server.call(two).await.2);
     }
 
@@ -217,17 +217,17 @@ mod tests {
     #[actix_web::test]
     async fn test_only_public_data_can_be_read_without_permission() {
         let server = Server::new();
-        for path in ["/pointer/a", "/binary/chunk/a", "/api-docs/openapi.json", "/permissions", "/resolve/command", "/pnr/queue/command"] {
+        for path in ["/pointers/a", "/binary/chunks/a", "/api-docs/openapi.json", "/permissions", "/resolve/commands", "/pnr/queues/commands"] {
             assert!(server.is_handled(Method::GET, Some(APP), &format!("{}{}", API, path)).await, "{}", path);
             let (status, allowed_origin, _) = server.call(preflight(APP, "GET", path)).await;
             assert_eq!((status, allowed_origin.as_deref()), (StatusCode::OK, Some(APP)), "{}", path);
         }
-        for path in ["/command", "/command/1", "/command?limit=1", "/queue", "/%63ommand", "//command"] {
+        for path in ["/commands", "/commands/1", "/commands?limit=1", "/queues", "/%63ommands", "//commands"] {
             assert!(!server.is_handled(Method::GET, Some(APP), &format!("{}{}", API, path)).await, "{}", path);
             assert_eq!(server.call(preflight(APP, "GET", path)).await.0, StatusCode::FORBIDDEN, "{}", path);
         }
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
-            for path in ["/pointer/a", "/permissions", "/api-docs/openapi.json"] {
+            for path in ["/pointers/a", "/permissions", "/api-docs/openapi.json"] {
                 assert!(!server.is_handled(method.clone(), Some(APP), &format!("{}{}", API, path)).await, "{} {}", method, path);
             }
         }
@@ -236,7 +236,7 @@ mod tests {
     #[actix_web::test]
     async fn test_api_is_found_by_its_host_header_too() {
         let server = Server::new();
-        let request = TestRequest::post().uri("/pointer").insert_header((header::HOST, "v1.rest.api")).insert_header((header::ORIGIN, APP));
+        let request = TestRequest::post().uri("/pointers").insert_header((header::HOST, "v1.rest.api")).insert_header((header::ORIGIN, APP));
         assert_eq!(server.call(request).await, (StatusCode::FORBIDDEN, None, false));
     }
 
@@ -244,7 +244,7 @@ mod tests {
     async fn test_other_hosts_are_not_affected() {
         let server = Server::new();
         for (url, origin, allowed_origin) in [
-            ("http://my-app/command", APP, Some(APP)),
+            ("http://my-app/commands", APP, Some(APP)),
             ("http://v1.mcp.api/", APP, None),
             ("http://v1.mcp.api/", "http://listed", Some("http://listed")),
         ] {

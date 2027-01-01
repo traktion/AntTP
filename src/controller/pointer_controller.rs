@@ -7,7 +7,7 @@ use crate::service::pointer_service::{Pointer, PointerService};
 
 #[utoipa::path(
     post,
-    path = "/pointer",
+    path = "/pointers",
     request_body(
         content = Pointer
     ),
@@ -35,7 +35,7 @@ pub async fn post_pointer(
 
 #[utoipa::path(
     put,
-    path = "/pointer/{address}",
+    path = "/pointers/{address}",
     params(
         ("address", description = "Address or name of pointer"),
         ("x-store-type", Header, description = "Store type: disk or network (default: network). disk only caches locally and does not publish. memory is deprecated, and is the same as disk",
@@ -69,7 +69,7 @@ pub async fn put_pointer(
 
 #[utoipa::path(
     get,
-    path = "/pointer/{address}",
+    path = "/pointers/{address}",
     params(
         ("address" = String, Path, description = "Pointer address or name"),
         ("x-data-seed", Header, description = "Seed of the key that owns the pointer, when it is requested by name: personal (default), resolver, or a custom seed in the format of a name, e.g. my-recipes",

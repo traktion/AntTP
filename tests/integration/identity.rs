@@ -16,11 +16,11 @@ const DATA_HEX: &str = "68656c6c6f20776f726c64"; // "hello world"
 
 pub async fn create_identity(api: &Api) -> Value {
     let claims = json!({ "nickname": "nick", "website": "anttp://nick", "website2": "anttp://nick-2" });
-    send_json(api.post("http://v1.rest.api/identity").json(&json!({ "next_seed": unique_name("next-seed"), "claims": claims })), 201).await
+    send_json(api.post("http://v1.rest.api/identities").json(&json!({ "next_seed": unique_name("next-seed"), "claims": claims })), 201).await
 }
 
 async fn resolve(api: &Api, address: &str) -> Value {
-    send_json(api.get(&format!("http://v1.rest.api/identity/{}", address)), 200).await
+    send_json(api.get(&format!("http://v1.rest.api/identities/{}", address)), 200).await
 }
 
 async fn verify(api: &Api, signer: &str, signature: &str) -> Value {
@@ -53,7 +53,7 @@ fn first_document(public_key: &MlDsaPublicKey, secret_key: &MlDsaSecretKey, next
 async fn store_first_document(api: &Api, next_public_key: &MlDsaPublicKey) -> (String, MlDsaSecretKey) {
     let (public_key, secret_key) = ml_dsa_65().generate_keypair().unwrap();
     let (address, document) = first_document(&public_key, &secret_key, next_public_key);
-    let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(document), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/chunks").body(document), 201).await;
     assert_eq!(str_field(&created, "address"), address);
     (address, secret_key)
 }
@@ -78,7 +78,7 @@ async fn create_identity_then_resolve_and_verify() {
     let server = server_with_own_key("identity-create");
     let api = Api::new(&server, "disk");
     // the app key has no document yet
-    send(api.get("http://v1.rest.api/identity"), 404).await;
+    assert_eq!(send_json(api.get("http://v1.rest.api/identities"), 200).await, json!({ "items": [] }));
     let created = create_identity(&api).await;
     let address = str_field(&created, "document");
     assert_eq!(created["identity"], address);
@@ -99,10 +99,12 @@ async fn create_identity_then_resolve_and_verify() {
     assert_eq!(verify(&api, address, &other_signature).await["verified"], false);
 
     // found from the pointer at the app key's address
-    let app_identity = send_json(api.get("http://v1.rest.api/identity"), 200).await;
-    assert_eq!((&app_identity["document"], &app_identity["key_status"]), (&json!(address), &json!("current")));
+    let identities = send_json(api.get("http://v1.rest.api/identities"), 200).await;
+    let items = identities["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!((&items[0]["document"], &items[0]["key_status"]), (&json!(address), &json!("current")));
     // and a key has only one
-    send(api.post("http://v1.rest.api/identity").json(&json!({ "next_seed": unique_name("next-seed") })), 409).await;
+    send(api.post("http://v1.rest.api/identities").json(&json!({ "next_seed": unique_name("next-seed") })), 409).await;
 }
 
 #[tokio::test]
@@ -118,11 +120,11 @@ async fn create_identity_needs_a_next_key() {
         json!({ "next_seed": next_seed, "claims": { "nickname": 1 } }),
         json!({ "next_seed": next_seed, "claims": [{ "key": "nickname", "value": "alice" }] }),
     ] {
-        send(api.post("http://v1.rest.api/identity").json(&body), 400).await;
+        send(api.post("http://v1.rest.api/identities").json(&body), 400).await;
     }
     // keys are unique. Written by hand, as serde_json objects can't repeat a key
     let repeated = format!(r#"{{"next_seed":"{}","claims":{{"email":"a@example.com","email":"b@example.com"}}}}"#, next_seed);
-    let response = send(api.post("http://v1.rest.api/identity").header("content-type", "application/json").body(repeated), 400).await;
+    let response = send(api.post("http://v1.rest.api/identities").header("content-type", "application/json").body(repeated), 400).await;
     assert!(response.text().await.unwrap().contains("the claim [email] is repeated"));
 }
 
@@ -137,10 +139,10 @@ async fn rotate_identity_and_mark_the_old_key_as_compromised() {
 
     // only documents of the chain can be marked as compromised
     let (other, _) = identity_of_its_own(&api).await;
-    send(api.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": unique_name("next-seed"), "compromised": [other] })), 400).await;
+    send(api.put(&format!("http://v1.rest.api/identities/{}", d0)).json(&json!({ "next_seed": unique_name("next-seed"), "compromised": [other] })), 400).await;
     assert_eq!(resolve(&api, &d0).await["key_status"], "current");
 
-    let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0))
+    let rotated = send_json(api.put(&format!("http://v1.rest.api/identities/{}", d0))
         .json(&json!({ "next_seed": unique_name("next-seed"), "compromised": [d0] })), 200).await;
     let d1 = str_field(&rotated, "document");
     assert_eq!((&rotated["identity"], &rotated["previous"], &rotated["compromised"]), (&json!(d0), &json!(d0), &json!([d0])));
@@ -153,12 +155,14 @@ async fn rotate_identity_and_mark_the_old_key_as_compromised() {
     let verified = verify(&api, &d0, &old_signature).await;
     assert_eq!((&verified["verified"], &verified["key_status"], &verified["head"]), (&json!(false), &json!("compromised"), &json!(d1)));
     assert_eq!(verify(&api, d1, &sign(&api, DATA_HEX).await).await["verified"], true);
-    let app_identity = send_json(api.get("http://v1.rest.api/identity"), 200).await;
-    assert_eq!((&app_identity["document"], &app_identity["identity"]), (&json!(d1), &json!(d0)));
+    let identities = send_json(api.get("http://v1.rest.api/identities"), 200).await;
+    let items = identities["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!((&items[0]["document"], &items[0]["identity"]), (&json!(d1), &json!(d0)));
 
     // the app key is no longer the next key of the head
     for address in [&d0, d1] {
-        send(api.put(&format!("http://v1.rest.api/identity/{}", address)).json(&json!({ "next_seed": unique_name("next-seed") })), 409).await;
+        send(api.put(&format!("http://v1.rest.api/identities/{}", address)).json(&json!({ "next_seed": unique_name("next-seed") })), 409).await;
     }
 }
 
@@ -167,16 +171,16 @@ async fn rotate_identity_needs_the_next_key() {
     let api = api();
     let (address, _) = identity_of_its_own(&api).await;
 
-    send(api.put(&format!("http://v1.rest.api/identity/{}", address)).json(&json!({ "next_seed": unique_name("next-seed") })), 403).await;
+    send(api.put(&format!("http://v1.rest.api/identities/{}", address)).json(&json!({ "next_seed": unique_name("next-seed") })), 403).await;
     assert_eq!(resolve(&api, &address).await["key_status"], "current");
 }
 
 #[tokio::test]
 async fn resolve_something_that_is_not_an_identity_document() {
     let api = api();
-    let created = send_json(api.post("http://v1.rest.api/binary/chunk").body("not a document"), 201).await;
-    send(api.get(&format!("http://v1.rest.api/identity/{}", str_field(&created, "address"))), 400).await;
-    send(api.get("http://v1.rest.api/identity/not-an-address"), 400).await;
+    let created = send_json(api.post("http://v1.rest.api/binary/chunks").body("not a document"), 201).await;
+    send(api.get(&format!("http://v1.rest.api/identities/{}", str_field(&created, "address"))), 400).await;
+    send(api.get("http://v1.rest.api/identities/not-an-address"), 400).await;
 }
 
 #[tokio::test]
@@ -229,7 +233,7 @@ async fn archive_files_declare_their_signer() {
     assert_eq!(file_signer(&api, &old_url, Some(&app_public_key)).await, (Some("true".to_string()), None, None));
 
     let identity = str_field(&create_identity(&api).await, "document").to_string();
-    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}", before)).multipart(files_form(&[("new.txt", "with an identity")])), 200).await;
+    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archives/{}", before)).multipart(files_form(&[("new.txt", "with an identity")])), 200).await;
     let archive = str_field(&updated, "address");
     let url = format!("/{}/new.txt", archive);
     assert_eq!(file_signer(&api, &url, None).await, (None, None, None));
@@ -265,13 +269,13 @@ async fn archive_files_keep_their_signer_after_a_rotation() {
         let tar = tar_with_index(CONTENT, |offset, size| format!("data.txt {} {} {} {} {}\n", offset, size, xorname, signature, d0));
         let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(tar), 201).await;
         let compromised = if is_compromised { vec![d0.clone()] } else { vec![] };
-        let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0))
+        let rotated = send_json(api.put(&format!("http://v1.rest.api/identities/{}", d0))
             .json(&json!({ "next_seed": unique_name("next-seed"), "compromised": compromised })), 200).await;
         let d1 = str_field(&rotated, "document");
 
-        let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}", str_field(&created, "address")))
+        let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archives/{}", str_field(&created, "address")))
             .multipart(files_form(&[("new.txt", "signed after the rotation"), ("extra.txt", "removed")])), 200).await;
-        let truncated = send_json(api.delete(&format!("http://v1.rest.api/archive/{}/extra.txt", str_field(&updated, "address"))), 200).await;
+        let truncated = send_json(api.delete(&format!("http://v1.rest.api/archives/{}/extra.txt", str_field(&updated, "address"))), 200).await;
         let archive = str_field(&truncated, "address");
         let (old_file, new_file) = (format!("/{}/data.txt", archive), format!("/{}/new.txt", archive));
         // any document of the identity can be expected for both

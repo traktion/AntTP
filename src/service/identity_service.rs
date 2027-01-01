@@ -139,11 +139,17 @@ pub struct Identity {
     /// What the signer shares in the requested document, by key
     #[schema(value_type = HashMap<String, String>)]
     pub claims: Claims,
-    /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
+    /// IDs of the commands queued to send this write to the network, to follow it with `GET /commands`.
     /// Not set when reading.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     #[schema(read_only)]
     pub command_ids: Option<Vec<String>>,
+}
+
+/// The identities configured on this AntTP instance.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq)]
+pub struct IdentityList {
+    pub items: Vec<Identity>,
 }
 
 /// How pointers are looked up: memory and disk writes are not published, so only the cache is
@@ -408,6 +414,17 @@ impl IdentityService {
             resolution.requested_index = Some(resolution.chain.len() - 1);
         }
         Ok(resolution)
+    }
+
+    /// The identities configured on this AntTP instance. Currently returns at most the one
+    /// identity of the app key, or an empty list if no app private seed is configured or the app
+    /// key has no identity document yet.
+    pub async fn get_identities(&self, store_type: StoreType) -> Result<IdentityList, IdentityError> {
+        match self.get_app_identity(store_type).await {
+            Ok(identity) => Ok(IdentityList { items: vec![identity] }),
+            Err(IdentityError::AppKeyMissing(_) | IdentityError::NoAppIdentity(_)) => Ok(IdentityList { items: vec![] }),
+            Err(e) => Err(e),
+        }
     }
 
     /// The identity document of the app key, for signing: the one the final pointer at the app
@@ -1269,6 +1286,27 @@ pub(crate) mod tests {
 
         let result = store.service(APP_SEED).get_app_identity(StoreType::Network).await;
         assert!(matches!(result, Err(IdentityError::InvalidChain(_))), "{:?}", result.err());
+        let list_result = store.service(APP_SEED).get_identities(StoreType::Network).await;
+        assert!(matches!(list_result, Err(IdentityError::InvalidChain(_))), "{:?}", list_result.err());
+    }
+
+    #[tokio::test]
+    async fn test_get_identities_returns_list_or_empty() {
+        let store = Store::default();
+        // no app private seed configured
+        let config = AntTpConfig::parse_from(["anttp"]);
+        let pointer_service = PointerService::new(store.pointer_client(), config.clone(), MockResolverService::default());
+        let without_seed = IdentityService::new(store.chunk_client(), Data::new(pointer_service), CryptoService::new(config.clone()), config);
+        assert_eq!(without_seed.get_identities(StoreType::Network).await.unwrap(), IdentityList { items: vec![] });
+
+        // app private seed configured, but no identity document yet
+        assert_eq!(store.service(APP_SEED).get_identities(StoreType::Network).await.unwrap(), IdentityList { items: vec![] });
+
+        // once created, returns a single-item list
+        let created = store.service(APP_SEED).create_identity(with_seed(NEXT_SEED), StoreType::Network).await.unwrap();
+        let listed = store.service(APP_SEED).get_identities(StoreType::Network).await.unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].document, created.document);
     }
 
     #[tokio::test]

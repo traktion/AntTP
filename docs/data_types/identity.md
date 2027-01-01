@@ -69,7 +69,7 @@ The signature covers the bytes of `content` as they are stored, so no canonical 
 
 ## Creating an identity
 
-`POST http://v1.rest.api/identity` stores a first document holding the app key (from `--app-private-seed`), which commits to the next key, and a final pointer at the app key's own address that leads to it. Send the next key as its public key, or as its seed:
+`POST http://v1.rest.api/identities` stores a first document holding the app key (from `--app-private-seed`), which commits to the next key, and a final pointer at the app key's own address that leads to it. Send the next key as its public key, or as its seed:
 
 ```json
 {
@@ -94,7 +94,7 @@ sequenceDiagram
     actor You
     participant A as AntTP<br/>(app seed S0, key K0)
     participant N as Network
-    You->>A: POST /identity { next_seed: S1, claims }
+    You->>A: POST /identities { next_seed: S1, claims }
     A->>A: derive K1 from S1, keep only its public key
     A->>A: D0 = { public_key: K0, next_key_digest: pointer_address(K1),<br/>previous: null, claims }
     A->>A: sign D0 with K0
@@ -107,14 +107,14 @@ sequenceDiagram
     You->>You: publish D0, e.g. on your website,<br/>and keep S1 offline
 ```
 
-`GET http://v1.rest.api/identity` returns the document of the app key, found from the pointer at its address, so that signed data can refer to it. It is `404` until the app key has a document, by creating an identity or rotating one to it.
+`GET http://v1.rest.api/identities` returns the configured identities as `{ "items": [...] }` (currently at most the document of the app key, found from the pointer at its address, so that signed data can refer to it). `items` is empty until an app seed is configured and has a document, by creating an identity or rotating one to it.
 
 ## Rotating
 
 Only the holder of the next key can rotate the identity, so a stolen current key can't rotate it, or hide a rotation. To rotate:
 
 1.  Run AntTP with the next seed as its app seed.
-2.  `PUT http://v1.rest.api/identity/{address}` (not `POST`: see the warning above) with the key after that one, and any earlier documents to mark as compromised. `{address}` is the identity, or any document of its chain.
+2.  `PUT http://v1.rest.api/identities/{address}` (not `POST`: see the warning above) with the key after that one, and any earlier documents to mark as compromised. `{address}` is the identity, or any document of its chain.
 
 ```json
 { "next_seed": "my long app seed after this one, kept offline", "compromised": ["<address of D0>"] }
@@ -126,14 +126,14 @@ AntTP follows the chain to its head, and checks, before anything is paid for, th
 *   the chain is valid (`409`), and the head could be found (`503` if a pointer could not be looked up),
 *   the next key was not used in the chain before, and every address in `compromised` is a document of the chain (`400`).
 
-It then stores a document holding the app key, with `previous` set to the head, and creates a final pointer owned by the app key, at the `next_key_digest` of the head, that points to it. The pointer is owned by the app key itself, not by a key derived from a name. It is also how `GET /identity` finds the new document.
+It then stores a document holding the app key, with `previous` set to the head, and creates a final pointer owned by the app key, at the `next_key_digest` of the head, that points to it. The pointer is owned by the app key itself, not by a key derived from a name. It is also how `GET /identities` finds the new document.
 
 ```mermaid
 sequenceDiagram
     actor You
     participant A as AntTP<br/>(restarted with app seed S1, key K1)
     participant N as Network
-    You->>A: PUT /identity/D0 { next_seed: S2, compromised: [D0] }
+    You->>A: PUT /identities/D0 { next_seed: S2, compromised: [D0] }
     A->>N: resolve the chain of D0 (see Resolving)
     N-->>A: chain [D0], head D0
     A->>A: check pointer_address(K1) is D0's next_key_digest<br/>(403 if not: this is not the next key)
@@ -150,7 +150,7 @@ sequenceDiagram
 
 ## Resolving
 
-`GET http://v1.rest.api/identity/{address}` resolves the document at `{address}`, which can be the identity or any document of its chain. The chain is followed back to D0 through `previous`, then forward from D0 to the head through the pointers at `next_key_digest`, so that only the documents linked from the identity are trusted. Every link is checked: each document is signed by its own key, the pointer address of its key is the `next_key_digest` of the document before it, it links back to that document, and the pointer is final.
+`GET http://v1.rest.api/identities/{address}` resolves the document at `{address}`, which can be the identity or any document of its chain. The chain is followed back to D0 through `previous`, then forward from D0 to the head through the pointers at `next_key_digest`, so that only the documents linked from the identity are trusted. Every link is checked: each document is signed by its own key, the pointer address of its key is the `next_key_digest` of the document before it, it links back to that document, and the pointer is final.
 
 ```json
 {
@@ -175,7 +175,7 @@ sequenceDiagram
     actor R as Reader
     participant A as AntTP
     participant N as Network
-    R->>A: GET /identity/D1
+    R->>A: GET /identities/D1
     A->>N: get the chunk D1
     A->>A: check its content hashes to D1,<br/>and it is signed by its own key (K1)
     Note over A: back to the identity, through previous

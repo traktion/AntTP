@@ -1,0 +1,49 @@
+As a developer of an AntTP app
+I want the REST endpoints that hold a collection to have plural names
+So that they are consistent, and follow the usual REST conventions
+
+## Background
+
+Most endpoints are singular, e.g. `/pointer/{address}`, while newer ones are plural: `/permissions`, and `/apps` and `/contacts` on the admin API. This is a breaking change, which is fine while there are few clients.
+
+## Endpoints
+
+| Now | New |
+|---|---|
+| `/chunk`, `/chunk/{address}` | `/chunks`, `/chunks/{address}` |
+| `/binary/chunk`, `/binary/chunk/{address}` | `/binary/chunks`, `/binary/chunks/{address}` |
+| `/pointer`, `/pointer/{address}` | `/pointers`, `/pointers/{address}` |
+| `/archive/{address}`, `/archive/{address}/{path}` | `/archives/{address}`, `/archives/{address}/{path}` |
+| `/multipart/archive`, and the paths beneath it | `/multipart/archives`, and the paths beneath it |
+| `/identity`, `/identity/{address}` | `/identities`, `/identities/{address}` |
+| `/command`, `/command/{id}` | `/commands`, `/commands/{id}` |
+| `/queue` | `/queues` |
+
+`GET /identity` returns the one identity of the app key, so `GET /identities` would look like a list. Suggestion: move it to `GET /identities/app`, which can't be mistaken for an address. `POST /identities` still creates one.
+
+These stay as they are:
+
+- `/pnr`: it is the Pointer Name Resolver, not a collection of PNRs
+- `/resolve/{name}` and `/crypto/...`: they are actions
+- `/public_data`: it has no plural
+- `/permissions`, `/apps` and `/contacts`: already plural
+
+Given a client uses an old path
+When it sends a request
+Then it gets a `404`, as for any other unknown path. There are no aliases or redirects
+
+Given AntTP is started with `--app-permissions`
+When an app without permission reads `/commands` or `/queues`
+Then it is refused, as it is for `/command` and `/queue` now
+
+## Notes
+
+- **`PRIVATE_PATHS` in the permission middleware lists `command` and `queue` by name.** It must change along with the routes, or any app could read what other apps wrote.
+- Only paths change. Headers, JSON fields, gRPC services and MCP tools keep their names.
+- Update the OpenAPI document, docs and tests. Don't edit the specs of completed issues.
+- Release along with the clients that call these paths: traktion/imim2 and traktion/anttp-visualiser. anttp-monitor, antftp and antid use gRPC, and chromium-anttp only uses `/apps`, so they aren't affected.
+- Include the spec file for this issue, and bump the patch version.
+
+## Amendments
+
+- Rather than moving `GET /identity` to `GET /identities/app`, `GET /identities` returns a list of the configured identities as `IdentityList` (`{ "items": [...] }`), matching `GET /commands` and `GET /queues`, in preparation for supporting multiple identities in the future. For now, it returns the single app key identity when present, or `200 OK` with `{ "items": [] }` when no app private seed is configured or the app key has no identity document yet (still returning `409 Conflict` if the app key's pointer leads to a missing or mismatched document).

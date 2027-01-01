@@ -60,7 +60,7 @@ async fn pnr_name_serves_archive_files() {
     let response = send(api.get(&format!("/{}/page.txt", name)), 200).await;
     assert_eq!(response.text().await.unwrap(), "site page");
 
-    let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", name)), 200).await;
+    let listing = send_json(api.get(&format!("http://v1.rest.api/archives/{}", name)), 200).await;
     assert_eq!(str_field(&listing, "address"), archive);
 }
 

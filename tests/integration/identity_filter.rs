@@ -47,7 +47,7 @@ async fn blocked_signer_is_left_out_everywhere() {
     let etag = format!("\"{}\"", archive);
     let urls = [
         file.clone(), format!("http://{}/", name), format!("http://site.{}/data.txt", name), format!("http://site.{}/", name),
-        format!("http://v1.rest.api/archive/{}/data.txt", archive), format!("http://v1.rest.api/archive/site.{}", name),
+        format!("http://v1.rest.api/archives/{}/data.txt", archive), format!("http://v1.rest.api/archives/site.{}", name),
         format!("http://v1.rest.api/pnr/{}", name), format!("http://v1.rest.api/pnr/{}/site", name),
     ];
 
@@ -146,7 +146,7 @@ async fn known_only_returns_verified_content_of_contacts_and_the_user() {
         let created = send_json(api.post("http://v1.rest.api/binary/public_data").body(tar), 201).await;
         files.push(str_field(&created, "address").to_string());
     }
-    let [valid, tampered] = [&files[0], &files[1]].map(|archive| [format!("/{}/data.txt", archive), format!("http://v1.rest.api/archive/{}/data.txt", archive)]);
+    let [valid, tampered] = [&files[0], &files[1]].map(|archive| [format!("/{}/data.txt", archive), format!("http://v1.rest.api/archives/{}/data.txt", archive)]);
     for url in &valid {
         refused(known(url), "unknown").await;
         send(api.get(url), 200).await;
@@ -180,7 +180,7 @@ async fn block_covers_keys_the_identity_is_rotated_to() {
     let api = Api::new(&server, "disk");
     let (d0, _) = identity_rotating_to_app_key(&api).await;
     add_contact(&server, &d0, "blocked").await;
-    send_json(api.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": unique_name("next-seed") })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/identities/{}", d0)).json(&json!({ "next_seed": unique_name("next-seed") })), 200).await;
     let archive = create_archive(&api, &[("data.txt", "signed after the rotation")]).await;
     refused(api.get(&format!("/{}/data.txt", archive)), "blocked").await;
 }
@@ -195,7 +195,7 @@ async fn empty_signed_file_is_empty() {
         let file = send(api.get(&format!("/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
         assert_eq!((header(&file, "content-length"), header(&file, "content-type")), ("0", "text/plain"));
         assert_eq!(file.text().await.unwrap(), "");
-        let read = send_json(api.get(&format!("http://v1.rest.api/archive/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
+        let read = send_json(api.get(&format!("http://v1.rest.api/archives/{}/empty.txt", archive)).header(FILTER, filter), 200).await;
         assert_eq!(str_field(&read, "content"), "");
     }
 }

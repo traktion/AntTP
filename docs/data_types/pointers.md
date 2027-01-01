@@ -58,7 +58,7 @@ sequenceDiagram
     participant AntTP
     participant Autonomi
 
-    Client->>AntTP: POST/PUT v1.rest.api/pointer (JSON + x-data-seed)
+    Client->>AntTP: POST/PUT v1.rest.api/pointers (JSON + x-data-seed)
     AntTP->>AntTP: Derive Pointer Key (Name + Seed)
     opt PUT
         AntTP->>AntTP: Find Current Pointer (404 if there is none)
@@ -76,7 +76,7 @@ sequenceDiagram
     participant Cache
     participant Autonomi
 
-    Client->>AntTP: GET v1.rest.api/pointer/{address or name}
+    Client->>AntTP: GET v1.rest.api/pointers/{address or name}
     AntTP->>Cache: Check Pointer Cache
     alt Cache Hit
         Cache-->>AntTP: Pointer
@@ -104,9 +104,9 @@ To browse content by name, use [PNR](../pnr.md). Browsing directly to a pointer 
 ## API Endpoints
 
 ### REST API
-*   `POST v1.rest.api/pointer`: Create a new pointer.
-*   `PUT v1.rest.api/pointer/{address or name}`: Update an existing pointer. Use `POST` to create one.
-*   `GET v1.rest.api/pointer/{address or name}`: Retrieve a pointer.
+*   `POST v1.rest.api/pointers`: Create a new pointer.
+*   `PUT v1.rest.api/pointers/{address or name}`: Update an existing pointer. Use `POST` to create one.
+*   `GET v1.rest.api/pointers/{address or name}`: Retrieve a pointer.
 
 ### MCP Tools
 *   `create_pointer`: Creates a new pointer.

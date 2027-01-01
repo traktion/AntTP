@@ -2,14 +2,14 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use actix_web::web::Data;
 use crate::controller::get_store_type;
 use crate::error::identity_error::IdentityError;
-use crate::service::identity_service::{Identity, IdentityRequest, IdentityService};
+use crate::service::identity_service::{Identity, IdentityList, IdentityRequest, IdentityService};
 
 /// Creates an identity, with the app key as its first key. Only use a fresh app seed: never the
-/// next seed of an existing identity, which is rotated to with `PUT /identity/{address}`. Creating
+/// next seed of an existing identity, which is rotated to with `PUT /identities/{address}`. Creating
 /// with it would take the pointer the rotation needs, and break that identity's chain for good.
 #[utoipa::path(
     post,
-    path = "/identity",
+    path = "/identities",
     request_body(
         content = IdentityRequest,
         description = "The next key, as its public key or seed. Only the public key of a seed is used: the seed is not stored",
@@ -36,7 +36,7 @@ pub async fn post_identity(
 
 #[utoipa::path(
     put,
-    path = "/identity/{address}",
+    path = "/identities/{address}",
     request_body(
         content = IdentityRequest,
         description = "The key after the app key, as its public key or seed, and earlier documents to mark as compromised",
@@ -67,7 +67,7 @@ pub async fn put_identity(
 
 #[utoipa::path(
     get,
-    path = "/identity/{address}",
+    path = "/identities/{address}",
     params(
         ("address" = String, Path, description = "Address of the identity, or of any document of its chain"),
         ("x-store-type", Header, description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
@@ -88,20 +88,18 @@ pub async fn get_identity(
 
 #[utoipa::path(
     get,
-    path = "/identity",
+    path = "/identities",
     params(
         ("x-store-type", Header, description = "disk only looks up pointers in the local cache (default: network). memory is deprecated, and is the same as disk", example = "network"),
     ),
     responses(
-        (status = OK, description = "The identity document of the app key: the one the final pointer at the app key's own address leads to", body = Identity),
-        (status = NOT_FOUND, description = "The app key has no identity document: create an identity, or rotate one to the app key"),
-        (status = PRECONDITION_FAILED, description = "No app private seed is configured"),
+        (status = OK, description = "The configured identities (currently at most the app key's identity, or empty if none is configured or created)", body = IdentityList),
         (status = CONFLICT, description = "The pointer at the app key's address doesn't lead to a document that holds it"),
     )
 )]
-pub async fn get_app_identity(
+pub async fn get_identities(
     identity_service: Data<IdentityService>,
     request: HttpRequest,
 ) -> Result<HttpResponse, IdentityError> {
-    Ok(HttpResponse::Ok().json(identity_service.get_app_identity(get_store_type(&request)).await?))
+    Ok(HttpResponse::Ok().json(identity_service.get_identities(get_store_type(&request)).await?))
 }

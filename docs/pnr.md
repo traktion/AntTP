@@ -55,7 +55,7 @@ Your personal pointer is derived from your app seed and the name only, so it is 
 
 ### Making a Personal Zone Public
 
-To make a personal zone public on purpose, create the public pointer yourself with `POST v1.rest.api/pointer`, and the header `x-data-seed: resolver`:
+To make a personal zone public on purpose, create the public pointer yourself with `POST v1.rest.api/pointers`, and the header `x-data-seed: resolver`:
 
 ```json
 {
@@ -182,7 +182,7 @@ An `ID` record gives an [identity](data_types/identity.md) a name, which is easi
 
 *   **Only in immutable zones.** A mutable zone is changed with the app seed, so whoever stole the seed could point the name to their own identity, and nothing in the chain could detect it. An `ID` record in an immutable zone can never change, not even by its owner. Creating, replacing or adding to a mutable zone with an `ID` record is refused with a `400`, and an `ID` record in a mutable zone, e.g. written by another client, is removed when the zone is read, and is not served.
 *   **Only the first document.** The address must be that of a first document (D0), so that the name leads to the whole chain. Anything else, e.g. a later document of the chain, a chunk that isn't an identity document, or an address that isn't found, is refused with a `400` before anything is paid for.
-*   **`GET v1.rest.api/pnr/{name}/{record}`** returns the record with its `identity`, resolved to the head of its chain, as `GET v1.rest.api/identity/{address}` does: `document`, `public_key` and `key_status` are those of the head. If a link of the chain is invalid, it has `"valid": false`, with the reason. If the first document can't be read, the record is returned without it. Getting a zone returns its `ID` records as they are stored, without following every chain.
+*   **`GET v1.rest.api/pnr/{name}/{record}`** returns the record with its `identity`, resolved to the head of its chain, as `GET v1.rest.api/identities/{address}` does: `document`, `public_key` and `key_status` are those of the head. If a link of the chain is invalid, it has `"valid": false`, with the reason. If the first document can't be read, the record is returned without it. Getting a zone returns its `ID` records as they are stored, without following every chain.
 *   **`http://alice/`** serves the head of the chain, as JSON exactly as it is stored, so that the reader can check its address and signature themselves. It has the `claims` of the head, which may hold anything the signer wants to share publicly, e.g. a nickname, a website or contact details. The headers `x-identity`, `x-identity-head` and `x-identity-key-status` have the identity, the address of the head, and its key status, and the ETag is the address of the head. If a pointer can't be looked up while following the chain, the last document that could be reached is served, with `x-identity-key-status: unresolved`. If a link is invalid, a `409` is returned instead of a document.
 *   **Cached briefly.** The head changes when the identity is rotated, so it is never cached as immutable: it is cached for the `ttl` of the record, but for no longer than a `current` key is (10 times `--cached-mutable-ttl`, 50 seconds by default).
 *   An identity has no files, so a path under its name (e.g. `http://alice/page`) and `v1.rest.api/resolve/{name}` return a `404`. A name can have a site in another record, e.g. `www.alice`.
@@ -197,7 +197,7 @@ Zones and archives refer to a signer by the address of a document, which needs n
 
 ### Transferring Ownership
 
-Ownership is transferred by chaining pointers. The current owner makes their personal pointer final, transferring it to the new owner's pointer (`PUT v1.rest.api/pointer/{address}` with `"target_kind": "pointer"` and `"is_final": true`). The new owner's pointer must be a named pointer created with the zone name (e.g. `POST v1.rest.api/pointer` with `"name": "mysite"`), so that the PNR update endpoints can find and update it. From then on, only the new owner can change what the name resolves to:
+Ownership is transferred by chaining pointers. The current owner makes their personal pointer final, transferring it to the new owner's pointer (`PUT v1.rest.api/pointers/{address}` with `"target_kind": "pointer"` and `"is_final": true`). The new owner's pointer must be a named pointer created with the zone name (e.g. `POST v1.rest.api/pointers` with `"name": "mysite"`), so that the PNR update endpoints can find and update it. From then on, only the new owner can change what the name resolves to:
 
 `Public Resolver Pointer (final) ⇒ Old Owner Pointer (final) ⇒ New Owner Pointer (mutable) ⇒ PNR Zone`
 

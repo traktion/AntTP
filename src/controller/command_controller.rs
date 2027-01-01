@@ -7,7 +7,7 @@ use crate::service::command_service::{Command, CommandList, CommandService, Queu
 
 #[utoipa::path(
     get,
-    path = "/command",
+    path = "/commands",
     params(CommandQuery),
     responses(
         (status = OK, description = "A page of the commands that match", body = CommandList),
@@ -24,7 +24,7 @@ pub async fn get_commands(request: HttpRequest, command_service: Data<CommandSer
 
 #[utoipa::path(
     get,
-    path = "/command/{id}",
+    path = "/commands/{id}",
     params(
         ("id" = String, Path, description = "Command ID"),
     ),
@@ -41,7 +41,7 @@ pub async fn get_command(id: Path<String>, command_service: Data<CommandService>
 
 #[utoipa::path(
     get,
-    path = "/queue",
+    path = "/queues",
     responses(
         (status = OK, description = "Every queue, with the commands on it", body = QueueList),
     )

@@ -10,7 +10,7 @@ fn nosniff(response: &reqwest::Response) -> Option<&str> {
 #[tokio::test]
 async fn unknown_reserved_hosts_are_not_found() {
     let api = api();
-    for url in ["http://foo.api/command", "http://v2.rest.api/command", "http://rest.api/", "http://x.anttp/", "http://anttp/"] {
+    for url in ["http://foo.api/commands", "http://v2.rest.api/commands", "http://rest.api/", "http://x.anttp/", "http://anttp/"] {
         let response = send(api.get(url), 404).await;
         assert_eq!(response.headers()["content-type"], "application/json", "{}", url);
     }
@@ -28,10 +28,35 @@ async fn unknown_api_paths_are_not_found_rather_than_content() {
 #[tokio::test]
 async fn api_is_not_served_on_old_paths_or_on_anttp_own_address() {
     let api = api();
-    for path in ["/anttp-0/command", "/command"] {
+    for path in ["/anttp-0/commands", "/commands"] {
         let response = api.get(path).send().await.unwrap();
         let body = response.text().await.unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&body).map_or(true, |body| body.get("items").is_none()), "{} returned the command list", path);
+    }
+    // singular collection paths have no aliases or redirects
+    let address = create_archive(&api, &[("data.txt", "data")]).await;
+    for url in [
+        format!("http://v1.rest.api/chunk/{}", address),
+        format!("http://v1.rest.api/binary/chunk/{}", address),
+        format!("http://v1.rest.api/pointer/{}", address),
+        format!("http://v1.rest.api/archive/{}", address),
+        format!("http://v1.rest.api/archive/{}/data.txt", address),
+        "http://v1.rest.api/identity".to_string(),
+        format!("http://v1.rest.api/identity/{}", address),
+        "http://v1.rest.api/command".to_string(),
+        "http://v1.rest.api/command/1".to_string(),
+        "http://v1.rest.api/queue".to_string(),
+    ] {
+        send(api.get(&url), 404).await;
+    }
+    for url in [
+        "http://v1.rest.api/chunk",
+        "http://v1.rest.api/binary/chunk",
+        "http://v1.rest.api/pointer",
+        "http://v1.rest.api/identity",
+        "http://v1.rest.api/multipart/archive",
+    ] {
+        send(api.post(url), 404).await;
     }
 }
 
@@ -40,8 +65,8 @@ async fn only_reserved_host_responses_are_nosniff() {
     let api = api();
     let address = create_archive(&api, &[("data.txt", "data")]).await;
     for url in [
-        "http://v1.rest.api/command".to_string(),
-        format!("http://v1.rest.api/archive/{}", address),
+        "http://v1.rest.api/commands".to_string(),
+        format!("http://v1.rest.api/archives/{}", address),
         "http://foo.api/".to_string(),
         "http://swagger.anttp/".to_string(),
     ] {
@@ -57,7 +82,7 @@ async fn only_reserved_host_responses_are_nosniff() {
 async fn openapi_document_is_on_the_api_host() {
     let openapi = send_json(api().get("http://v1.rest.api/api-docs/openapi.json"), 200).await;
     assert_eq!(openapi["servers"][0]["url"], "//v1.rest.api");
-    assert!(openapi["paths"]["/chunk/{address}"].is_object(), "paths are relative to the API host");
+    assert!(openapi["paths"]["/chunks/{address}"].is_object(), "paths are relative to the API host");
 }
 
 #[tokio::test]

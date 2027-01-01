@@ -49,7 +49,7 @@ use crate::service::identity_service::IdentityService;
 pub struct Upload {
     #[schema(read_only)]
     pub address: Option<String>,
-    /// IDs of the commands queued to send this write to the network, to follow it with `GET /command`.
+    /// IDs of the commands queued to send this write to the network, to follow it with `GET /commands`.
     /// Empty when nothing is sent to the network, and not set when reading.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     #[schema(read_only)]

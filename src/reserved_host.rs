@@ -151,7 +151,7 @@ mod tests {
     async fn call(request: TestRequest) -> (StatusCode, String) {
         let app = init_service(App::new()
             .service(web::scope("").guard(HostGuard(ReservedHost::RestApi))
-                .route("/chunk", web::get().to(|| async { "api" }))
+                .route("/chunks", web::get().to(|| async { "api" }))
                 .default_service(web::to(not_found)))
             .service(web::scope("").guard(AnyReservedGuard).default_service(web::to(not_found)))
             .default_service(web::to(|| async { "content" }))
@@ -163,22 +163,22 @@ mod tests {
 
     #[actix_web::test]
     async fn test_guard_routes_by_host_header_and_proxy_target() {
-        assert_eq!(call(TestRequest::get().uri("/chunk").insert_header((header::HOST, "v1.rest.api"))).await.1, "api");
-        assert_eq!(call(TestRequest::get().uri("http://v1.rest.api/chunk")).await.1, "api");
+        assert_eq!(call(TestRequest::get().uri("/chunks").insert_header((header::HOST, "v1.rest.api"))).await.1, "api");
+        assert_eq!(call(TestRequest::get().uri("http://v1.rest.api/chunks")).await.1, "api");
         // the request target wins over the Host header, as for proxy requests
-        assert_eq!(call(TestRequest::get().uri("http://someapp/chunk").insert_header((header::HOST, "v1.rest.api"))).await.1, "content");
+        assert_eq!(call(TestRequest::get().uri("http://someapp/chunks").insert_header((header::HOST, "v1.rest.api"))).await.1, "content");
     }
 
     #[actix_web::test]
     async fn test_reserved_hosts_never_fall_through_to_content() {
-        for uri in ["http://v1.rest.api/missing", "http://v1.rest.api/", "http://foo.api/chunk", "http://x.anttp/"] {
+        for uri in ["http://v1.rest.api/missing", "http://v1.rest.api/", "http://foo.api/chunks", "http://x.anttp/"] {
             assert_eq!(call(TestRequest::get().uri(uri)).await, (StatusCode::NOT_FOUND, r#"{"error":"Not found"}"#.to_string()), "{}", uri);
         }
     }
 
     #[actix_web::test]
     async fn test_user_info_does_not_hide_a_reserved_host() {
-        assert_eq!(call(TestRequest::get().uri("http://u:p@v1.rest.api/chunk")).await.1, "api");
+        assert_eq!(call(TestRequest::get().uri("http://u:p@v1.rest.api/chunks")).await.1, "api");
         assert_eq!(call(TestRequest::get().uri("http://u:p@foo.api/")).await.0, StatusCode::NOT_FOUND);
     }
 
@@ -189,7 +189,7 @@ mod tests {
             .default_service(web::to(|| async { "any" }))
         ).await;
         let nosniff = |uri: &'static str| TestRequest::get().uri(uri).to_request();
-        for (uri, expected) in [("http://v1.rest.api/chunk", true), ("http://foo.anttp/", true), ("http://someapp/script", false), ("/address", false)] {
+        for (uri, expected) in [("http://v1.rest.api/chunks", true), ("http://foo.anttp/", true), ("http://someapp/script", false), ("/address", false)] {
             let response = call_service(&app, nosniff(uri)).await;
             assert_eq!(response.headers().contains_key(header::X_CONTENT_TYPE_OPTIONS), expected, "{}", uri);
         }
@@ -197,7 +197,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_forwarded_host_headers_are_ignored() {
-        let request = TestRequest::get().uri("http://someapp/chunk")
+        let request = TestRequest::get().uri("http://someapp/chunks")
             .insert_header(("x-forwarded-host", "v1.rest.api"))
             .insert_header((header::FORWARDED, "host=v1.rest.api"));
         assert_eq!(call(request).await.1, "content");

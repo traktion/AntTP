@@ -81,7 +81,7 @@ use crate::service::pnr_service::PnrService;
 use crate::model::pnr::{PnrRecord, PnrRecordType, PnrSignature, PnrZone, PnrZoneRecord};
 use crate::service::crypto_service::{CryptoService, Crypto, CryptoContent, PublicKey, Verified};
 use crate::service::identity_filter_service::IdentityFilterService;
-use crate::service::identity_service::{Identity, IdentityRequest, IdentityService, KeyStatus};
+use crate::service::identity_service::{Identity, IdentityList, IdentityRequest, IdentityService, KeyStatus};
 use crate::service::chunk_service::{Chunk, ChunkService};
 use crate::service::command_service::{self, CommandService};
 use crate::client::command::command_details::{CommandErrorDetails, CommandPayload, CommandProgress, CommandQueuePosition, CommandState, ErrorKind, QueueType, Stage};
@@ -170,14 +170,14 @@ const COMMAND_HISTORY_PER_SLOT: usize = 128;
         identity_controller::post_identity,
         identity_controller::put_identity,
         identity_controller::get_identity,
-        identity_controller::get_app_identity,
+        identity_controller::get_identities,
         permission_controller::get_permissions,
         /*crypto_controller::post_encrypt,
         crypto_controller::post_decrypt*/
     ),
     components(
         schemas(ArchiveForm, Upload, ArchiveResponse, Chunk, Pointer, PnrZone, PnrRecord, PnrRecordType, PnrSignature, PnrZoneRecord, Resolve, Crypto, CryptoContent, PublicKey, Verified,
-            Identity, IdentityRequest, KeyStatus, AppPermission, AppState,
+            Identity, IdentityList, IdentityRequest, KeyStatus, AppPermission, AppState,
             command_service::Command, CommandState, Stage, CommandQueuePosition, QueueType, CommandErrorDetails, ErrorKind, CommandPayload, CommandProgress,
             command_service::CommandList, command_service::QueueList, command_service::Queue, command_service::CurrentCommand),
     )
@@ -192,22 +192,22 @@ pub fn rest_api_scope(is_upload_enabled: bool, has_app_permissions: bool, openap
             let openapi = openapi.clone();
             async move { HttpResponse::Ok().json(openapi) }
         }))
-        .route("/chunk/{address}", web::get().to(chunk_controller::get_chunk))
-        .route("/binary/chunk/{address}", web::get().to(chunk_controller::get_chunk_binary))
-        .route("/pointer/{address}", web::get().to(pointer_controller::get_pointer))
+        .route("/chunks/{address}", web::get().to(chunk_controller::get_chunk))
+        .route("/binary/chunks/{address}", web::get().to(chunk_controller::get_chunk_binary))
+        .route("/pointers/{address}", web::get().to(pointer_controller::get_pointer))
         .service(pnr_scope(is_upload_enabled))
         .route("/binary/public_data/{address}", web::get().to(public_data_controller::get_public_data))
-        .route("/command", web::get().to(command_controller::get_commands))
-        .route("/command/{id}", web::get().to(command_controller::get_command))
-        .route("/queue", web::get().to(command_controller::get_queues))
-        .route("/archive/{address}", web::get().to(archive_controller::get_archive_root))
-        .route("/archive/{address}/{path:.*}", web::get().to(archive_controller::get_archive))
+        .route("/commands", web::get().to(command_controller::get_commands))
+        .route("/commands/{id}", web::get().to(command_controller::get_command))
+        .route("/queues", web::get().to(command_controller::get_queues))
+        .route("/archives/{address}", web::get().to(archive_controller::get_archive_root))
+        .route("/archives/{address}/{path:.*}", web::get().to(archive_controller::get_archive))
         .route("/resolve/{name}", web::get().to(resolver_controller::resolve))
         .route("/crypto/public_key", web::get().to(crypto_controller::get_public_key))
         .route("/crypto/verify/{public_key}", web::post().to(crypto_controller::post_verify))
         .route("/crypto/sign", web::post().to(crypto_controller::post_sign))
-        .route("/identity", web::get().to(identity_controller::get_app_identity))
-        .route("/identity/{address}", web::get().to(identity_controller::get_identity))
+        .route("/identities", web::get().to(identity_controller::get_identities))
+        .route("/identities/{address}", web::get().to(identity_controller::get_identity))
         //.route("/crypto/encrypt/{public_key}", web::post().to(crypto_controller::post_encrypt))
         //.route("/crypto/decrypt", web::post().to(crypto_controller::post_decrypt))
         .default_service(web::to(reserved_host::not_found));
@@ -218,18 +218,18 @@ pub fn rest_api_scope(is_upload_enabled: bool, has_app_permissions: bool, openap
         return scope;
     }
     scope
-        .route("/chunk", web::post().to(chunk_controller::post_chunk))
-        .route("/binary/chunk", web::post().to(chunk_controller::post_chunk_binary))
-        .route("/pointer", web::post().to(pointer_controller::post_pointer))
-        .route("/pointer/{address}", web::put().to(pointer_controller::put_pointer))
-        .route("/identity", web::post().to(identity_controller::post_identity))
-        .route("/identity/{address}", web::put().to(identity_controller::put_identity))
-        .route("/multipart/archive", web::post().to(archive_controller::post_archive_root))
-        .route("/multipart/archive/{path:.*}", web::post().to(archive_controller::post_archive))
-        .route("/multipart/archive/{address}", web::put().to(archive_controller::put_archive_root))
-        .route("/multipart/archive/{address}/{path:.*}", web::put().to(archive_controller::put_archive))
-        .route("/archive/{address}/{path:.*}", web::delete().to(archive_controller::delete_archive))
-        .route("/archive/{address}", web::post().to(archive_controller::push_archive))
+        .route("/chunks", web::post().to(chunk_controller::post_chunk))
+        .route("/binary/chunks", web::post().to(chunk_controller::post_chunk_binary))
+        .route("/pointers", web::post().to(pointer_controller::post_pointer))
+        .route("/pointers/{address}", web::put().to(pointer_controller::put_pointer))
+        .route("/identities", web::post().to(identity_controller::post_identity))
+        .route("/identities/{address}", web::put().to(identity_controller::put_identity))
+        .route("/multipart/archives", web::post().to(archive_controller::post_archive_root))
+        .route("/multipart/archives/{path:.*}", web::post().to(archive_controller::post_archive))
+        .route("/multipart/archives/{address}", web::put().to(archive_controller::put_archive_root))
+        .route("/multipart/archives/{address}/{path:.*}", web::put().to(archive_controller::put_archive))
+        .route("/archives/{address}/{path:.*}", web::delete().to(archive_controller::delete_archive))
+        .route("/archives/{address}", web::post().to(archive_controller::push_archive))
         .route("/public_data/{address}", web::post().to(public_data_controller::push_public_data))
         .route("/binary/public_data", web::post().to(public_data_controller::post_public_data))
 }
@@ -838,14 +838,15 @@ mod tests {
     fn test_openapi_describes_the_command_filters() {
         use utoipa::OpenApi;
         let openapi = serde_json::to_value(super::ApiDoc::openapi()).unwrap();
-        let parameters = openapi["paths"]["/command"]["get"]["parameters"].as_array().unwrap();
+        let parameters = openapi["paths"]["/commands"]["get"]["parameters"].as_array().unwrap();
         assert_eq!(parameters.len(), 12);
         for parameter in parameters {
             assert_eq!((&parameter["in"], &parameter["required"]), (&"query".into(), &false.into()), "{}", parameter);
         }
         let state = parameters.iter().find(|parameter| parameter["name"] == "state").unwrap();
         assert_eq!((&state["style"], &state["explode"]), (&"form".into(), &true.into()), "{}", state);
-        assert!(openapi["paths"]["/command/{id}"]["get"].is_object() && openapi["paths"]["/queue"]["get"].is_object());
+        assert!(openapi["paths"]["/commands/{id}"]["get"].is_object() && openapi["paths"]["/queues"]["get"].is_object());
+        assert!(openapi["paths"]["/identities"]["get"].is_object() && openapi["components"]["schemas"]["IdentityList"].is_object());
     }
     use crate::client::hybrid_cache_ext::HybridCacheExt;
     use crate::config::anttp_config::AntTpConfig;

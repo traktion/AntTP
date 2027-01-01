@@ -83,14 +83,14 @@ fn api() -> Api {
 /// Waits until every queued network command has finished, failing if any failed. Aborted
 /// commands were skipped as repeats of the command before them, so they count as finished.
 ///
-/// Progress is read from the command list endpoint (`GET http://v1.rest.api/command`) and printed
+/// Progress is read from the command list endpoint (`GET http://v1.rest.api/commands`) and printed
 /// when it changes (shown with `--nocapture`). Returns every list polled, oldest first.
 async fn wait_for_commands(api: &Api) -> Vec<Vec<Value>> {
     let started = Instant::now();
     let mut snapshots = Vec::new();
     let mut last_progress = String::new();
     loop {
-        let list = send_json(api.get("http://v1.rest.api/command?order=asc&limit=1000"), 200).await;
+        let list = send_json(api.get("http://v1.rest.api/commands?order=asc&limit=1000"), 200).await;
         let commands = list["items"].as_array().expect("expected a list of commands").clone();
         assert_eq!(list["total"], commands.len(), "there are more commands than fit on a page");
         let progress = progress(&commands);
@@ -118,7 +118,7 @@ async fn assert_commands_listed(api: &Api, response: &Value, count: usize) {
         .iter().map(|id| id.as_str().expect("command IDs are strings")).collect();
     assert_eq!(ids.len(), count, "unexpected command IDs in {}", response);
     for id in ids {
-        let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+        let command = send_json(api.get(&format!("http://v1.rest.api/commands/{}", id)), 200).await;
         assert_eq!(command["id"], id);
     }
 }
@@ -139,12 +139,12 @@ fn progress(commands: &[Value]) -> String {
 async fn publish_chunk() {
     let api = api();
     let content = format!("paid chunk {}", unique_name("chunk"));
-    let created = send_json(api.post("http://v1.rest.api/chunk")
+    let created = send_json(api.post("http://v1.rest.api/chunks")
         .json(&json!({ "content": BASE64_STANDARD.encode(&content) })), 201).await;
     assert_commands_listed(&api, &created, 1).await;
     wait_for_commands(&api).await;
 
-    let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", str_field(&created, "address"))), 200).await;
+    let response = send(api.get(&format!("http://v1.rest.api/binary/chunks/{}", str_field(&created, "address"))), 200).await;
     assert_eq!(response.text().await.unwrap(), content);
 }
 
@@ -158,7 +158,7 @@ async fn follow_upload_through_each_api() {
     let (id, address) = (created["command_ids"][0].as_str().unwrap(), str_field(&created, "address"));
     wait_for_commands(&api).await;
 
-    let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id)), 200).await;
+    let command = send_json(api.get(&format!("http://v1.rest.api/commands/{}", id)), 200).await;
     assert_eq!((&command["state"], &command["payload"]["address"]), (&json!("COMPLETED"), &json!(address)), "{}", command);
 
     let mcp = mcp_client(server()).await;
@@ -204,18 +204,18 @@ async fn publish_public_data() {
 async fn publish_pointer_then_update() {
     let api = api();
     let name = unique_name("paid-pointer");
-    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
-    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
+    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body(format!("{} a", name)), 201).await, "address").to_string();
+    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body(format!("{} b", name)), 201).await, "address").to_string();
 
-    let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": name, "content": chunk_a })), 201).await;
     let address = str_field(&created, "address").to_string();
     assert_commands_listed(&api, &created, 1).await;
     wait_for_commands(&api).await;
 
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", address)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointers/{}", address)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
     wait_for_commands(&api).await;
 
-    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", address)), 200).await;
     assert_eq!(str_field(&fetched, "content"), chunk_b);
 }
 
@@ -225,16 +225,16 @@ async fn publish_pointer_then_update() {
 async fn update_missing_pointer_is_not_found() {
     let api = api();
     let name = unique_name("missing-pointer");
-    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let url = format!("http://v1.rest.api/pointers/{}", name);
     let create = json!({ "name": name, "content": TARGET_A });
-    let created = send_json(api.post("http://v1.rest.api/pointer").header("x-data-seed", "My-Recipes").json(&create), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/pointers").header("x-data-seed", "My-Recipes").json(&create), 201).await;
     // updated while its creation is still queued
     let update = json!({ "name": name, "content": TARGET_B });
     let updated = send_json(api.put(&url).header("x-data-seed", "My-Recipes").json(&update), 200).await;
     assert_eq!((&updated["address"], &updated["counter"]), (&created["address"], &json!(1)));
     wait_for_commands(&api).await;
 
-    let count = async || send_json(api.get("http://v1.rest.api/command"), 200).await["total"].clone();
+    let count = async || send_json(api.get("http://v1.rest.api/commands"), 200).await["total"].clone();
     let before = count().await;
     for is_final in [false, true] {
         let update = json!({ "name": name, "content": TARGET_A, "is_final": is_final });
@@ -253,13 +253,13 @@ async fn update_missing_pointer_is_not_found() {
 async fn update_pointer_created_by_another_instance() {
     let api = api();
     let name = unique_name("elsewhere");
-    let url = format!("http://v1.rest.api/pointer/{}", name);
+    let url = format!("http://v1.rest.api/pointers/{}", name);
     let seed = unique_name("shared-seed");
     send(api.get(&url).header("x-data-seed", &seed), 404).await;
 
     let elsewhere = Api::new(&server_with_seed("elsewhere", &unique_name("elsewhere-app")), "network");
     let create = json!({ "name": name, "content": TARGET_A });
-    send_json(elsewhere.post("http://v1.rest.api/pointer").header("x-data-seed", &seed).json(&create), 201).await;
+    send_json(elsewhere.post("http://v1.rest.api/pointers").header("x-data-seed", &seed).json(&create), 201).await;
     wait_for_commands(&elsewhere).await;
 
     let update = json!({ "name": name, "content": TARGET_B });
@@ -275,13 +275,13 @@ async fn update_pointer_created_by_another_instance() {
 async fn publish_staged_changes_to_archive() {
     let (api, local_api) = (api(), Api::new(server(), "disk"));
     let form = Form::new().part("files", Part::bytes(random_bytes(20_000_000)).file_name("large.bin"));
-    let first = send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
+    let first = send_json(api.post("http://v1.rest.api/multipart/archives").multipart(form), 201).await;
     wait_for_commands(&api).await;
 
     let form = Form::new().part("files", Part::bytes(b"staged".to_vec()).file_name("staged.txt"));
-    let staged = send_json(local_api.put(&format!("http://v1.rest.api/multipart/archive/{}", str_field(&first, "address"))).multipart(form), 200).await;
+    let staged = send_json(local_api.put(&format!("http://v1.rest.api/multipart/archives/{}", str_field(&first, "address"))).multipart(form), 200).await;
     let address = str_field(&staged, "address");
-    let pushed = send_json(api.post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let pushed = send_json(api.post(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
     wait_for_commands(&api).await;
 
@@ -297,11 +297,11 @@ async fn publish_archive_from_disk() {
     // build the archive locally for free, then publish it in one go
     let local_api = Api::new(server(), "disk");
     let form = Form::new().part("files", Part::bytes(b"paid archive file".to_vec()).file_name("file.txt"));
-    let created = send_json(local_api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
+    let created = send_json(local_api.post("http://v1.rest.api/multipart/archives").multipart(form), 201).await;
     let address = str_field(&created, "address");
 
     let api = api();
-    let pushed = send_json(api.post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let pushed = send_json(api.post(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
     assert_commands_listed(&api, &pushed, 1).await;
     wait_for_commands(&api).await;
@@ -315,7 +315,7 @@ async fn publish_archive_from_disk() {
 async fn publish_mutable_pnr() {
     let api = api();
     let name = unique_name("paid-pnr");
-    let home = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} home", name)), 201).await, "address").to_string();
+    let home = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body(format!("{} home", name)), 201).await, "address").to_string();
 
     let created = send_json(api.post("http://v1.rest.api/pnr/mutable")
         .json(&json!({ "name": name, "records": { "": { "address": home, "record_type": "A", "ttl": 60 } } })), 201).await;
@@ -344,7 +344,7 @@ async fn publish_personal_pnr_then_make_it_public() {
     send(api.post("http://v1.rest.api/pnr/mutable").json(&zone(TARGET_B)), 400).await;
 
     let public = json!({ "name": name, "content": created["personal_address"], "target_kind": "pointer", "is_final": true });
-    send_json(api.post("http://v1.rest.api/pointer").header("x-data-seed", "resolver").json(&public), 201).await;
+    send_json(api.post("http://v1.rest.api/pointers").header("x-data-seed", "resolver").json(&public), 201).await;
     wait_for_commands(&api).await;
     let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
     assert_eq!(str_field(&resolved, "content"), TARGET_A);
@@ -436,7 +436,7 @@ async fn pay_for_chunk_and_pointers_in_one_transaction() {
 async fn payments_of(api: &Api, response: &Value) -> Vec<Vec<String>> {
     let mut payments = Vec::new();
     for id in response["command_ids"].as_array().expect("no command IDs") {
-        let command = send_json(api.get(&format!("http://v1.rest.api/command/{}", id.as_str().unwrap())), 200).await;
+        let command = send_json(api.get(&format!("http://v1.rest.api/commands/{}", id.as_str().unwrap())), 200).await;
         payments.push(command["batch_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_string()).collect());
     }
     payments
@@ -489,24 +489,24 @@ async fn publish_types_on_their_own_lanes() {
 
     // a tarchive that is already on the network, to download by name and upload again
     let form = Form::new().part("files", Part::bytes(random_bytes(1024 * 1024)).file_name("post.bin"));
-    let site = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
+    let site = str_field(&send_json(api.post("http://v1.rest.api/multipart/archives").multipart(form), 201).await, "address").to_string();
     wait_for_commands(&api).await;
     let started_at = now_millis();
 
     // large upload (about 20 chunks): whole uploads run on the bulk lane
     let large_file = random_bytes(80 * 1024 * 1024);
     let form = Form::new().part("files", Part::bytes(large_file.clone()).file_name("large.bin"));
-    let large_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await, "address").to_string();
+    let large_archive = str_field(&send_json(api.post("http://v1.rest.api/multipart/archives").multipart(form), 201).await, "address").to_string();
 
     // smaller writes, queued behind the large upload: each key runs on a keyed lane
     create_pnr(&api, "lanes-site", &site).await;
     create_pnr(&api, "lanes-other", TARGET_B).await;
     let name = unique_name("paid-lanes");
-    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} a", name)), 201).await, "address").to_string();
-    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body(format!("{} b", name)), 201).await, "address").to_string();
-    let pointer = str_field(&send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": chunk_a })), 201).await, "address").to_string();
+    let chunk_a = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body(format!("{} a", name)), 201).await, "address").to_string();
+    let chunk_b = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body(format!("{} b", name)), 201).await, "address").to_string();
+    let pointer = str_field(&send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": name, "content": chunk_a })), 201).await, "address").to_string();
     // same pointer again: must run after its creation, on the same lane
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointers/{}", pointer)).json(&json!({ "name": name, "content": chunk_b })), 200).await;
 
     // download the site through its new name, as a tarchive
     let site_tar = send(api.get("http://v1.rest.api/binary/public_data/lanes-site"), 200).await.bytes().await.unwrap();
@@ -536,7 +536,7 @@ async fn publish_types_on_their_own_lanes() {
     assert!(seen_in_parallel, "the command list never showed a smaller write completed while the large upload was running");
 
     // every type ran, and smaller writes finished while the large upload was still running
-    let commands = send_json(api.get(&format!("http://v1.rest.api/command?from={}&order=asc&limit=1000", started_at)), 200).await;
+    let commands = send_json(api.get(&format!("http://v1.rest.api/commands?from={}&order=asc&limit=1000", started_at)), 200).await;
     let commands: Vec<&Value> = commands["items"].as_array().unwrap().iter().collect();
     let named = |name: &str| commands.iter().copied().filter(|c| c["name"] == name).collect::<Vec<&Value>>();
     let uploads = named("CreatePublicDataCommand");
@@ -577,7 +577,7 @@ async fn publish_types_on_their_own_lanes() {
         let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", name)), 200).await;
         assert_eq!(str_field(&resolved, "content"), address);
     }
-    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", pointer)), 200).await;
+    let fetched = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", pointer)), 200).await;
     assert_eq!(str_field(&fetched, "content"), chunk_b);
     let reuploaded_tar = send(api.get(&format!("http://v1.rest.api/binary/public_data/{}", reuploaded)), 200).await.bytes().await.unwrap();
     assert!(reuploaded_tar == site_tar, "re-uploaded site differs");
@@ -610,7 +610,7 @@ async fn publish_pointers_paying_one_at_a_time() {
     let started = Instant::now();
     let mut addresses = Vec::new();
     for name in &names {
-        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": name, "content": TARGET_A })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": name, "content": TARGET_A })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
@@ -618,15 +618,15 @@ async fn publish_pointers_paying_one_at_a_time() {
 
     // an update and a finalize, on different lanes, plus a mutable PNR name
     let started = Instant::now();
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[0])).json(&json!({ "name": names[0], "content": TARGET_B })), 200).await;
-    send_json(api.put(&format!("http://v1.rest.api/pointer/{}", addresses[1])).json(&json!({ "name": names[1], "content": TARGET_B, "is_final": true })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointers/{}", addresses[0])).json(&json!({ "name": names[0], "content": TARGET_B })), 200).await;
+    send_json(api.put(&format!("http://v1.rest.api/pointers/{}", addresses[1])).json(&json!({ "name": names[1], "content": TARGET_B, "is_final": true })), 200).await;
     let pnr_name = unique_name("paid-split-pnr");
     create_pnr(&api, &pnr_name, TARGET_A).await;
     wait_for_commands(&api).await;
     println!("update, finalize and PNR name done in {:?}", started.elapsed());
 
     for (address, content) in [(&addresses[0], TARGET_B), (&addresses[1], TARGET_B), (&addresses[2], TARGET_A)] {
-        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
+        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", address)), 200).await;
         assert_eq!(str_field(&fetched, "content"), content, "pointer [{}]", address);
     }
     let resolved = send_json(api.get(&format!("http://v1.rest.api/resolve/{}", pnr_name)), 200).await;
@@ -645,13 +645,13 @@ async fn publish_pointers_at_once() {
     let started = Instant::now();
     let mut addresses = Vec::new();
     for i in 0..3 {
-        let created = send_json(api.post("http://v1.rest.api/pointer").json(&json!({ "name": format!("{}-{}", base, i), "content": TARGET_A })), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/pointers").json(&json!({ "name": format!("{}-{}", base, i), "content": TARGET_A })), 201).await;
         addresses.push(str_field(&created, "address").to_string());
     }
     wait_for_commands(&api).await;
     println!("3 pointers created in {:?}", started.elapsed());
     for address in &addresses {
-        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointer/{}", address)), 200).await;
+        let fetched = send_json(api.get(&format!("http://v1.rest.api/pointers/{}", address)), 200).await;
         assert_eq!(str_field(&fetched, "content"), TARGET_A, "pointer [{}]", address);
     }
 }
@@ -671,7 +671,7 @@ async fn publish_chunks_in_batches() {
     let mut command_ids = Vec::new();
     for _ in 0..CHUNK_COUNT {
         let content = random_bytes(CHUNK_SIZE);
-        let created = send_json(api.post("http://v1.rest.api/binary/chunk").body(content.clone()), 201).await;
+        let created = send_json(api.post("http://v1.rest.api/binary/chunks").body(content.clone()), 201).await;
         command_ids.extend(created["command_ids"].as_array().unwrap().clone());
         chunks.push((str_field(&created, "address").to_string(), content));
     }
@@ -685,7 +685,7 @@ async fn publish_chunks_in_batches() {
     assert!((1..CHUNK_COUNT).contains(&batches.len()), "chunks were not paid for together: {:?}", batches);
 
     for (address, content) in &chunks {
-        let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", address)), 200).await;
+        let response = send(api.get(&format!("http://v1.rest.api/binary/chunks/{}", address)), 200).await;
         assert!(response.bytes().await.unwrap().as_ref() == content.as_slice(), "chunk [{}] content differs", address);
     }
 }
@@ -877,7 +877,7 @@ async fn verify(api: &Api, signer: &str, signature: &str) -> Value {
 }
 
 async fn resolve(api: &Api, address: &str) -> Value {
-    send_json(api.get(&format!("http://v1.rest.api/identity/{}", address)), 200).await
+    send_json(api.get(&format!("http://v1.rest.api/identities/{}", address)), 200).await
 }
 
 /// An identity is rotated twice, by servers with each next key in turn, and every server follows
@@ -891,31 +891,33 @@ async fn rotate_identity_through_each_key() {
     let (a, b, c) = (Api::new(&server_a, "network"), Api::new(&server_b, "network"), Api::new(&server_c, "network"));
 
     let claims = json!({ "nickname": "alice" });
-    let created = send_json(a.post("http://v1.rest.api/identity").json(&json!({ "next_seed": seeds[1], "claims": claims })), 201).await;
+    let created = send_json(a.post("http://v1.rest.api/identities").json(&json!({ "next_seed": seeds[1], "claims": claims })), 201).await;
     let d0 = str_field(&created, "document").to_string();
     // the document, and the pointer at a's key that leads to it
     assert_commands_listed(&a, &created, 2).await;
     wait_for_commands(&a).await;
-    send(b.get("http://v1.rest.api/identity"), 404).await;
-    assert_eq!(send_json(a.get("http://v1.rest.api/identity"), 200).await["document"], json!(d0));
+    assert_eq!(send_json(b.get("http://v1.rest.api/identities"), 200).await, json!({ "items": [] }));
+    let a_identities = send_json(a.get("http://v1.rest.api/identities"), 200).await;
+    assert_eq!(a_identities["items"].as_array().unwrap().len(), 1);
+    assert_eq!(a_identities["items"][0]["document"], json!(d0));
     // a key has one identity
-    send(a.post("http://v1.rest.api/identity").json(&json!({ "next_seed": seeds[3] })), 409).await;
+    send(a.post("http://v1.rest.api/identities").json(&json!({ "next_seed": seeds[3] })), 409).await;
     let signed_by_a = sign(&a).await;
     // a caches that there is no pointer at the next key yet
     assert_eq!(resolve(&a, &d0).await["key_status"], "current");
     assert_eq!(verify(&a, &d0, &signed_by_a).await["verified"], true);
 
     // only the next key can rotate it
-    send(c.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 403).await;
+    send(c.put(&format!("http://v1.rest.api/identities/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 403).await;
 
-    let rotated = send_json(b.put(&format!("http://v1.rest.api/identity/{}", d0))
+    let rotated = send_json(b.put(&format!("http://v1.rest.api/identities/{}", d0))
         .json(&json!({ "next_seed": seeds[2], "compromised": [d0] })), 200).await;
     let d1 = str_field(&rotated, "document").to_string();
     // the document and its final pointer
     assert_commands_listed(&b, &rotated, 2).await;
     wait_for_commands(&b).await;
     // and only once
-    send(b.put(&format!("http://v1.rest.api/identity/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 409).await;
+    send(b.put(&format!("http://v1.rest.api/identities/{}", d0)).json(&json!({ "next_seed": seeds[3] })), 409).await;
 
     // a's "not found" has expired, and is looked up again before it is used
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -925,7 +927,7 @@ async fn rotate_identity_through_each_key() {
     assert_eq!((&verified["verified"], &verified["key_status"]), (&json!(false), &json!("compromised")), "{}", verified);
 
     let claims = json!({ "nickname": "alice", "website": "anttp://alice" });
-    let rotated = send_json(c.put(&format!("http://v1.rest.api/identity/{}", d1)).json(&json!({ "next_seed": seeds[3], "claims": claims })), 200).await;
+    let rotated = send_json(c.put(&format!("http://v1.rest.api/identities/{}", d1)).json(&json!({ "next_seed": seeds[3], "claims": claims })), 200).await;
     let d2 = str_field(&rotated, "document").to_string();
     wait_for_commands(&c).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -933,8 +935,10 @@ async fn rotate_identity_through_each_key() {
     let signed_by_c = sign(&c).await;
     for (api, document) in [(&a, &d0), (&b, &d1), (&c, &d2)] {
         // each server finds its key's document from its key
-        let app_identity = send_json(api.get("http://v1.rest.api/identity"), 200).await;
-        assert_eq!((&app_identity["document"], &app_identity["identity"]), (&json!(document), &json!(d0)), "{}", app_identity);
+        let identities = send_json(api.get("http://v1.rest.api/identities"), 200).await;
+        let items = identities["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{}", identities);
+        assert_eq!((&items[0]["document"], &items[0]["identity"]), (&json!(document), &json!(d0)), "{}", identities);
     }
     for api in [&a, &b, &c] {
         for (document, status) in [(&d0, "compromised"), (&d1, "superseded"), (&d2, "current")] {

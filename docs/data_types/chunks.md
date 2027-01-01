@@ -14,7 +14,7 @@ sequenceDiagram
     participant Cache
     participant Autonomi
 
-    Client->>AntTP: POST v1.rest.api/chunk (Data)
+    Client->>AntTP: POST v1.rest.api/chunks (Data)
     AntTP->>AntTP: Chunk Data
     AntTP->>Autonomi: Store Chunk
     Autonomi-->>AntTP: Chunk Address
@@ -30,7 +30,7 @@ sequenceDiagram
     participant Cache
     participant Autonomi
 
-    Client->>AntTP: GET v1.rest.api/chunk/{address}
+    Client->>AntTP: GET v1.rest.api/chunks/{address}
     AntTP->>Cache: Check Cache
     alt In Cache
         Cache-->>AntTP: Data
@@ -45,10 +45,10 @@ sequenceDiagram
 ## API Endpoints
 
 ### REST API
-*   `POST v1.rest.api/chunk`: Upload a JSON-wrapped chunk.
-*   `POST v1.rest.api/binary/chunk`: Upload raw binary data to be chunked.
-*   `GET v1.rest.api/chunk/{address}`: Retrieve a JSON-wrapped chunk.
-*   `GET v1.rest.api/binary/chunk/{address}`: Retrieve raw binary data.
+*   `POST v1.rest.api/chunks`: Upload a JSON-wrapped chunk.
+*   `POST v1.rest.api/binary/chunks`: Upload raw binary data to be chunked.
+*   `GET v1.rest.api/chunks/{address}`: Retrieve a JSON-wrapped chunk.
+*   `GET v1.rest.api/binary/chunks/{address}`: Retrieve raw binary data.
 
 ### MCP Tools
 *   `create_chunk`: Creates a new chunk on the network.

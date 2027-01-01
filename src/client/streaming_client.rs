@@ -119,47 +119,32 @@ impl StreamingClient {
         }
     }
 
+    /// Resolves signed `range_from` / `range_to` offsets into clamped inclusive byte positions.
+    ///
+    /// When `length` is `Some(len)`:
+    /// - Negative `range_from` counts back from the last byte (`len - 1`), clamping to `0`.
+    /// - `range_to <= 0` counts back from the last byte (`0` means the end of the data); if its
+    ///   magnitude is at least `len`, it falls back to the last byte.
+    /// - Non-negative offsets are clamped to the last byte (`len.saturating_sub(1)`).
+    ///
+    /// When `length` is `None`, the magnitudes of `range_from` and `range_to` are returned directly.
     pub fn get_derived_ranges(&self, range_from: i64, range_to: i64, length: Option<u64>) -> (u64, u64) {
-        match length {
-            Some(length) => {
-                let derived_range_from: u64 = if range_from < 0 {
-                    let from = u64::try_from(range_from.abs()).unwrap();
-                    if from < length {
-                        length.saturating_sub(1).saturating_sub(from)
-                    } else {
-                        0 // start from the beginning
-                    }
-                } else {
-                    let from = u64::try_from(range_from).unwrap();
-                    if from > length.saturating_sub(1) {
-                        length.saturating_sub(1)
-                    } else {
-                        from
-                    }
-                };
-                let derived_range_to: u64 = if range_to <= 0 {
-                    let to = u64::try_from(range_to.abs()).unwrap();
-                    if to < length {
-                        length.saturating_sub(1).saturating_sub(to)
-                    } else {
-                        length.saturating_sub(1)
-                    }
-                } else {
-                    let to = u64::try_from(range_to).unwrap();
-                    if to > length.saturating_sub(1) {
-                        length.saturating_sub(1)
-                    } else {
-                        to
-                    }
-                };
-                (derived_range_from, derived_range_to)
-            },
-            None => {
-                let derived_range_from = u64::try_from(range_from.abs()).unwrap();
-                let derived_range_to = u64::try_from(range_to.abs()).unwrap();
-                (derived_range_from, derived_range_to)
-            }
-        }
+        let Some(length) = length else {
+            return (range_from.unsigned_abs(), range_to.unsigned_abs());
+        };
+        let last = length.saturating_sub(1);
+        let derived_from = if range_from < 0 {
+            last.saturating_sub(range_from.unsigned_abs())
+        } else {
+            (range_from as u64).min(last)
+        };
+        let derived_to = if range_to <= 0 {
+            let offset = range_to.unsigned_abs();
+            if offset < length { last - offset } else { last }
+        } else {
+            (range_to as u64).min(last)
+        };
+        (derived_from, derived_to)
     }
 }
 #[cfg(test)]
@@ -307,5 +292,50 @@ mod tests {
         let result = client.download_stream(&address, 0, 0).await;
 
         assert!(matches!(result, Err(ChunkError::GetError(GetError::NetworkOffline(_)))), "expected a network error, got {:?}", result.map(|b| b.len()));
+    }
+
+    #[test]
+    fn test_get_derived_ranges_without_length() {
+        let client = streaming_client(TestChunks::default());
+        assert_eq!(client.get_derived_ranges(0, 10, None), (0, 10));
+        assert_eq!(client.get_derived_ranges(5, 25, None), (5, 25));
+        assert_eq!(client.get_derived_ranges(-5, -2, None), (5, 2));
+        assert_eq!(client.get_derived_ranges(i64::MIN, i64::MIN, None), (i64::MIN.unsigned_abs(), i64::MIN.unsigned_abs()));
+    }
+
+    #[test]
+    fn test_get_derived_ranges_empty_and_single_byte() {
+        let client = streaming_client(TestChunks::default());
+        for len in [0, 1] {
+            assert_eq!(client.get_derived_ranges(0, 0, Some(len)), (0, 0));
+            assert_eq!(client.get_derived_ranges(-1, 0, Some(len)), (0, 0));
+            assert_eq!(client.get_derived_ranges(-1, -1, Some(len)), (0, 0));
+            assert_eq!(client.get_derived_ranges(10, 100, Some(len)), (0, 0));
+            assert_eq!(client.get_derived_ranges(i64::MIN, i64::MIN, Some(len)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn test_get_derived_ranges_positive_and_clamped() {
+        let client = streaming_client(TestChunks::default());
+        assert_eq!(client.get_derived_ranges(0, 0, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(10, 50, Some(100)), (10, 50));
+        assert_eq!(client.get_derived_ranges(10, 99, Some(100)), (10, 99));
+        assert_eq!(client.get_derived_ranges(10, 150, Some(100)), (10, 99));
+        assert_eq!(client.get_derived_ranges(150, 200, Some(100)), (99, 99));
+    }
+
+    #[test]
+    fn test_get_derived_ranges_negative_offsets() {
+        let client = streaming_client(TestChunks::default());
+        assert_eq!(client.get_derived_ranges(-10, 0, Some(100)), (89, 99));
+        assert_eq!(client.get_derived_ranges(-99, 0, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(-100, 0, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(-200, 0, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(0, -5, Some(100)), (0, 94));
+        assert_eq!(client.get_derived_ranges(0, -99, Some(100)), (0, 0));
+        assert_eq!(client.get_derived_ranges(0, -100, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(0, -200, Some(100)), (0, 99));
+        assert_eq!(client.get_derived_ranges(i64::MIN, i64::MIN, Some(100)), (0, 99));
     }
 }

@@ -1,0 +1,38 @@
+As a developer who uses AntTP
+I want it to be licensed as `MIT OR Apache-2.0`
+So that I can link it into permissively licensed projects
+
+## Background
+
+AntTP is licensed as `GPL-3.0`. Anything that links it as a library must be distributed under the GPL as a whole. For example, a Chromium build that links AntTP could no longer be distributed under Chromium's own BSD licence.
+
+`MIT OR Apache-2.0` is the usual choice for Rust crates, and is already used by `ant-core` and the other current Autonomi crates that AntTP depends on.
+
+## Before the change
+
+- [ ] traktion/chunk-streamer#13 is released. It is the only dependency of AntTP that is only available under the GPL.
+- [ ] No code was copied from GPL licensed repositories, e.g. older MaidSafe ones, or it is replaced.
+
+## Acceptance criteria
+
+Given the AntTP repository
+When I look at its licence
+Then `Cargo.toml` has `license = "MIT OR Apache-2.0"`
+And `LICENSE` is replaced by `LICENSE-MIT` and `LICENSE-APACHE`
+And the README states the licence, and that contributions are accepted under the same terms
+
+Given the dependencies of AntTP
+When their licences are checked
+Then none of them is only available under the GPL
+
+## Notes
+
+- Versions that are already released stay available under `GPL-3.0`.
+- A licence check in CI, e.g. `cargo deny check licenses`, would catch a GPL dependency being added later. This could be a separate issue.
+
+## Amendments
+
+- `traktion/chunk-streamer#13` was completed (PR #14) and published to crates.io as `chunk-streamer 0.8.1` under `MIT OR Apache-2.0`; `Cargo.toml` and `Cargo.lock` were updated to `0.8.1`.
+- `StreamingClient::get_derived_ranges` in `src/client/streaming_client.rs` was simplified and made panic-free (avoiding redundant bounds checks and fallible integer conversions, including safe handling of `i64::MIN`), with unit tests added.
+- `LICENSE-MIT` uses `Copyright (c) 2021 Paul Green and contributors` and `LICENSE-APACHE` contains the verbatim Apache License, Version 2.0 text.
+- Adding `cargo deny check licenses` to CI is tracked as follow-on issue #403.

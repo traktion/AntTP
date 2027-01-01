@@ -2198,9 +2198,9 @@ dependencies = [
 
 [[package]]
 name = "chunk-streamer"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd7f0f8a95c87464007fa4e5d17445f9e923e22bf763603552bfdbcefdc6ea99"
+checksum = "04999f233c751dda754636a99e331cd46019999fa5ab4b05ef55c7d551749ffb"
 dependencies = [
  "ant-core",
  "async-trait",

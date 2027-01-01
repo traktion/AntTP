@@ -36,7 +36,7 @@ async fn app_has_to_be_allowed_again_once_its_name_leads_elsewhere() {
     let first = create_chunk(&api(), "first version").await;
     let (server, file) = server_with_permissions("permissions-name", json!({ &name: { "write": "allowed", "content": first } }));
     let api = Api::new(&server, "disk");
-    let write = || api.post("http://v1.rest.api/binary/chunk").header("origin", &origin).body("written by the app");
+    let write = || api.post("http://v1.rest.api/binary/chunks").header("origin", &origin).body("written by the app");
     let open_app = async |content: &str| {
         let response = send(api.get(&format!("{}/", origin)), 200).await;
         assert_eq!(response.text().await.unwrap(), content);
@@ -80,11 +80,13 @@ async fn refused_app_changes_nothing_and_sees_only_its_own_state() {
         // multipart uploads and plain text are sent without a preflight
         let form = Form::new().part("files", Part::text("app").file_name("app.txt"));
         for request in [
-            api.post("http://v1.rest.api/multipart/archive").multipart(form),
-            api.post("http://v1.rest.api/binary/chunk").body(content),
+            api.post("http://v1.rest.api/multipart/archives").multipart(form),
+            api.post("http://v1.rest.api/binary/chunks").body(content),
             api.post("http://v1.rest.api/crypto/sign").json(&json!({ "data": { "00": null } })),
-            api.request(Method::OPTIONS, "http://v1.rest.api/pointer").header("access-control-request-method", "POST"),
-            api.get("http://v1.rest.api/command"),
+            api.request(Method::OPTIONS, "http://v1.rest.api/pointers").header("access-control-request-method", "POST"),
+            api.get("http://v1.rest.api/commands"),
+            api.get("http://v1.rest.api/commands/1"),
+            api.get("http://v1.rest.api/queues"),
             // an app can't allow itself
             api.put("http://v1.rest.api/permissions").json(&json!({ "origin": origin, "state": "allowed" })),
         ] {
@@ -92,7 +94,7 @@ async fn refused_app_changes_nothing_and_sees_only_its_own_state() {
             assert!(!response.headers().contains_key("access-control-allow-origin"), "{}", origin);
         }
     }
-    send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", address)), 404).await;
+    send(api.get(&format!("http://v1.rest.api/binary/chunks/{}", address)), 404).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
 }
 
@@ -104,7 +106,7 @@ async fn large_upload_is_refused_with_a_response() {
     const SIZE: usize = 100 * 1024 * 1024;
     for framing in [format!("content-length: {}", SIZE), "transfer-encoding: chunked".to_string()] {
         let mut connection = TcpStream::connect(server.base_url.strip_prefix("http://").unwrap()).await.unwrap();
-        let head = format!("POST http://v1.rest.api/multipart/archive HTTP/1.1\r\nhost: v1.rest.api\r\norigin: http://other\r\n\
+        let head = format!("POST http://v1.rest.api/multipart/archives HTTP/1.1\r\nhost: v1.rest.api\r\norigin: http://other\r\n\
             content-type: multipart/form-data; boundary=x\r\n{}\r\n\r\n", framing);
         connection.write_all(head.as_bytes()).await.unwrap();
         let is_chunked = framing.contains("chunked");
@@ -130,7 +132,7 @@ async fn there_are_no_permissions_unless_they_are_turned_on() {
 async fn https_tunnel_to_the_api_can_be_opened_without_permission() {
     let (server, _) = server_with_permissions("permissions-tunnel", json!({ "(none)": { "write": "blocked" } }));
     let api = Api::new(&server, "disk");
-    let body = send_json(api.post("http://v1.rest.api/binary/chunk").body("not stored"), 403).await;
+    let body = send_json(api.post("http://v1.rest.api/binary/chunks").body("not stored"), 403).await;
     assert!(str_field(&body, "error").contains("anttp apps allow none"), "{}", body);
 
     let mut connection = TcpStream::connect(server.base_url.strip_prefix("http://").unwrap()).await.unwrap();

@@ -129,7 +129,7 @@ async fn assert_stop_during_startup(directory: &Path) {
     seed_cfg.queue_directory = resolved_cfg.queue_directory.clone();
     seed_cfg.map_cache_directory = resolved_cfg.map_cache_directory.clone();
     let (seeder, server) = start(&seed_cfg).await;
-    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunk").body("queued before startup stop"), 201).await;
+    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunks").body("queued before startup stop"), 201).await;
     let command_id = created["command_ids"][0].clone();
     assert!(!command_id.is_null(), "{}", created);
     seeder.stop().await;
@@ -166,7 +166,7 @@ async fn assert_stop_during_startup(directory: &Path) {
 
     // starting again with the same directories resumes the unfinished write
     let (resumed, server) = start(&seed_cfg).await;
-    let commands = send_json(Api::new(&server, "disk").get("http://v1.rest.api/command"), 200).await;
+    let commands = send_json(Api::new(&server, "disk").get("http://v1.rest.api/commands"), 200).await;
     assert_eq!((&commands["total"], &commands["items"][0]["id"]), (&1.into(), &command_id), "{}", commands);
     resumed.stop().await;
 
@@ -277,9 +277,9 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
     let config = config(directory.path());
 
     let (first, server) = start(&config).await;
-    let created = send_json(Api::new(&server, "disk").post("http://v1.rest.api/binary/chunk").body("cached"), 201).await;
+    let created = send_json(Api::new(&server, "disk").post("http://v1.rest.api/binary/chunks").body("cached"), 201).await;
     let cached = str_field(&created, "address").to_string();
-    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunk").body("queued"), 201).await;
+    let created = send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunks").body("queued"), 201).await;
     let command_id = created["command_ids"][0].clone();
     assert!(!command_id.is_null(), "{}", created);
     assert!(TcpStream::connect(("127.0.0.1", config.admin_port)).is_ok(), "the admin API is not listening");
@@ -289,11 +289,11 @@ async fn stopped_server_can_be_started_again_and_resumes_its_writes() {
     // on the same ports, with the same directories
     let (second, server) = start(&config).await;
     let api = Api::new(&server, "disk");
-    let commands = send_json(api.get("http://v1.rest.api/command"), 200).await;
+    let commands = send_json(api.get("http://v1.rest.api/commands"), 200).await;
     assert_eq!((&commands["total"], &commands["items"][0]["id"]), (&1.into(), &command_id), "{}", commands);
-    let response = send(api.get(&format!("http://v1.rest.api/binary/chunk/{}", cached)), 200).await;
+    let response = send(api.get(&format!("http://v1.rest.api/binary/chunks/{}", cached)), 200).await;
     assert_eq!(response.text().await.unwrap(), "cached");
-    send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunk").body("queued later"), 201).await;
+    send_json(Api::new(&server, "network").post("http://v1.rest.api/binary/chunks").body("queued later"), 201).await;
     second.stop().await;
     assert_eq!(queued(&config, "commands"), 2);
 

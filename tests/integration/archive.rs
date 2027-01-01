@@ -16,7 +16,7 @@ pub fn files_form(files: &[(&str, &str)]) -> Form {
 
 /// Creates an archive at the root with the given files and returns its address.
 pub async fn create_archive(api: &Api, files: &[(&str, &str)]) -> String {
-    let created = send_json(api.post("http://v1.rest.api/multipart/archive").multipart(files_form(files)), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/multipart/archives").multipart(files_form(files)), 201).await;
     str_field(&created, "address").to_string()
 }
 
@@ -30,7 +30,7 @@ fn item_paths(listing: &Value) -> Vec<String> {
 }
 
 async fn get_file(api: &Api, address: &str, path: &str) -> String {
-    let file = send_json(api.get(&format!("http://v1.rest.api/archive/{}/{}", address, path)), 200).await;
+    let file = send_json(api.get(&format!("http://v1.rest.api/archives/{}/{}", address, path)), 200).await;
     String::from_utf8(BASE64_STANDARD.decode(str_field(&file, "content")).unwrap()).unwrap()
 }
 
@@ -39,7 +39,7 @@ async fn create_archive_then_list_and_get_files() {
     let api = api();
     let address = create_archive(&api, &[("one.txt", "test content 1"), ("two.txt", "test content 2")]).await;
 
-    let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let listing = send_json(api.get(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(str_field(&listing, "address"), address);
     assert_eq!(item_paths(&listing), vec!["one.txt", "two.txt"]);
 
@@ -50,15 +50,15 @@ async fn create_archive_then_list_and_get_files() {
 #[tokio::test]
 async fn create_archive_at_path_then_list_directories() {
     let api = api();
-    let created = send_json(api.post("http://v1.rest.api/multipart/archive/docs/v1")
+    let created = send_json(api.post("http://v1.rest.api/multipart/archives/docs/v1")
         .multipart(files_form(&[("readme.txt", "test content path 1")])), 201).await;
     let address = str_field(&created, "address");
 
-    let root = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let root = send_json(api.get(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(item_paths(&root), vec!["docs/"]);
-    let docs = send_json(api.get(&format!("http://v1.rest.api/archive/{}/docs", address)), 200).await;
+    let docs = send_json(api.get(&format!("http://v1.rest.api/archives/{}/docs", address)), 200).await;
     assert_eq!(item_paths(&docs), vec!["docs/v1/"]);
-    let v1 = send_json(api.get(&format!("http://v1.rest.api/archive/{}/docs/v1", address)), 200).await;
+    let v1 = send_json(api.get(&format!("http://v1.rest.api/archives/{}/docs/v1", address)), 200).await;
     assert_eq!(item_paths(&v1), vec!["docs/v1/readme.txt"]);
 
     assert_eq!(get_file(&api, address, "docs/v1/readme.txt").await, "test content path 1");
@@ -69,38 +69,38 @@ async fn update_archive_adds_files() {
     let api = api();
     let address = create_archive(&api, &[("one.txt", "original content")]).await;
 
-    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}", address))
+    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archives/{}", address))
         .multipart(files_form(&[("two.txt", "updated content")])), 200).await;
     let updated_address = str_field(&updated, "address");
     assert_ne!(updated_address, address);
 
-    let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", updated_address)), 200).await;
+    let listing = send_json(api.get(&format!("http://v1.rest.api/archives/{}", updated_address)), 200).await;
     assert_eq!(item_paths(&listing), vec!["one.txt", "two.txt"]);
     assert_eq!(get_file(&api, updated_address, "one.txt").await, "original content");
     assert_eq!(get_file(&api, updated_address, "two.txt").await, "updated content");
 
     // the original archive is unchanged
-    let original = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let original = send_json(api.get(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(item_paths(&original), vec!["one.txt"]);
 }
 
 #[tokio::test]
 async fn update_archive_at_path_then_delete_path() {
     let api = api();
-    let created = send_json(api.post("http://v1.rest.api/multipart/archive/docs/v1")
+    let created = send_json(api.post("http://v1.rest.api/multipart/archives/docs/v1")
         .multipart(files_form(&[("one.txt", "version 1")])), 201).await;
     let address = str_field(&created, "address");
 
-    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archive/{}/docs/v2", address))
+    let updated = send_json(api.put(&format!("http://v1.rest.api/multipart/archives/{}/docs/v2", address))
         .multipart(files_form(&[("one.txt", "version 2")])), 200).await;
     let updated_address = str_field(&updated, "address");
-    let docs = send_json(api.get(&format!("http://v1.rest.api/archive/{}/docs", updated_address)), 200).await;
+    let docs = send_json(api.get(&format!("http://v1.rest.api/archives/{}/docs", updated_address)), 200).await;
     assert_eq!(item_paths(&docs), vec!["docs/v1/", "docs/v2/"]);
     assert_eq!(get_file(&api, updated_address, "docs/v2/one.txt").await, "version 2");
 
-    let truncated = send_json(api.delete(&format!("http://v1.rest.api/archive/{}/docs/v1", updated_address)), 200).await;
+    let truncated = send_json(api.delete(&format!("http://v1.rest.api/archives/{}/docs/v1", updated_address)), 200).await;
     let truncated_address = str_field(&truncated, "address");
-    let docs = send_json(api.get(&format!("http://v1.rest.api/archive/{}/docs", truncated_address)), 200).await;
+    let docs = send_json(api.get(&format!("http://v1.rest.api/archives/{}/docs", truncated_address)), 200).await;
     assert_eq!(item_paths(&docs), vec!["docs/v2/"]);
 }
 
@@ -108,14 +108,14 @@ async fn update_archive_at_path_then_delete_path() {
 async fn push_archive_locally() {
     let address = create_archive(&api(), &[("pushed.txt", "pushed content")]).await;
 
-    let pushed = send_json(api().post(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let pushed = send_json(api().post(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(str_field(&pushed, "address"), address);
     assert_eq!(get_file(&api(), &address, "pushed.txt").await, "pushed content");
 }
 
 #[tokio::test]
 async fn create_archive_without_files_is_rejected() {
-    let response = api().post("http://v1.rest.api/multipart/archive").multipart(Form::new()).send().await.unwrap();
+    let response = api().post("http://v1.rest.api/multipart/archives").multipart(Form::new()).send().await.unwrap();
     assert!(response.status().is_client_error(), "unexpected status [{}]", response.status());
 }
 
@@ -125,7 +125,7 @@ async fn create_archive_over_50_mib() {
     let api = api();
     let content: Vec<u8> = (0..60 * 1024 * 1024).map(|i: usize| (i % 251) as u8).collect();
     let form = Form::new().part("files", Part::bytes(content.clone()).file_name("large.bin"));
-    let created = send_json(api.post("http://v1.rest.api/multipart/archive").multipart(form), 201).await;
+    let created = send_json(api.post("http://v1.rest.api/multipart/archives").multipart(form), 201).await;
     let address = str_field(&created, "address");
 
     let response = crate::common::send(api.get(&format!("/{}/large.bin", address)), 200).await;
@@ -135,7 +135,7 @@ async fn create_archive_over_50_mib() {
 }
 
 async fn store_chunk(api: &Api, content: Bytes) {
-    send(api.post("http://v1.rest.api/binary/chunk").header("content-type", "application/octet-stream").body(content), 201).await;
+    send(api.post("http://v1.rest.api/binary/chunks").header("content-type", "application/octet-stream").body(content), 201).await;
 }
 
 /// Stores `data` as public data, without the last chunk of its content. Returns its address and that chunk.
@@ -177,13 +177,13 @@ async fn tar_with_unreadable_index_errors_until_it_can_be_read() {
     let (address, last_chunk) = store_without_last_chunk(&api, builder.into_inner().unwrap()).await;
 
     // at the same time, as each waits for the missing chunk to be looked up on the network
-    let urls = [format!("http://{}/", address), format!("http://{}/one.bin", address), format!("http://v1.rest.api/archive/{}", address)];
+    let urls = [format!("http://{}/", address), format!("http://{}/one.bin", address), format!("http://v1.rest.api/archives/{}", address)];
     for error in futures_util::future::join_all(urls.iter().map(|url| send_json(api.get(url), 502))).await {
         assert!(error["GetError"]["ArchiveIndexUnreadable"].is_string(), "{}", error);
     }
 
     store_chunk(&api, last_chunk).await;
-    let listing = send_json(api.get(&format!("http://v1.rest.api/archive/{}", address)), 200).await;
+    let listing = send_json(api.get(&format!("http://v1.rest.api/archives/{}", address)), 200).await;
     assert_eq!(item_paths(&listing), vec!["one.bin"]);
     let file = send(api.get(&format!("http://{}/one.bin", address)), 200).await;
     assert_eq!(file.bytes().await.unwrap().as_ref(), content);

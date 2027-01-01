@@ -22,7 +22,7 @@ async fn embedded_server_uses_the_listeners_it_is_given() {
 
     // a client that doesn't wait for AntTP to be ready
     let mut early = connect(&http);
-    early.write_all(b"GET http://v1.rest.api/command HTTP/1.1\r\nhost: v1.rest.api\r\nconnection: close\r\n\r\n").unwrap();
+    early.write_all(b"GET http://v1.rest.api/commands HTTP/1.1\r\nhost: v1.rest.api\r\nconnection: close\r\n\r\n").unwrap();
 
     let (config, server) = configure(ServerOptions { name: "embedded-listeners", extra_args: vec![] });
     let configured = [config.listen_address, config.https_listen_address];
@@ -32,7 +32,7 @@ async fn embedded_server_uses_the_listeners_it_is_given() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer);
 
     assert_eq!(server.base_url, format!("http://{}", http));
-    send_json(Api::new(&server, "disk").get("http://v1.rest.api/command"), 200).await;
+    send_json(Api::new(&server, "disk").get("http://v1.rest.api/commands"), 200).await;
     for address in configured {
         assert!(TcpListener::bind(address).is_ok(), "AntTP opened [{}], which is only in the config", address);
     }

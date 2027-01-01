@@ -48,7 +48,7 @@ async fn invalid_and_untrusted_requests_change_nothing() {
     let server = start_server(options("contacts-refused"));
     let api = Api::new(&server, "disk");
     let (identity, _) = identity_of_its_own(&api).await;
-    let chunk = str_field(&send_json(api.post("http://v1.rest.api/binary/chunk").body("not an identity"), 201).await, "address").to_string();
+    let chunk = str_field(&send_json(api.post("http://v1.rest.api/binary/chunks").body("not an identity"), 201).await, "address").to_string();
     let post = |body: Value| admin(&server, Method::POST, "/contacts").json(&body);
     for (request, status) in [
         (post(new(&chunk)), 400),
@@ -73,7 +73,7 @@ async fn invalid_and_untrusted_requests_change_nothing() {
         let response = send(api.get(url).bearer_auth(token(&server)), 404).await;
         assert!(!response.text().await.unwrap().contains("alice"));
     }
-    let public = send(api.get(&format!("http://v1.rest.api/identity/{}", identity)), 200).await.text().await.unwrap();
+    let public = send(api.get(&format!("http://v1.rest.api/identities/{}", identity)), 200).await.text().await.unwrap();
     assert!(!public.contains("alice") && !public.contains("met in person"), "{}", public);
 }
 
@@ -100,7 +100,7 @@ async fn contacts_are_managed_from_the_command_line() {
     let (stranger, _) = identity_of_its_own(&api).await;
     let content = json!({ "type": "\u{1b}[2Jfake", "public_key": "", "next_key_digest": "", "previous": null, "compromised": [], "claims": {} }).to_string();
     let document = json!({ "content": content, "signature": "" }).to_string();
-    let malicious = send_json(api.post("http://v1.rest.api/binary/chunk").body(document), 201).await;
+    let malicious = send_json(api.post("http://v1.rest.api/binary/chunks").body(document), 201).await;
     let run = |args: &[&str]| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_anttp")).arg("contacts").args(args)
             .args(["--admin-port", &server.admin_address.port().to_string(), "--admin-token-file", &server.admin_token_file.to_string_lossy()])
@@ -134,7 +134,7 @@ async fn contact_is_blocked_by_the_address_of_a_later_document() {
     let server = start_server(options("contacts-block-later"));
     let api = Api::new(&server, "disk");
     let (identity, _) = identity_rotating_to_app_key(&api).await;
-    let rotated = send_json(api.put(&format!("http://v1.rest.api/identity/{}", identity)).json(&json!({ "next_seed": "the next seed of the later document test" })), 200).await;
+    let rotated = send_json(api.put(&format!("http://v1.rest.api/identities/{}", identity)).json(&json!({ "next_seed": "the next seed of the later document test" })), 200).await;
     let later = str_field(&rotated, "document");
     assert_ne!(later, identity);
     send_json(admin(&server, Method::POST, "/contacts").json(&new(&identity)), 201).await;

@@ -108,7 +108,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_content_is_allowed_for_any_origin() {
-        for uri in ["/", "/address/file.txt", "http://someapp/chunk", "http://someapp/anttp-0/chunk", "/mcp-0", "/static/file.txt", "http://api.com/", "http://v1.rest.api.evil/"] {
+        for uri in ["/", "/address/file.txt", "http://someapp/chunks", "http://someapp/anttp-0/chunks", "/mcp-0", "/static/file.txt", "http://api.com/", "http://v1.rest.api.evil/"] {
             for method in [Method::GET, Method::OPTIONS] {
                 assert_eq!(allowed_origin(&call(&[], method, OTHER, uri).await), Some(OTHER), "{}", uri);
             }
@@ -117,7 +117,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_reserved_hosts_are_only_allowed_for_listed_origins() {
-        for uri in ["http://v1.rest.api/chunk", "http://V1.Rest.Api:80/chunk", "http://v1.mcp.api/", "http://swagger.anttp/", "http://foo.api/"] {
+        for uri in ["http://v1.rest.api/chunks", "http://V1.Rest.Api:80/chunks", "http://v1.mcp.api/", "http://swagger.anttp/", "http://foo.api/"] {
             for method in [Method::GET, Method::OPTIONS] {
                 assert_eq!(allowed_origin(&call(&[], method.clone(), OTHER, uri).await), None, "{}", uri);
                 assert_eq!(allowed_origin(&call(&[], method, LISTED, uri).await), Some(LISTED), "{}", uri);
@@ -136,7 +136,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_reserved_host_header_is_only_allowed_for_listed_origins() {
-        let request = TestRequest::get().uri("/chunk").insert_header((header::HOST, "v1.rest.api")).insert_header((header::ORIGIN, OTHER));
+        let request = TestRequest::get().uri("/chunks").insert_header((header::HOST, "v1.rest.api")).insert_header((header::ORIGIN, OTHER));
         let config = AntTpConfig::try_parse_from(["anttp"]).unwrap();
         let app = init_service(App::new().wrap(build_cors(&config)).default_service(web::to(HttpResponse::Ok))).await;
         assert_eq!(allowed_origin(&call_service(&app, request.to_request()).await), None);

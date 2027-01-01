@@ -14,15 +14,15 @@ With `--app-permissions`, that option doesn't apply to the REST API. chromium-an
 
 ## Where the API is served
 
-The REST API is served only on its own host, `v1.rest.api`, with all paths from its root, e.g. `GET http://v1.rest.api/chunk/{address}`. The OpenAPI document is at `http://v1.rest.api/api-docs/openapi.json`.
+The REST API is served only on its own host, `v1.rest.api`, with all paths from its root, e.g. `GET http://v1.rest.api/chunks/{address}`. The OpenAPI document is at `http://v1.rest.api/api-docs/openapi.json`.
 
 `v1.rest.api` is not a real domain: it only exists inside AntTP, so requests must go through AntTP as their proxy. Browsers using AntTP already do this. For other tools, set AntTP as the proxy, e.g.:
 
 ```bash
-curl -x localhost:18888 http://v1.rest.api/command
+curl -x localhost:18888 http://v1.rest.api/commands
 ```
 
-The API is not served on AntTP's own address (e.g. `http://localhost:18888/command`), nor at a path on other hosts.
+The API is not served on AntTP's own address (e.g. `http://localhost:18888/commands`), nor at a path on other hosts.
 
 Every name under the `api` and `anttp` top level domains is reserved for AntTP's own services. These names are never looked up as bookmarks or PNR names, and unknown ones return `404`. They can't be registered either, see [Reserved Names](pnr.md#reserved-names).
 
@@ -32,11 +32,11 @@ All API responses are JSON or `application/octet-stream`, with `X-Content-Type-O
 
 ### Data Types
 The REST API supports all primary Autonomi data types:
-*   **Chunks:** `/chunk`
+*   **Chunks:** `/chunks`
 *   **Files:** `/file`
-*   **Pointers:** `/pointer`
-*   **Archives:** `/archive` and `/multipart/archive` (see [Archives](data_types/archives.md))
-*   **Identities:** `/identity` (see [Identity Documents](data_types/identity.md))
+*   **Pointers:** `/pointers`
+*   **Archives:** `/archives` and `/multipart/archives` (see [Archives](data_types/archives.md))
+*   **Identities:** `/identities` (see [Identity Documents](data_types/identity.md))
 
 ### Custom Storage Header (`x-store-type`)
 Developers can use the `x-store-type` header to control where data is stored. It accepts `disk` or `network`:
@@ -47,7 +47,7 @@ Developers can use the `x-store-type` header to control where data is stored. It
 ### Async Operations
 For large uploads or operations that may take time, AntTP provides an async command queue. You can monitor the status of these operations via the API.
 
-Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write with `GET http://v1.rest.api/command/{id}`, which returns `404` if the command is not listed. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
+Each write returns `command_ids`, the IDs of the commands queued to send it to the network, so an app can follow its write with `GET http://v1.rest.api/commands/{id}`, which returns `404` if the command is not listed. A command is listed as soon as its write is accepted, even while it waits for room in its lane. Some writes queue several commands (e.g. registering a PNR name queues the zone chunk and its pointers), and writes kept locally (`x-store-type: disk`) queue none, so the list is empty. The IDs are strings, as they are too large for a JavaScript number. Reads don't return `command_ids`.
 
 ```json
 {
@@ -58,7 +58,7 @@ Each write returns `command_ids`, the IDs of the commands queued to send it to t
 
 #### Listing commands
 
-`GET http://v1.rest.api/command` returns a page of commands, newest first:
+`GET http://v1.rest.api/commands` returns a page of commands, newest first:
 
 ```json
 {
@@ -87,7 +87,7 @@ Pages can shift as commands are added and dropped, so clients that poll should u
 
 #### Listing queues
 
-`GET http://v1.rest.api/queue` lists every queue that commands run on, including empty ones:
+`GET http://v1.rest.api/queues` lists every queue that commands run on, including empty ones:
 
 ```json
 {
@@ -168,7 +168,7 @@ Data can be signed with the app key (derived from `--app-private-seed`), so that
 
 To check a signature while getting a public data file, send the signer's public key as `x-signer-public-key` and the signature of the file's address as `x-data-signature`. The response then has `x-data-signature-verified`, which is `true` or `false`.
 
-Instead of a public key, both take the address of an [identity document](data_types/identity.md), which holds the signer's key and can be rotated. The key and its chain are checked too: `verified` (and `x-data-signature-verified`) can then also be `pending`, when the status of the key could not be found, and the response has `key_status`, `identity` and `head` (`x-signer-key-status` and `x-signer-identity` on files). Identities are created, rotated and resolved with `/identity` (see [Identity Documents](data_types/identity.md)).
+Instead of a public key, both take the address of an [identity document](data_types/identity.md), which holds the signer's key and can be rotated. The key and its chain are checked too: `verified` (and `x-data-signature-verified`) can then also be `pending`, when the status of the key could not be found, and the response has `key_status`, `identity` and `head` (`x-signer-key-status` and `x-signer-identity` on files). Identities are created, rotated and resolved with `/identities` (see [Identity Documents](data_types/identity.md)).
 
 Files in an [archive](archive.md#the-index) are signed when AntTP adds them, so only `x-signer-public-key` is needed. The signature is checked against the file's `xorname` in the index, and is returned as `x-data-signature`. If the index has no `xorname` for the file, there is no `x-data-signature-verified`.
 
@@ -239,7 +239,7 @@ Browsers limit what a page can do with data from another origin (scheme, host an
 *   **Content** can be read by pages from any origin, including errors and ranges. An app can therefore show data from other addresses, e.g. with `fetch("http://<address>/article.md")`.
 *   **The API** (`v1.rest.api`), MCP (`v1.mcp.api`), the Swagger UI and local files (`/static`) can only be read by pages from the origins listed in `--cors-allowed-origins`.
 
-Apps are never on the same origin as the API, so browsers always apply CORS and send `Origin`. Apps should call the API with a scheme-relative URL, e.g. `fetch("//v1.rest.api/command")`, so that it works both at `anttp://` and at `http://` through the proxy.
+Apps are never on the same origin as the API, so browsers always apply CORS and send `Origin`. Apps should call the API with a scheme-relative URL, e.g. `fetch("//v1.rest.api/commands")`, so that it works both at `anttp://` and at `http://` through the proxy.
 
 To use the API from another origin, such as a development server, list it with `--cors-allowed-origins http://localhost:4200`. Use the form shown by `window.location.origin`, with `http://` rather than `anttp://`.
 
@@ -248,7 +248,7 @@ CORS does not fully protect your wallet from the apps you open: browsers send so
 ### App Permissions
 With `--app-permissions`, only apps that you have allowed can write through the REST API, or sign or decrypt with the app key. It is off by default.
 
-Every request that isn't a `GET` or `HEAD` needs permission, whatever its `x-store-type`, as do `GET /command` and `GET /queue`, which show what other apps wrote. Other `GET`s can be read from any origin, including those that show who you are, such as your public key. `--cors-allowed-origins` then has no effect on the REST API, only on MCP and `/static`.
+Every request that isn't a `GET` or `HEAD` needs permission, whatever its `x-store-type`, as do `GET /commands` and `GET /queues`, which show what other apps wrote. Other `GET`s can be read from any origin, including those that show who you are, such as your public key. `--cors-allowed-origins` then has no effect on the REST API, only on MCP and `/static`.
 
 An app is known by its origin, and `http://<host>` and `anttp://<host>` are the same app. A request without permission gets a `403` before anything is signed, stored or paid for. It has no CORS headers, so `fetch` fails with a `TypeError`, as it does for a network error. To tell them apart, an app can ask for its own state, which is `allowed`, `undecided` or `blocked`:
 
@@ -262,7 +262,7 @@ Apps should keep what they were sending if a write fails, so that it can be sent
 
 ```js
 try {
-  return await fetch("//v1.rest.api/pointer", { method: "POST", headers, body });
+  return await fetch("//v1.rest.api/pointers", { method: "POST", headers, body });
 } catch (error) {
   const { state } = await (await fetch("//v1.rest.api/permissions")).json();
   // undecided: ask the user to allow the app, then to try again

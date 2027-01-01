@@ -30,7 +30,7 @@ async fn put(server: &TestServer, update: Value, expected_status: u16) -> Value 
 
 /// Writes as an app does.
 async fn write(api: &Api, origin: &str, expected_status: u16) {
-    send(api.post("http://v1.rest.api/binary/chunk").header("origin", origin).body("written by an app"), expected_status).await;
+    send(api.post("http://v1.rest.api/binary/chunks").header("origin", origin).body("written by an app"), expected_status).await;
 }
 
 #[tokio::test]
@@ -149,7 +149,7 @@ async fn apps_are_managed_from_the_command_line() {
     write(&api, "http://localhost:4200", 403).await;
     // the command that a refusal gives has to work
     for (origin, expected) in [(Some("http://localhost:4300"), "anttp://localhost:4300 allowed, for 3600 seconds"), (None, "none allowed")] {
-        let mut request = api.post("http://v1.rest.api/binary/chunk").body("refused");
+        let mut request = api.post("http://v1.rest.api/binary/chunks").body("refused");
         if let Some(origin) = origin {
             request = request.header("origin", origin);
         }
